@@ -886,6 +886,33 @@ export function LargeFileGuidance({
 // enabled after a failure so it can trigger that retry).
 const loadWasmOnce = createLoadOnce(loadWasm);
 
+/**
+ * Workflow tab panel. Radix `forceMount` keeps the panel rendered while
+ * another tab is active so the canvas keeps its graph, history and runs,
+ * but it deliberately does not hide an inactive forced panel; `hidden` is
+ * therefore driven by the active tab (and removes it from the
+ * accessibility tree while it stays mounted).
+ */
+export function WorkflowTabPanel({
+  active,
+  children,
+}: {
+  active: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <TabsContent
+      value="workflow"
+      forceMount
+      hidden={!active}
+      data-testid="workflow-tab-panel"
+      className="space-y-4 pt-4"
+    >
+      {children}
+    </TabsContent>
+  );
+}
+
 export default function App() {
   const [wasm, setWasm] = useState<TimeSeriesWasm | null>(null);
   const [wasmError, setWasmError] = useState<string | null>(null);
@@ -3281,14 +3308,14 @@ export default function App() {
 
           {/* Keep the workflow mounted while another tab is visible so its
               graph, undo history and in-flight runs are not discarded. */}
-          <TabsContent value="workflow" forceMount className="space-y-4 pt-4">
+          <WorkflowTabPanel active={activeTab === "workflow"}>
             <WorkflowTab
               wasm={wasm}
               sampleSeries={workflowSample}
               dataLabel={workflowSample?.label}
               active={activeTab === "workflow"}
             />
-          </TabsContent>
+          </WorkflowTabPanel>
 
           <TabsContent value="hosting" className="space-y-4 pt-4">
             {hostingContent}

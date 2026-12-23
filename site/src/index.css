@@ -89,6 +89,20 @@
   font-size: 12px;
 }
 
+/* React Flow's own stylesheet removes the outline on focusable nodes and
+   edges; restore a visible keyboard focus ring (the node wrapper, not the
+   card inside, is the element that receives focus). */
+.react-flow__node:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+  border-radius: 0.5rem;
+}
+
+.react-flow__edge:focus-visible .wf-edge {
+  stroke-width: 3;
+  filter: drop-shadow(0 0 2px rgb(2 132 199 / 0.9));
+}
+
 .react-flow__attribution {
   font-size: 9px;
 }

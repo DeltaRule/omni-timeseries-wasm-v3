@@ -42,6 +42,12 @@ export const MAX_FORECAST_HORIZON = 10_000;
 // order) and accumulates an order-squared design matrix, so an unbounded
 // stored order can freeze or exhaust memory before it ever finishes.
 export const MAX_AR_ORDER = 100;
+// The order cap alone is not enough: the normal-equation accumulation is
+// O(observations * order^2), so a multi-million-point series at order 100
+// would still block the tab for minutes. Fit on at most this many of the
+// most recent observations (AR coefficients are dominated by recent
+// history); the returned model records whether it was truncated.
+export const MAX_AR_OBSERVATIONS = 2_000;
 
 function compactType(rustType: string): string {
   return rustType.replace(/\s+/g, "");
@@ -246,6 +252,10 @@ interface ArModel {
   sigma2: number;
   fitted: number[];
   actual: number[];
+  /** Observations actually used by the normal equations. */
+  observations: number;
+  /** True when older observations were dropped to keep the fit bounded. */
+  truncated: boolean;
 }
 
 function fitAr(values: number[], order: number): ArModel {
@@ -260,11 +270,13 @@ function fitAr(values: number[], order: number): ArModel {
       `need more than ${order} observations to fit an AR(${order}) model`,
     );
   }
+  const truncated = values.length > MAX_AR_OBSERVATIONS;
+  const training = truncated ? values.slice(-MAX_AR_OBSERVATIONS) : values;
   const rows: number[][] = [];
   const targets: number[] = [];
-  for (let index = order; index < values.length; index += 1) {
-    rows.push([1, ...values.slice(index - order, index)]);
-    targets.push(values[index]);
+  for (let index = order; index < training.length; index += 1) {
+    rows.push([1, ...training.slice(index - order, index)]);
+    targets.push(training[index]);
   }
   const width = order + 1;
   const xtx = Array.from({ length: width }, () =>
@@ -297,6 +309,8 @@ function fitAr(values: number[], order: number): ArModel {
     sigma2,
     fitted,
     actual: targets,
+    observations: training.length,
+    truncated,
   };
 }
 

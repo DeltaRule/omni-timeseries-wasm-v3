@@ -675,6 +675,10 @@ export class WorkflowRuntime {
       });
       this.log("warn", "node_cancel", `Dequeued ${nodeId}`, { nodeId });
       this.notify();
+      // Settle a one-shot run that has nothing left to do: otherwise the
+      // stale run request would start the node later, when an unrelated
+      // edit lifts the suspension.
+      this.pump();
     }
   }
 
@@ -766,9 +770,12 @@ export class WorkflowRuntime {
       this.forced.clear();
     }
     const byId = new Map(this.graph.nodes.map((node) => [node.id, node]));
-    let capacity = this.maxConcurrent - this.controllers.size;
     for (const id of order) {
-      if (capacity <= 0) {
+      // Capacity is re-derived from the live controller count: startNode can
+      // bail synchronously (missing inputs, unconfigured params, ...) without
+      // creating a controller, and a pre-decremented counter would leak that
+      // slot for the rest of the pass.
+      if (this.maxConcurrent - this.controllers.size <= 0) {
         break;
       }
       const node = byId.get(id);
@@ -784,7 +791,6 @@ export class WorkflowRuntime {
         this.baseState(node) === "ready" &&
         this.upstreamFresh(id)
       ) {
-        capacity -= 1;
         this.states.set(id, {
           ...(this.states.get(id) ?? IDLE_STATE),
           state: "queued",
@@ -798,6 +804,7 @@ export class WorkflowRuntime {
       !this.graph.nodes.some(
         (node) =>
           this.allowed(node.id) &&
+          !this.suspended.has(node.id) &&
           (this.stateOf(node.id) === "ready" ||
             this.stateOf(node.id) === "stale" ||
             this.stateOf(node.id) === "queued"),

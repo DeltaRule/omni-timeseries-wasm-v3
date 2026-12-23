@@ -285,6 +285,104 @@ describe("WorkflowRuntime", () => {
     runtime.dispose();
   });
 
+  it("settles a one-shot run when its queued node is cancelled", async () => {
+    const gate = deferred<void>();
+    const started: string[] = [];
+    const executor: NodeExecutor = async (node) => {
+      started.push(node.id);
+      if (node.id === "node-1") {
+        await gate.promise;
+      }
+      return { series: { kind: "TimeSeriesSet", series: [] } };
+    };
+    const runtime = new WorkflowRuntime({
+      executor,
+      manifests: MANIFESTS,
+      maxConcurrent: 1,
+    });
+    const initial = graph(["source", "sink"]);
+    runtime.setGraph(initial);
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "running",
+      "upstream running",
+    );
+    expect(runtime.getNodeState("node-2").state).toBe("queued");
+    runtime.cancelNode("node-2");
+
+    gate.resolve();
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "success",
+      "upstream finished",
+    );
+    // The cancelled node fulfilled the only remaining work of the one-shot
+    // request, so the request must be reported complete...
+    await eventually(
+      () =>
+        runtime
+          .getSnapshot()
+          .logs.some((entry) => entry.event === "run_complete"),
+      "run request settled",
+    );
+    // ...and a later input change must not resurrect it and run the node
+    // without a new Run/force request.
+    runtime.invalidateAll();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(started).toEqual(["node-1"]);
+    runtime.dispose();
+  });
+
+  it("reuses a concurrency slot when a node bails synchronously", async () => {
+    const executor: NodeExecutor = async (node) =>
+      // The source never produces its declared output: the dependent node
+      // bails in startNode (missing input) before any controller exists.
+      node.kind === "source" ? {} : { series: { kind: "TimeSeriesSet", series: [] } };
+    const runtime = new WorkflowRuntime({
+      executor,
+      manifests: MANIFESTS,
+      maxConcurrent: 1,
+    });
+    const source: WorkflowGraph = {
+      nodes: [
+        { id: "node-1", kind: "source", params: {}, position: { x: 0, y: 0 } },
+      ],
+      edges: [],
+    };
+    runtime.setGraph(source);
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "success",
+      "source finished",
+    );
+
+    // node-2 sorts first and synchronously bails; node-9 must still get the
+    // slot that node-2 never used.
+    runtime.setGraph({
+      nodes: [
+        ...source.nodes,
+        { id: "node-2", kind: "sink", params: {}, position: { x: 200, y: 0 } },
+        { id: "node-9", kind: "source", params: {}, position: { x: 0, y: 200 } },
+      ],
+      edges: [
+        {
+          id: "edge-1",
+          from: { node: "node-1", port: "series" },
+          to: { node: "node-2", port: "series" },
+        },
+      ],
+    });
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-2").state === "blocked",
+      "dependent node blocked",
+    );
+    await eventually(
+      () => runtime.getNodeState("node-9").state === "success",
+      "independent node ran in the same pass",
+    );
+    runtime.dispose();
+  });
+
   it("force-reruns a finished node", async () => {
     let runs = 0;
     const executor: NodeExecutor = async () => {

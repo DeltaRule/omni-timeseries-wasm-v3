@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { getManifest } from "./catalog";
 import {
   createLocalExecutor,
+  MAX_AR_OBSERVATIONS,
   MAX_AR_ORDER,
   MAX_FORECAST_HORIZON,
   rawArgument,
@@ -355,5 +356,41 @@ describe("local executor", () => {
       context(getManifest("model.ar") as NodeManifest),
     );
     expect((result.model as { order: number }).order).toBe(MAX_AR_ORDER);
+  });
+
+  it("bounds the observations used by the AR fit on a long series", async () => {
+    const executor = createLocalExecutor({});
+    const length = 50_000;
+    const values = Array.from({ length }, (_, index) => {
+      const noise = Math.sin(index * 12.9898) * 43758.5453;
+      return noise - Math.floor(noise);
+    });
+    const series = {
+      kind: "TimeSeriesSet",
+      series: [
+        {
+          timestamps_ms: values.map((_, index) => BigInt(index)),
+          values,
+        },
+      ],
+    };
+    const result = await executor(
+      node("model.ar", { order: 100 }),
+      { series },
+      context(getManifest("model.ar") as NodeManifest),
+    );
+    const model = result.model as {
+      order: number;
+      observations: number;
+      truncated: boolean;
+      actual: number[];
+    };
+    // The order cap alone still left an O(n * order^2) fit over the whole
+    // series; only the most recent observations may reach the normal
+    // equations, so a huge series cannot block the tab.
+    expect(model.order).toBe(100);
+    expect(model.observations).toBe(MAX_AR_OBSERVATIONS);
+    expect(model.truncated).toBe(true);
+    expect(model.actual).toHaveLength(MAX_AR_OBSERVATIONS - 100);
   });
 });

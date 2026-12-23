@@ -377,27 +377,30 @@ export function useWorkflowEditor(
     try {
       const previous = historyRef.current?.undo(graphRef.current);
       if (previous !== undefined) {
-        applyGraph(previous);
+        // A manifest may have changed since the snapshot was recorded:
+        // restore it through reconciliation so removed ports mark their
+        // edges invalid (red) instead of resurrecting a silently valid edge.
+        applyGraph(reconcileEdges(previous, manifests));
         setHistoryVersion((version) => version + 1);
         select([], []);
       }
     } catch (error) {
       showError(error);
     }
-  }, [applyGraph, select, showError]);
+  }, [applyGraph, manifests, select, showError]);
 
   const redo = useCallback(() => {
     try {
       const next = historyRef.current?.redo(graphRef.current);
       if (next !== undefined) {
-        applyGraph(next);
+        applyGraph(reconcileEdges(next, manifests));
         setHistoryVersion((version) => version + 1);
         select([], []);
       }
     } catch (error) {
       showError(error);
     }
-  }, [applyGraph, select, showError]);
+  }, [applyGraph, manifests, select, showError]);
 
   const copy = useCallback(() => {
     try {

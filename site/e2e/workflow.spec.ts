@@ -246,6 +246,18 @@ test("renders an accessible minimap and grid", async ({ page }) => {
   await expect(page.locator(".react-flow__background")).toBeVisible();
 });
 
+test("shows a visible focus ring on focusable canvas nodes", async ({ page }) => {
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  const node = page.locator(".react-flow__node").first();
+  await expect(node).toBeVisible();
+  // Keyboard modality first so the programmatic focus matches
+  // :focus-visible (React Flow's own stylesheet removes the outline).
+  await page.keyboard.press("Tab");
+  await node.evaluate((element) => (element as HTMLElement).focus());
+  await expect(node).toHaveCSS("outline-style", "solid");
+  await expect(node).toHaveCSS("outline-width", "2px");
+});
+
 test("Space+drag pans the canvas", async ({ page }) => {
   await page.getByRole("button", { name: "Add starter workflow example" }).click();
   const pane = page.locator(".react-flow__pane");

@@ -130,6 +130,54 @@ describe("useWorkflowEditor", () => {
     expect(result.current.notice?.code).toBe(WORKFLOW_ERROR.UNDO_STACK_EMPTY);
   });
 
+  it("reconciles restored edges after a manifest change", () => {
+    const { result, rerender } = renderHook(
+      ({ catalog }: { catalog: NodeManifest[] }) =>
+        useWorkflowEditor({ catalog }),
+      { initialProps: { catalog: CATALOG } },
+    );
+    act(() => {
+      result.current.addNode("source");
+      result.current.addNode("sink");
+    });
+    act(() => {
+      result.current.connect(
+        { node: "node-1", port: "series" },
+        { node: "node-2", port: "series" },
+      );
+    });
+    expect(result.current.graph.edges).toHaveLength(1);
+    // Undo first: the edge now waits in the redo stack as a snapshot
+    // recorded before the manifest change.
+    act(() => {
+      result.current.undo();
+    });
+    expect(result.current.graph.edges).toHaveLength(0);
+    // The sink's series input now accepts only Number: the existing edge is
+    // marked invalid rather than silently staying valid.
+    rerender({
+      catalog: CATALOG.map((manifest) =>
+        manifest.name === "sink"
+          ? {
+              ...manifest,
+              inputs: manifest.inputs.map((port) =>
+                port.name === "series" ? { ...port, type: "Number" } : port,
+              ),
+            }
+          : manifest,
+      ),
+    });
+    act(() => {
+      result.current.redo();
+    });
+    // Redo restores a snapshot recorded before the manifest change: without
+    // reconciliation it would come back as a valid edge.
+    expect(result.current.graph.edges).toHaveLength(1);
+    expect(result.current.graph.edges[0]?.invalidReason).toContain(
+      WORKFLOW_ERROR.PORT_INCOMPATIBLE,
+    );
+  });
+
   it("copies, pastes and duplicates the selection with remapped edges", () => {
     const { result } = setup();
     act(() => {
