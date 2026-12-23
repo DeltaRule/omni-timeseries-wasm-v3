@@ -20,7 +20,7 @@
 // Series are ordered by their structural key; rows inside a series keep
 // their input order (null is an absent sample, "NaN" a present NaN).
 
-import { canonicalJson, compareScalars, isPlainObject, parseJsonText } from './json.js';
+import { canonicalJson, compareScalars, decodeUtf8, isPlainObject, parseJsonText } from './json.js';
 import { ERROR_CODES, WorkflowError } from './errors.js';
 import * as core from './wasm/core.js';
 
@@ -243,7 +243,18 @@ export function normalizeDatasetPayload(value, path = '$', options = {}) {
     return { dataset: emptyDatasetMetadata(), series: [] };
   }
   if (typeof value === 'string' || value instanceof Uint8Array) {
-    const text = typeof value === 'string' ? value : new TextDecoder().decode(value);
+    let text;
+    if (typeof value === 'string') {
+      text = value;
+    } else {
+      try {
+        text = decodeUtf8(value, path);
+      } catch {
+        // Invalid bytes are an input problem, never a replacement-character
+        // dataset that happens to parse.
+        throw invalid(path, 'input is not valid UTF-8');
+      }
+    }
     return parseDatasetText(text, options);
   }
   if (Array.isArray(value)) {

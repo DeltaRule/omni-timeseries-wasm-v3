@@ -87,10 +87,11 @@ test('JSON parameter values and defaults are validated', () => {
   assert.deepEqual({ ...params }, {
     value: { a: [1, true] },
   });
-  for (const value of [Infinity, undefined, () => {}]) {
+  for (const value of [Infinity, undefined, () => {}, 2n ** 100n, '\ud800']) {
     assert.throws(
       () => effectiveParams(stored, { value }, 'n1'),
       (error) => error.code === 'INVALID_PARAM',
+      String(value),
     );
   }
   assert.throws(

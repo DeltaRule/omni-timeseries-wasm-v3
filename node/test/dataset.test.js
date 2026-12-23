@@ -350,3 +350,16 @@ test('table rows keep a __proto__ column as an ordinary key', () => {
   assert.equal(rows[0]['__proto__'], 1);
   assert.equal(rows[0].x, 2);
 });
+
+test('invalid UTF-8 bytes are rejected, not replaced with U+FFFD', () => {
+  const corrupt = Uint8Array.from([0x74, 0x69, 0x6d, 0x65, 0x2c, 0xff, 0x0a]);
+  assert.throws(
+    () => normalizeDatasetPayload(corrupt),
+    (error) => error.code === 'INVALID_TABLE' && /UTF-8/.test(error.message),
+  );
+  // Valid multi-byte UTF-8 still decodes normally.
+  const valid = new TextEncoder().encode('timestamp,series_id,value\n0,é,1\n');
+  const dataset = normalizeDatasetPayload(valid);
+  assert.equal(seriesKeyOf(dataset.series[0]), 'series=%C3%A9');
+  assert.deepEqual(dataset.series[0].values, [1]);
+});

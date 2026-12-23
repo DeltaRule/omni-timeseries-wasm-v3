@@ -826,9 +826,27 @@ test('worker_timeout_ms is configurable and 0 disables the worker watchdog', asy
   assert.throws(() => createEngine({ worker_timeout_ms: -1 }), /worker_timeout_ms/);
 });
 
-test('a settings key such as __proto__ is stored without changing the settings prototype', () => {
-  const engine = createEngine(JSON.parse('{"__proto__": {"polluted": true}}'));
-  assert.equal(Object.getPrototypeOf(engine.settings), null);
-  assert.deepEqual(engine.settings['__proto__'], { polluted: true });
-  assert.equal(engine.settings.timezone, 'UTC');
+test('unknown settings keys are rejected, including __proto__, without polluting prototypes', () => {
+  assert.throws(
+    () => createEngine(JSON.parse('{"__proto__": {"polluted": true}}')),
+    /unknown setting __proto__/,
+  );
+  assert.equal({}.polluted, undefined);
+  assert.throws(() => createEngine({ max_worker: 1 }), /unknown setting max_worker/);
+  assert.equal(createEngine({ max_workers: 1 }).settings.max_workers, 1);
+  assert.equal(Object.getPrototypeOf(createEngine().settings), null);
+});
+
+test('settings callbacks and the abort signal are type-checked', () => {
+  for (const settings of [
+    { signal: 'stop' },
+    { signal: { aborted: false } },
+    { clock: 5 },
+    { onLog: 'log' },
+  ]) {
+    assert.throws(() => createEngine(settings), /engine settings/, JSON.stringify(settings));
+  }
+  const controller = new AbortController();
+  assert.equal(createEngine({ signal: controller.signal }).settings.backend, 'auto');
+  assert.equal(createEngine({ clock: () => 0, onLog: () => {} }).settings.seed, 42);
 });

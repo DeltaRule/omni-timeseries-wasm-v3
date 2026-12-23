@@ -27,17 +27,27 @@ const ALIASES = {
   reduceMotion: 'reduce_motion',
 };
 
+// Settings that are not part of the JSON-facing EngineSettings document
+// but are accepted programmatically (the engine consumes them directly).
+const CALLBACK_KEYS = ['clock', 'onLog', 'signal'];
+const KNOWN_KEYS = new Set([...Object.keys(DEFAULT_ENGINE_SETTINGS), ...CALLBACK_KEYS]);
+
 /** Merge partial settings with the defaults, accepting camelCase aliases. */
 export function normalizeSettings(settings = {}) {
+  if (settings === null || settings === undefined) settings = {};
+  if (typeof settings !== 'object' || Array.isArray(settings)) {
+    throw new Error('engine settings: expected an object');
+  }
   // Settings come from user JSON: a null prototype keeps a key such as
   // `__proto__` an ordinary own property instead of changing the result's
   // prototype.
   const merged = Object.assign(Object.create(null), DEFAULT_ENGINE_SETTINGS);
-  for (const [key, value] of Object.entries(settings ?? {})) {
+  for (const [key, value] of Object.entries(settings)) {
     if (value === undefined) continue;
     // hasOwnProperty keeps a user key such as `__proto__` from resolving
     // to an inherited property of ALIASES.
     const name = Object.prototype.hasOwnProperty.call(ALIASES, key) ? ALIASES[key] : key;
+    if (!KNOWN_KEYS.has(name)) throw new Error(`engine settings: unknown setting ${key}`);
     merged[name] = value;
   }
   validateSettings(merged);
@@ -56,6 +66,9 @@ export function validateSettings(settings) {
   const fail = (message) => {
     throw new Error(`engine settings: ${message}`);
   };
+  for (const key of Object.keys(settings ?? {})) {
+    if (!KNOWN_KEYS.has(key)) fail(`unknown setting ${key}`);
+  }
   if (typeof settings.timezone !== 'string' || settings.timezone.trim() === '') {
     fail('timezone must not be empty');
   }
@@ -87,6 +100,23 @@ export function validateSettings(settings) {
   }
   if (!['auto', 'inline', 'worker_threads'].includes(settings.backend)) {
     fail(`unknown backend ${settings.backend}`);
+  }
+  if (settings.clock !== undefined && typeof settings.clock !== 'function') {
+    fail('clock must be a function');
+  }
+  if (settings.onLog !== undefined && typeof settings.onLog !== 'function') {
+    fail('onLog must be a function');
+  }
+  if (settings.signal !== undefined && settings.signal !== null) {
+    const signal = settings.signal;
+    if (
+      typeof signal !== 'object' ||
+      typeof signal.aborted !== 'boolean' ||
+      typeof signal.addEventListener !== 'function' ||
+      typeof signal.removeEventListener !== 'function'
+    ) {
+      fail('signal must be an AbortSignal');
+    }
   }
   return settings;
 }

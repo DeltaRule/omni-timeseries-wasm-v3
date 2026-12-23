@@ -22,6 +22,36 @@ export const MAX_JSON_DEPTH = 128;
 const U64_MAX = 0xffffffffffffffffn;
 const I64_MIN = -(2n ** 63n);
 
+// UTF-8 decoding is strict everywhere: the shared foundation rejects bytes
+// that are not valid UTF-8, so replacing them with U+FFFD would let a corrupt
+// workflow or input file run with silently different content.
+const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
+
+/** Decode UTF-8 bytes, rejecting malformed sequences instead of replacing them. */
+export function decodeUtf8(bytes, path = '$') {
+  try {
+    return strictUtf8Decoder.decode(bytes);
+  } catch {
+    throw new WorkflowError(ERROR_CODES.JSON_SYNTAX, `input at ${path} is not valid UTF-8`, { path });
+  }
+}
+
+// JSON strings are sequences of Unicode scalar values: a lone surrogate has
+// no UTF-8 encoding, so the foundation's parser rejects it.
+function isWellFormedString(text) {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // The foundation's JSON model keeps integers and floats apart (Rust's
 // JsonNumber::{Integer, Unsigned, Float}). JavaScript has one number
 // type, so a parser cannot express `1.0` versus `1` in the value itself.
@@ -81,9 +111,30 @@ export function isPlainObject(value) {
 
 function rejectNonJson(value, path, seen) {
   if (value === null) return;
-  if (value instanceof JsonFloat) return;
+  if (value instanceof JsonFloat) {
+    if (!Number.isFinite(Number(value))) {
+      throw new WorkflowError(ERROR_CODES.JSON_TYPE, `non-finite number at ${path}`, { path });
+    }
+    return;
+  }
   const type = typeof value;
-  if (type === 'string' || type === 'boolean' || type === 'bigint') return;
+  if (type === 'string') {
+    if (!isWellFormedString(value)) {
+      throw new WorkflowError(ERROR_CODES.JSON_TYPE, `lone surrogate in string at ${path}`, { path });
+    }
+    return;
+  }
+  if (type === 'boolean') return;
+  if (type === 'bigint') {
+    // JSON integers are i64 or u64 in the foundation; anything wider has no
+    // canonical representation (and would be rejected by the shared core).
+    if (value < I64_MIN || value > U64_MAX) {
+      throw new WorkflowError(ERROR_CODES.JSON_TYPE, `integer ${value} at ${path} is outside i64/u64`, {
+        path,
+      });
+    }
+    return;
+  }
   if (type === 'number') {
     if (!Number.isFinite(value)) {
       throw new WorkflowError(ERROR_CODES.JSON_TYPE, `non-finite number at ${path}`, { path });
@@ -103,6 +154,9 @@ function rejectNonJson(value, path, seen) {
     }
   } else if (isPlainObject(value)) {
     for (const key of Object.keys(value)) {
+      if (!isWellFormedString(key)) {
+        throw new WorkflowError(ERROR_CODES.JSON_TYPE, `lone surrogate in object key at ${path}`, { path });
+      }
       rejectNonJson(value[key], `${path}.${key}`, seen);
     }
   } else {
@@ -669,9 +723,9 @@ function parseJsonTextLocal(text, path = '$') {
 /** Parse JSON text or Buffer, accepting a JSON string input as-is. */
 export function parseJsonInput(input, path = '$') {
   if (typeof Buffer !== 'undefined' && Buffer.isBuffer(input)) {
-    return parseJsonText(input.toString('utf8'), path);
+    return parseJsonText(decodeUtf8(input, path), path);
   }
-  if (input instanceof Uint8Array) return parseJsonText(new TextDecoder().decode(input), path);
+  if (input instanceof Uint8Array) return parseJsonText(decodeUtf8(input, path), path);
   if (typeof input === 'string') return parseJsonText(input, path);
   return input;
 }

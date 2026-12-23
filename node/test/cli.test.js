@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync, appendFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, appendFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   tempDir,
@@ -276,6 +276,12 @@ test('--settings is loaded and invalid or missing settings report their codes', 
   ]);
   assert.equal(missing.status, 3);
   assert.equal(jsonLines(missing.stdout).at(-1).code, 'INPUT_NOT_FOUND');
+
+  // A misspelled setting is rejected instead of silently ignored.
+  const unknown = writeFile(path.join(dir, 'unknown-setting.json'), JSON.stringify({ max_worker: 1 }));
+  const rejected = await spawnCli(['run', '--workflow', workflow, '--settings', unknown, '--json']);
+  assert.equal(rejected.status, 1);
+  assert.match(jsonLines(rejected.stdout).at(-1).message, /unknown setting max_worker/);
 });
 
 test('--settings keeps u64 seeds exact instead of rounding through JSON.parse', async () => {
@@ -615,6 +621,98 @@ test('--port prefers an exact node id containing a colon over the node:port spli
   ]);
   assert.equal(bySelector.status, 0, bySelector.stderr);
   assert.deepEqual(readdirSync(split), ['value.json']);
+});
+
+test('output path segments are encoded for Windows-unsafe ids', async () => {
+  const dir = tempDir();
+  const out = path.join(dir, 'out');
+  const workflow = writeFile(
+    path.join(dir, 'segments.json'),
+    JSON.stringify({
+      ...multiSeriesWorkflow(),
+      id: 'wf_segments',
+      nodes: [
+        { id: 'a:b', kind: 'meta.constant', params: { value: 1 }, position: null },
+        { id: 'CON', kind: 'meta.constant', params: { value: 2 }, position: null },
+        { id: 'dot.', kind: 'meta.constant', params: { value: 3 }, position: null },
+      ],
+      edges: [],
+      outputs: [],
+    }),
+  );
+  const result = await spawnCli(['run', '--workflow', workflow, '--out', out, '--json']);
+  assert.equal(result.status, 0, result.stderr);
+  // ':' is invalid on Windows, CON is a device name and a trailing dot is
+  // stripped there; all three are percent-encoded deterministically.
+  assert.deepEqual(readdirSync(out).sort(), ['%43ON', 'a%3Ab', 'dot%2E']);
+  for (const segment of ['%43ON', 'a%3Ab', 'dot%2E']) {
+    assert.ok(existsSync(path.join(out, segment, 'value.json')), segment);
+  }
+});
+
+test('invalid UTF-8 in workflow, settings or input is rejected', async () => {
+  const { dir, workflow } = setup();
+  const badWorkflow = path.join(dir, 'bad-utf8-workflow.json');
+  writeFileSync(
+    badWorkflow,
+    Buffer.concat([Buffer.from('{"schema_version":1,"id":"wf_'), Buffer.from([0xff]), Buffer.from('"}')]),
+  );
+  const invalidWorkflow = await spawnCli(['validate', '--workflow', badWorkflow, '--json']);
+  assert.equal(invalidWorkflow.status, 1);
+  const report = JSON.parse(invalidWorkflow.stdout);
+  assert.equal(report.valid, false);
+  assert.match(report.errors[0].message, /not valid UTF-8/);
+
+  const badSettings = path.join(dir, 'bad-utf8-settings.json');
+  writeFileSync(badSettings, Buffer.from([0x7b, 0xff, 0x7d]));
+  const invalidSettings = await spawnCli(['run', '--workflow', workflow, '--settings', badSettings, '--json']);
+  assert.equal(invalidSettings.status, 1);
+  assert.equal(jsonLines(invalidSettings.stdout).at(-1).code, 'CLI_USAGE_ERROR');
+
+  const badInput = path.join(dir, 'bad-utf8-input.csv');
+  writeFileSync(
+    badInput,
+    Buffer.from([...Buffer.from('timestamp,value\n0,'), 0xff, 0x0a]),
+  );
+  const invalidInput = await spawnCli([
+    'run',
+    '--workflow',
+    workflow,
+    '--input',
+    `raw0=${badInput}`,
+    '--out',
+    path.join(dir, 'bad-input-out'),
+    '--json',
+  ]);
+  assert.equal(invalidInput.status, 1, invalidInput.stderr);
+  assert.ok(
+    jsonLines(invalidInput.stdout).some((entry) => entry.code === 'INPUT_PARSE_ERROR'),
+    invalidInput.stdout,
+  );
+});
+
+test('watch reports the same documented error codes as run', { timeout: 15000 }, async () => {
+  const { dir, workflow } = setup();
+  const broken = writeFile(
+    path.join(dir, 'broken-workflow.json'),
+    JSON.stringify({
+      ...multiSeriesWorkflow(),
+      nodes: [{ id: 'n0', kind: 'does.not.exist', params: {}, position: null }],
+      edges: [],
+    }),
+  );
+  const invalidIo = memoryIo();
+  assert.equal(await main(['watch', '--workflow', broken, '--json'], invalidIo), 1);
+  assert.match(invalidIo.stdoutText, /WORKFLOW_INVALID/);
+  assert.doesNotMatch(invalidIo.stdoutText, /UNKNOWN_NODE_TYPE/);
+
+  const badInput = writeFile(path.join(dir, 'bad.csv'), 'timestamp,series_id,value\n0,alpha\n');
+  const parseIo = memoryIo();
+  assert.equal(
+    await main(['watch', '--workflow', workflow, '--input', `raw0=${badInput}`, '--json'], parseIo),
+    1,
+  );
+  assert.match(parseIo.stdoutText, /INPUT_PARSE_ERROR/);
 });
 
 test('output sink values are written to <out>/<nodeId>/value.json', async () => {

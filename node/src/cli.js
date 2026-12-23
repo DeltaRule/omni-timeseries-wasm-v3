@@ -11,7 +11,7 @@ import { listNodes, NODE_CATEGORIES } from './registry.js';
 import { validateWorkflow } from './schema.js';
 import { isTabularPayload, serializePayload, formatExtension } from './adapters.js';
 import { isTabular } from './ports.js';
-import { canonicalJson, parseJsonText } from './json.js';
+import { canonicalJson, decodeUtf8, parseJsonText } from './json.js';
 import { ERROR_CODES, WorkflowError, asWorkflowError } from './errors.js';
 import { watchWorkflow } from './watch.js';
 
@@ -145,7 +145,16 @@ function parseInputs(specs) {
 
 function readSettings(file) {
   if (!file) return {};
-  const text = readFileOrThrow(file, 'settings').toString('utf8');
+  const bytes = readFileOrThrow(file, 'settings');
+  let text;
+  try {
+    text = decodeUtf8(bytes);
+  } catch (error) {
+    throw new WorkflowError(
+      ERROR_CODES.CLI_USAGE_ERROR,
+      `settings ${file} is not valid UTF-8: ${error.message}`,
+    );
+  }
   let value;
   try {
     // The strict foundation parser keeps u64 seeds exact (bigint), the
@@ -218,13 +227,33 @@ function selectPorts(result, selector) {
 
 const OUTPUT_FORMATS = ['auto', 'csv', 'tsv', 'json', 'all'];
 
-// Output path segments come from workflow ids and port names, which
-// allow dots: a node literally named "." or ".." must never escape
-// --out. Every other documented id character is path-safe.
+// Output path segments come from workflow ids and port names. Ids may
+// contain ':' (legal on POSIX but not Windows), ports may be reserved
+// device names or end in a dot, and a node literally named "." or ".."
+// must never escape --out. Percent-encode everything Windows rejects
+// (plus '%' itself, so encoding stays reversible) and neutralise
+// trailing dots/spaces and reserved device names.
+const WINDOWS_RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const UNSAFE_SEGMENT = /[%<>:"/\\|?*\u0000-\u001f]/;
+
+function escapeSegmentChar(char) {
+  return [...new TextEncoder().encode(char)]
+    .map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, '0')}`)
+    .join('');
+}
+
 function safeSegment(value) {
-  const text = String(value);
-  if (text === '.') return '%2E';
-  if (text === '..') return '%2E%2E';
+  let text = '';
+  for (const char of String(value)) {
+    text += UNSAFE_SEGMENT.test(char) ? escapeSegmentChar(char) : char;
+  }
+  // Windows silently strips trailing dots and spaces from a component.
+  text = text.replace(/[. ]+$/, (match) => [...match].map(escapeSegmentChar).join(''));
+  if (text === '') text = '%00';
+  if (WINDOWS_RESERVED.test(text)) {
+    const chars = [...text];
+    text = escapeSegmentChar(chars[0]) + chars.slice(1).join('');
+  }
   return text;
 }
 
@@ -263,7 +292,9 @@ function writeOutputs(result, flags) {
           : [requested];
     for (const format of formats) {
       const extension = formatExtension(format);
-      const portFile = `${safeSegment(item.port)}.${extension}`;
+      // outputPath() encodes every segment; encoding the port here too
+      // would escape the escapes.
+      const portFile = `${item.port}.${extension}`;
       const file = selector ? outputPath(outDir, portFile) : outputPath(outDir, item.nodeId, portFile);
       try {
         mkdirSync(path.dirname(file), { recursive: true });
@@ -383,16 +414,30 @@ function commandNodes(flags, io) {
   return 0;
 }
 
-// Map a watch run's exit status back onto a documented error code so an
-// initial failure stops the watch with the same status as a one-shot run.
-function watchFailure(exitCode) {
-  const code =
-    exitCode === 3
-      ? ERROR_CODES.OUTPUT_WRITE_ERROR
-      : exitCode === 2
-        ? ERROR_CODES.NODE_EXECUTION_FAILED
-        : ERROR_CODES.WORKFLOW_INVALID;
-  const error = new WorkflowError(code, `initial watch run exited with code ${exitCode}`);
+// Map a watch run's failure back onto a documented error code so an
+// initial failure stops the watch with the same code and status as a
+// one-shot run. The run's own errors are authoritative (exit 3 dominates 2,
+// which dominates 1); the exit status is only the fallback.
+function watchFailure(outcome) {
+  const codes = (outcome.result?.errors ?? []).map((entry) => cliCodeFor(entry.code));
+  let code;
+  let exitCode = 0;
+  for (const candidate of codes) {
+    const candidateExit = exitCodeForCliCode(candidate);
+    if (candidateExit > exitCode) {
+      exitCode = candidateExit;
+      code = candidate;
+    }
+  }
+  if (code === undefined) {
+    code =
+      outcome.exitCode === 3
+        ? ERROR_CODES.OUTPUT_WRITE_ERROR
+        : outcome.exitCode === 2
+          ? ERROR_CODES.NODE_EXECUTION_FAILED
+          : ERROR_CODES.WORKFLOW_INVALID;
+  }
+  const error = new WorkflowError(code, `initial watch run exited with code ${outcome.exitCode}`);
   error.reported = true;
   return error;
 }
@@ -424,7 +469,9 @@ async function commandWatch(flags, io) {
     const validation = validateWorkflow(workflow);
     if (!validation.valid) {
       for (const entry of validation.errors) {
-        logger.error({ code: entry.code, message: `${entry.path}: ${entry.message}` });
+        // Same documented CLI code as a one-shot run: foundation details such
+        // as UNKNOWN_NODE_TYPE are not part of the CLI error contract.
+        logger.error({ code: cliCodeFor(entry.code), message: `${entry.path}: ${entry.message}` });
       }
       return 1;
     }
@@ -476,7 +523,7 @@ async function commandWatch(flags, io) {
           return;
         }
         if (reason === 'initial' && outcome.exitCode !== 0 && !runSignal?.aborted) {
-          throw watchFailure(outcome.exitCode);
+          throw watchFailure(outcome);
         }
       },
     });

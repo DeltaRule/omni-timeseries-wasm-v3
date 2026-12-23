@@ -39,9 +39,30 @@ test('non-JSON values are rejected with JSON_TYPE', () => {
   // bigint is the exact-integer extension used for u64 seeds.
   assert.equal(canonicalJson(1n), '1');
   assert.equal(canonicalJson({ seed: 2n ** 64n - 1n }), '{"seed":18446744073709551615}');
+  assert.equal(canonicalJson({ low: -(2n ** 63n) }), '{"low":-9223372036854775808}');
+  // Outside i64/u64 the shared core has no representation: reject here
+  // instead of failing later with JSON_SYNTAX.
+  for (const value of [2n ** 64n, -(2n ** 63n) - 1n, 2n ** 100n]) {
+    assert.throws(
+      () => canonicalJson(value),
+      (error) => error.code === 'JSON_TYPE' && /outside i64\/u64/.test(error.message),
+    );
+  }
   const cyclic = {};
   cyclic.self = cyclic;
   assert.throws(() => canonicalJson(cyclic), /cycle/);
+});
+
+test('lone surrogates in strings and keys are rejected with JSON_TYPE', () => {
+  for (const value of ['\ud800', 'a\udc00b', { '\ud800': 1 }, { key: ['\udfff'] }]) {
+    assert.throws(
+      () => canonicalJson(value),
+      (error) => error.code === 'JSON_TYPE' && /surrogate/.test(error.message),
+      JSON.stringify(value),
+    );
+  }
+  // A full surrogate pair is one scalar value and stays valid.
+  assert.equal(canonicalJson('\u{1F600}'), '"😀"');
 });
 
 test('invalid JSON text reports JSON_SYNTAX', () => {

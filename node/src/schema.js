@@ -7,7 +7,15 @@
 // Pure JSON-value helpers
 // ---------------------------------------------------------------------------
 
-import { canonicalJson, canonicalJsonPretty, compareScalars, isPlainObject, NUMBER_SPELLING, parseJsonText } from './json.js';
+import {
+  canonicalJson,
+  canonicalJsonPretty,
+  compareScalars,
+  decodeUtf8,
+  isPlainObject,
+  NUMBER_SPELLING,
+  parseJsonText,
+} from './json.js';
 import { DEFAULT_SEED, validateId, validatePortName } from './ids.js';
 import { portTypeAccepts } from './ports.js';
 import { getRegistry, getNodeManifest, effectiveParams } from './registry.js';
@@ -356,8 +364,8 @@ export function migrateWorkflow(input) {
     }
     let text;
     if (typeof input === 'string') text = input;
-    else if (typeof Buffer !== 'undefined' && Buffer.isBuffer(input)) text = input.toString('utf8');
-    else if (input instanceof Uint8Array) text = new TextDecoder().decode(input);
+    else if (typeof Buffer !== 'undefined' && Buffer.isBuffer(input)) text = decodeUtf8(input);
+    else if (input instanceof Uint8Array) text = decodeUtf8(input);
     else text = canonicalJson(stripUndefined(input));
     return parseWorkflowV1(parseJsonText(core.migrateWorkflowText(text)));
   }
@@ -365,9 +373,9 @@ export function migrateWorkflow(input) {
   if (typeof value === 'string') {
     value = parseJsonText(value);
   } else if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
-    value = parseJsonText(value.toString('utf8'));
+    value = parseJsonText(decodeUtf8(value));
   } else if (value instanceof Uint8Array) {
-    value = parseJsonText(new TextDecoder().decode(value));
+    value = parseJsonText(decodeUtf8(value));
   }
   const map = requireObject(value, '$');
   const version = map.schema_version;
@@ -602,12 +610,61 @@ export function topologicalOrder(workflow) {
     }
   }
   if (order.length !== workflow.nodes.length) {
-    const remaining = workflow.nodes.filter((node) => !done.has(node.id)).map((node) => node.id);
-    throw new WorkflowError(ERROR_CODES.CYCLE_DETECTED, `workflow contains a cycle through ${remaining.join(' -> ')}`, {
-      path: remaining.join(' -> '),
+    const cycle = findCycle(workflow);
+    const pathText = cycle.length > 0 ? cycle.join(' -> ') : 'unknown';
+    throw new WorkflowError(ERROR_CODES.CYCLE_DETECTED, `workflow contains a cycle: ${pathText}`, {
+      // ValidationError.path is a document path, not the cycle itself;
+      // the node path is carried in details.cycle (and the message).
+      path: '$',
+      cycle,
     });
   }
   return order;
+}
+
+/**
+ * First cycle as a node-id path (`a -> b -> a`), mirroring the shared
+ * foundation's `find_cycle` (DFS over successors sorted by node id).
+ * Kahn's leftover set also contains nodes that merely depend on a cycle,
+ * so the actual cycle is recomputed here instead of reported wholesale.
+ */
+function findCycle(workflow) {
+  const adjacency = new Map(workflow.nodes.map((node) => [node.id, []]));
+  for (const edge of workflow.edges) {
+    const successors = adjacency.get(edge.from.node);
+    if (!successors || !adjacency.has(edge.to.node)) continue;
+    if (!successors.includes(edge.to.node)) successors.push(edge.to.node);
+  }
+  for (const successors of adjacency.values()) successors.sort(compareScalars);
+  const state = new Map([...adjacency.keys()].map((id) => [id, 0]));
+  for (const start of [...adjacency.keys()].sort(compareScalars)) {
+    if (state.get(start) !== 0) continue;
+    const stack = [[start, 0]];
+    state.set(start, 1);
+    while (stack.length > 0) {
+      const depth = stack.length - 1;
+      const [node, index] = stack[depth];
+      const successors = adjacency.get(node) ?? [];
+      if (index < successors.length) {
+        const next = successors[index];
+        stack[depth][1] += 1;
+        const nextState = state.get(next) ?? 0;
+        if (nextState === 0) {
+          state.set(next, 1);
+          stack.push([next, 0]);
+        } else if (nextState === 1) {
+          const cycleStart = stack.findIndex(([candidate]) => candidate === next);
+          const cycle = stack.slice(cycleStart).map(([candidate]) => candidate);
+          cycle.push(next);
+          return cycle;
+        }
+      } else {
+        state.set(node, 2);
+        stack.pop();
+      }
+    }
+  }
+  return [];
 }
 
 function validationEntry(error) {

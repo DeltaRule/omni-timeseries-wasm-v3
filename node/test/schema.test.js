@@ -125,11 +125,39 @@ test('graph validation reports unknown nodes, bad ports, duplicates and cycles',
       { id: 'e1', from: { node: 'd1', port: 'series' }, to: { node: 'd0', port: 'series' } },
     ],
   });
-  assert.equal(validateWorkflow(cycle).errors[0].code, 'CYCLE_DETECTED');
-  // ValidationError.path is declared as a string: the cycle is reported in
-  // the same `a -> b` form as the message.
-  assert.equal(typeof validateWorkflow(cycle).errors[0].path, 'string');
-  assert.match(validateWorkflow(cycle).errors[0].path, /d0 -> d1/);
+  const cycleReport = validateWorkflow(cycle);
+  assert.equal(cycleReport.errors[0].code, 'CYCLE_DETECTED');
+  // ValidationError.path is a document path; the cycle path is in the message.
+  assert.equal(cycleReport.errors[0].path, '$');
+  assert.match(cycleReport.errors[0].message, /d0 -> d1 -> d0/);
+});
+
+test('a cycle path contains only the cycle, not downstream nodes', () => {
+  const workflow = baseWorkflow({
+    nodes: [
+      { id: 'a', kind: 'transform.difference', params: { order: 1 }, position: null },
+      { id: 'b', kind: 'transform.difference', params: { order: 1 }, position: null },
+      { id: 'c', kind: 'transform.difference', params: { order: 1 }, position: null },
+    ],
+    edges: [
+      { id: 'e0', from: { node: 'a', port: 'series' }, to: { node: 'b', port: 'series' } },
+      { id: 'e1', from: { node: 'b', port: 'series' }, to: { node: 'a', port: 'series' } },
+      { id: 'e2', from: { node: 'b', port: 'series' }, to: { node: 'c', port: 'series' } },
+    ],
+  });
+  const report = validateWorkflow(workflow);
+  assert.equal(report.errors[0].code, 'CYCLE_DETECTED');
+  assert.match(report.errors[0].message, /cycle: a -> b -> a$/);
+  // The structured detail matches the message and the Rust find_cycle.
+  assert.throws(
+    () => topologicalOrder(migrateWorkflow(workflow)),
+    (error) => {
+      assert.equal(error.code, 'CYCLE_DETECTED');
+      assert.equal(error.path, '$');
+      assert.deepEqual(error.details.cycle, ['a', 'b', 'a']);
+      return true;
+    },
+  );
 });
 
 test('invalid parameters are rejected at validation time', () => {
@@ -140,6 +168,17 @@ test('invalid parameters are rejected at validation time', () => {
     nodes: [{ id: 'd0', kind: 'transform.rolling_mean', params: {}, position: null }],
   });
   assert.equal(validateWorkflow(missing).errors[0].code, 'MISSING_PARAM');
+});
+
+test('unrepresentable JSON parameter values fail validation with a path', () => {
+  for (const value of [2n ** 100n, '\ud800']) {
+    const workflow = constantWorkflow();
+    workflow.nodes[0].params.value = value;
+    const report = validateWorkflow(workflow);
+    assert.equal(report.valid, false);
+    assert.equal(report.errors[0].code, 'JSON_TYPE');
+    assert.equal(report.errors[0].path, '$.nodes[0].params.value');
+  }
 });
 
 test('metadata keys such as __proto__ survive parsing and canonical round-trip', () => {

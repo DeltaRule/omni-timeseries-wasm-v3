@@ -12,7 +12,7 @@ import {
   tableToJsonRows,
 } from '../dataset.js';
 import { ERROR_CODES, WorkflowError } from '../errors.js';
-import { parseJsonText } from '../json.js';
+import { decodeUtf8, parseJsonText } from '../json.js';
 import { registerExecutor, sealCuratedExecutors } from '../registry.js';
 
 function nodeFailed(context, message, details = {}) {
@@ -160,8 +160,8 @@ function inputDataset(context) {
 function inputRaw(context) {
   const source = resolveInput(context, context.params.reference);
   if (typeof source === 'string' || source instanceof Uint8Array) {
-    const text = typeof source === 'string' ? source : new TextDecoder().decode(source);
     try {
+      const text = typeof source === 'string' ? source : decodeUtf8(source);
       return { raw: parseJsonText(text) };
     } catch (error) {
       // A malformed input document is an input problem (exit 1), not a node

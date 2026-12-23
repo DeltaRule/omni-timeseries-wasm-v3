@@ -71,9 +71,11 @@ omni-timeseries-workflow nodes list [--category <name>] [--search <text>] [--jso
   everything else as JSON. `all` writes CSV, TSV and JSON.
 * Output layout is `<out>/<nodeId>/<portId>.csv|tsv|json`. With
   `--port node:port` (or a unique port name) it is
-  `<out>/<portId>.<ext>`. `--out` defaults to `omni-out`. A node id or
-  port name that is exactly `.` or `..` is written as `%2E`/`%2E%2E`,
-  and every resolved path is checked to stay inside `--out`.
+  `<out>/<portId>.<ext>`. `--out` defaults to `omni-out`. Path segments are
+  percent-encoded where a platform would reject them: `%` itself,
+  `< > : " / \ | ? *`, control characters, trailing dots/spaces, and
+  Windows device names (`CON`, `NUL`, `COM1`, ...); `.` and `..` become
+  `%2E`/`%2E%2E`. Every resolved path is checked to stay inside `--out`.
 * `watch` validates the workflow before installing watchers, so a
   missing or invalid file exits with its documented code instead of
   waiting forever; a later broken intermediate edit is reported and
@@ -191,6 +193,12 @@ Recorded so parity claims stay honest:
   foundation plus engine in a browser-globals realm (no Node globals);
   the real Chromium parity test runs when Playwright and its browser are
   installed. `site/` does not expose the workflow engine.
+* **Registry scope.** `listNodes()`/`getNodeManifest()` expose the curated
+  semantic catalogue (18 manifests) plus nodes registered at runtime with
+  `registerNode()`. The Rust foundation also generates `RawWasm` manifests
+  from the `src/ffi.rs` exports, but this package does not mirror or execute
+  them: a workflow that uses a raw WASM node kind validates against the Rust
+  foundation yet is `UNKNOWN_NODE_TYPE` here.
 
 ## Rebuilding the shared WASM core
 
