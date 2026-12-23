@@ -3284,6 +3284,7 @@ export default function App() {
               wasm={wasm}
               sampleSeries={workflowSample}
               dataLabel={workflowSample?.label}
+              active={activeTab === "workflow"}
             />
           </TabsContent>
 

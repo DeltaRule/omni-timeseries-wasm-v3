@@ -24,6 +24,8 @@ export interface WorkflowTabProps {
   sampleSeries: SampleSeries | null;
   /** Shown next to the toolbar so users know which data feeds the graph. */
   dataLabel?: string;
+  /** When false, global keyboard shortcuts are disabled (e.g. tab hidden). */
+  active?: boolean;
 }
 
 function Notice({
@@ -104,14 +106,14 @@ function WorkflowWorkspace({
   );
 }
 
-export function WorkflowTab({ wasm, sampleSeries, dataLabel }: WorkflowTabProps) {
+export function WorkflowTab({ wasm, sampleSeries, dataLabel, active = true }: WorkflowTabProps) {
   const reduceMotion = useReducedMotion();
   const executor = useMemo(
     () => createLocalExecutor({ wasm, sampleSeries }),
     [wasm, sampleSeries],
   );
   const editor = useWorkflowEditor({ executor });
-  useWorkflowShortcuts(editor);
+  useWorkflowShortcuts(editor, active);
   const label =
     dataLabel ??
     (sampleSeries
