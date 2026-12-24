@@ -291,7 +291,11 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
       }
       const check = lastCheckRef.current;
       lastCheckRef.current = null;
-      if (check && !check.ok) {
+      // Only show a reason when the drag ended on a real port target (an
+      // actual invalid connection attempt). Dropping on the pane or a node
+      // body cancels the drag without a specific port.
+      const attemptedTarget = connectionState.toHandle != null;
+      if (attemptedTarget && check && !check.ok) {
         setHint({
           code: check.code ?? "PORT_INCOMPATIBLE",
           reason: check.reason ?? "connection is not allowed",
