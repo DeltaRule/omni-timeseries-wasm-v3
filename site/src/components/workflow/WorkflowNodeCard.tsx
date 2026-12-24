@@ -84,7 +84,7 @@ export function PortRow({
       {!isInput && handle}
       <span
         role="tooltip"
-        className="pointer-events-none absolute bottom-full left-0 z-30 hidden w-max max-w-[240px] rounded border border-slate-300 bg-slate-900 px-2 py-1 text-[10px] leading-snug text-white shadow-lg group-hover:block group-focus-within:block"
+        className="pointer-events-none absolute bottom-full left-0 z-30 hidden w-max max-w-[240px] rounded border border-slate-300 bg-slate-900 px-2 py-1 text-[10px] leading-snug text-white shadow-lg group-hover:block"
       >
         <strong>{name}</strong>: {type}
         {optional ? " (optional)" : ""} — {description}

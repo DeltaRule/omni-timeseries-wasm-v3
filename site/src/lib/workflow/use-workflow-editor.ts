@@ -348,7 +348,11 @@ export function useWorkflowEditor(
   }, [deleteItems, selectedEdgeIds, selectedNodeIds]);
 
   const beginNodeDrag = useCallback(() => {
-    dragSnapshotRef.current = graphRef.current;
+    // Only the first drag start in a multi-node drag may capture the
+    // pre-drag snapshot; later starts must not overwrite it.
+    if (dragSnapshotRef.current === null) {
+      dragSnapshotRef.current = graphRef.current;
+    }
   }, []);
 
   const moveNodes = useCallback(

@@ -763,8 +763,8 @@ export class WorkflowRuntime {
       order = topologicalOrder(this.graph);
     } catch (error) {
       // Never silently schedule a cyclic graph in node order: report the
-      // coded error, drop the one-shot request, and let recompute() paint
-      // the cycle nodes/edges. Live mode may still run independent parts.
+      // coded error and let recompute() paint the cycle nodes/edges. Live
+      // mode may still run independent parts.
       order = this.graph.nodes.map((node) => node.id);
       this.noteCycle(this.cycleNodes);
       if (this.cycleNodes.size === 0) {
@@ -774,8 +774,12 @@ export class WorkflowRuntime {
           error instanceof Error ? error.message : String(error),
         );
       }
-      this.runRequested = false;
-      this.forced.clear();
+      // Only cycle nodes lose their forced one-shot intent; runnable nodes
+      // keep running so a cycle in one part of the graph does not cancel
+      // work elsewhere. runRequested is cleared by the completion check.
+      for (const id of this.cycleNodes) {
+        this.forced.delete(id);
+      }
     }
     const byId = new Map(this.graph.nodes.map((node) => [node.id, node]));
     for (const id of order) {

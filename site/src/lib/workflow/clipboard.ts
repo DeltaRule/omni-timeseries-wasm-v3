@@ -5,7 +5,7 @@
 // internal edges only, and is offset from the source so it is visible.
 // Malformed payloads raise the ticket's exact CLIPBOARD_INVALID code.
 
-import { nextNodeId } from "./graph";
+import { nextNodeId, validateConnection } from "./graph";
 import type { ManifestLookup } from "./graph";
 import {
   WORKFLOW_ERROR,
@@ -303,12 +303,36 @@ export function pasteClipboard(
   }));
   const usedEdges = new Set(graph.edges.map((edge) => edge.id));
   const edgeIds = allocateIds("edge", usedEdges, payload.edges.length);
-  const pastedEdges: GraphEdge[] = payload.edges.map((edge, index) => ({
-    id: edgeIds[index],
-    from: { node: idMap.get(edge.from.node) as string, port: edge.from.port },
-    to: { node: idMap.get(edge.to.node) as string, port: edge.to.port },
-    ...(edge.invalidReason ? { invalidReason: edge.invalidReason } : {}),
-  }));
+  // Validate every preserved-valid pasted edge against the graph being
+  // built so a hostile clipboard cannot introduce cycles, duplicate target
+  // inputs or type-incompatible connections.
+  const pastedEdges: GraphEdge[] = [];
+  const workingGraph: WorkflowGraph = {
+    nodes: [...graph.nodes, ...pastedNodes],
+    edges: [...graph.edges],
+  };
+  for (let index = 0; index < payload.edges.length; index += 1) {
+    const edge = payload.edges[index];
+    const fromNode = idMap.get(edge.from.node) as string;
+    const toNode = idMap.get(edge.to.node) as string;
+    const pastedEdge: GraphEdge = {
+      id: edgeIds[index],
+      from: { node: fromNode, port: edge.from.port },
+      to: { node: toNode, port: edge.to.port },
+      ...(edge.invalidReason ? { invalidReason: edge.invalidReason } : {}),
+    };
+    if (!edge.invalidReason) {
+      const check = validateConnection(workingGraph, manifests, pastedEdge.from, pastedEdge.to);
+      if (!check.ok) {
+        throw new WorkflowEditorError(
+          (check.code ?? WORKFLOW_ERROR.PORT_INCOMPATIBLE) as any,
+          check.reason ?? "invalid pasted connection",
+        );
+      }
+    }
+    pastedEdges.push(pastedEdge);
+    workingGraph.edges = [...workingGraph.edges, pastedEdge];
+  }
   return {
     graph: {
       nodes: [...graph.nodes, ...pastedNodes],
