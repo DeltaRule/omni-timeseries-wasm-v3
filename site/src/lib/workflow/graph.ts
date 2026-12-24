@@ -142,7 +142,10 @@ export function validateConnection(
     };
   }
   const occupied = graph.edges.find(
-    (edge) => edge.to.node === to.node && edge.to.port === to.port,
+    (edge) =>
+      edge.to.node === to.node &&
+      edge.to.port === to.port &&
+      !edge.invalidReason,
   );
   if (occupied) {
     return {
@@ -402,6 +405,9 @@ export function edgesOfNode(
 export function downstreamOf(graph: WorkflowGraph, nodeIds: readonly string[]): Set<string> {
   const outgoing = new Map<string, string[]>();
   for (const edge of graph.edges) {
+    if (edge.invalidReason) {
+      continue;
+    }
     const list = outgoing.get(edge.from.node) ?? [];
     list.push(edge.to.node);
     outgoing.set(edge.from.node, list);

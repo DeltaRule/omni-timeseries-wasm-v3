@@ -411,7 +411,8 @@ test("renders and keeps interacting with 120 nodes responsively", async ({ page 
     await page.mouse.up();
     expect(Date.now() - dragStarted).toBeLessThan(5_000);
     const after = await target.boundingBox();
-    expect(after?.x).not.toBe(before.x);
+    expect(after).toBeTruthy();
+    expect(after!.x).not.toBe(before.x);
   }
 
   const interactionStarted = Date.now();

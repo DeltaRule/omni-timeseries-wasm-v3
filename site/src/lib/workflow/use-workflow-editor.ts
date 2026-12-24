@@ -130,6 +130,26 @@ function defaultPosition(graph: WorkflowGraph): Point {
   return { x: 80, y: 80 };
 }
 
+
+function isJsonValue(value: unknown): value is import("./types").JsonValue {
+  if (value === null) return true;
+  switch (typeof value) {
+    case "string":
+    case "boolean":
+      return true;
+    case "number":
+      return Number.isFinite(value);
+    case "object":
+      if (Array.isArray(value)) return value.every(isJsonValue);
+      if (value !== null) {
+        return Object.values(value as Record<string, unknown>).every(isJsonValue);
+      }
+      return false;
+    default:
+      return false;
+  }
+}
+
 export function useWorkflowEditor(
   options: WorkflowEditorOptions = {},
 ): WorkflowEditor {
@@ -148,6 +168,7 @@ export function useWorkflowEditor(
   const [notice, setNotice] = useState<WorkflowNotice | null>(null);
   const noticeIdRef = useRef(0);
   const clipboardRef = useRef<ClipboardPayload | null>(null);
+  const pasteCountRef = useRef(0);
   const [canPaste, setCanPaste] = useState(false);
   const dragSnapshotRef = useRef<WorkflowGraph | null>(null);
 
@@ -357,9 +378,18 @@ export function useWorkflowEditor(
       const current = graphRef.current;
       // `undefined` means "use the manifest default": drop the key instead
       // of storing an empty string or an undefined value.
-      const cleaned = Object.fromEntries(
-        Object.entries(params).filter(([, value]) => value !== undefined),
-      );
+      const cleaned: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(params)) {
+        if (value === undefined) {
+          continue;
+        }
+        // Drop anything that is not finite JSON so fingerprints and
+        // clipboard round-trips never throw on BigInt/circular/function.
+        if (!isJsonValue(value)) {
+          continue;
+        }
+        cleaned[key] = value;
+      }
       const next: WorkflowGraph = {
         ...current,
         nodes: current.nodes.map((node) =>
@@ -430,7 +460,13 @@ export function useWorkflowEditor(
       return;
     }
     try {
-      const result = pasteClipboard(graphRef.current, payload, manifests);
+      pasteCountRef.current += 1;
+      const result = pasteClipboard(
+        graphRef.current,
+        payload,
+        manifests,
+        32 * pasteCountRef.current,
+      );
       commit(reconcileEdges(result.graph, manifests));
       select(result.nodeIds, result.edgeIds);
       showNotice("info", `Pasted ${result.nodeIds.length} node(s)`);

@@ -22,6 +22,19 @@ export function WorkflowTreeFallback({
 }: WorkflowTreeFallbackProps) {
   const [kind, setKind] = useState(catalog[0]?.name ?? "");
   const [pendingSource, setPendingSource] = useState<PortRef | null>(null);
+
+  // Drop a pending connection source whose node no longer exists (deleted via
+  // canvas, inspector, keyboard or tree) so the UI never offers a connect to
+  // a missing node.
+  useEffect(() => {
+    if (
+      pendingSource &&
+      !editor.graph.nodes.some((node) => node.id === pendingSource.node)
+    ) {
+      setPendingSource(null);
+      setMessage(null);
+    }
+  }, [editor.graph.nodes, pendingSource]);
   const [message, setMessage] = useState<string | null>(null);
   const summaryRef = useRef<HTMLElement>(null);
   const nodeButtonRefs = useRef(new Map<string, HTMLButtonElement>());

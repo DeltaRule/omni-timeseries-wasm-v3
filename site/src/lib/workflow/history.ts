@@ -72,6 +72,9 @@ export class HistoryStack<T> {
       );
     }
     this.past.push(current);
+    if (this.past.length > this.limit) {
+      this.past.shift();
+    }
     return next;
   }
 

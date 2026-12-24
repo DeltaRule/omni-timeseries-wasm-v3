@@ -443,7 +443,11 @@ export class WorkflowRuntime {
     if (missingRequirements(manifest, node.params, connected).length > 0) {
       return "unconfigured";
     }
-    const upstream = this.upstreamNodeIds(node.id).map((id) => this.stateOf(id));
+    const upstreamIds = this.upstreamNodeIds(node.id);
+    if (upstreamIds.some((id) => this.cycleNodes.has(id))) {
+      return "blocked";
+    }
+    const upstream = upstreamIds.map((id) => this.stateOf(id));
     if (upstream.some((state) => state === "error" || state === "blocked")) {
       return "blocked";
     }
@@ -489,15 +493,16 @@ export class WorkflowRuntime {
         continue;
       }
       const current = this.states.get(id) ?? { ...IDLE_STATE };
-      if (this.controllers.has(id)) {
-        continue; // running nodes keep their state until they settle
-      }
       if (this.cycleNodes.has(id)) {
-        // A cycle can never be scheduled; topologicalOrder rejects it and
-        // the canvas must say why instead of leaving amber/stale nodes.
-        // Forget any previous run stamp: keeping it would make the stored
-        // cycle error look like a settled run result and it would survive
-        // the cycle being removed.
+        // A cycle can never be scheduled. Abort any in-flight run and
+        // forget any previous run stamp so the stored cycle error does not
+        // masquerade as a settled result, and so it clears once the cycle
+        // is removed.
+        const controller = this.controllers.get(id);
+        if (controller) {
+          this.invalidated.add(id);
+          controller.abort();
+        }
         this.lastRunFingerprint.delete(id);
         this.states.set(id, {
           ...current,
@@ -505,6 +510,9 @@ export class WorkflowRuntime {
           error: `CYCLE_DETECTED: node ${id} is on a dependency cycle`,
         });
         continue;
+      }
+      if (this.controllers.has(id)) {
+        continue; // running nodes keep their state until they settle
       }
       const manifest = this.manifests.get(node.kind);
       const fingerprint = this.fingerprints.get(node.id) ?? "";
@@ -828,11 +836,16 @@ export class WorkflowRuntime {
     for (const edge of this.validIncoming(node.id)) {
       connected.add(edge.to.port);
       const sourceOutputs = this.outputs.get(edge.from.node);
-      if (!sourceOutputs || !(edge.from.port in sourceOutputs)) {
+      if (
+        !sourceOutputs ||
+        typeof sourceOutputs !== "object" ||
+        Array.isArray(sourceOutputs) ||
+        !(edge.from.port in sourceOutputs)
+      ) {
         missing.push(`${edge.from.node}:${edge.from.port} has no output yet`);
         continue;
       }
-      inputs[edge.to.port] = sourceOutputs[edge.from.port];
+      inputs[edge.to.port] = (sourceOutputs as Record<string, unknown>)[edge.from.port];
     }
     // Literal values for unconnected inputs (raw WASM scalars/booleans have
     // no ParamSpec: the inspector stores them on the port name). A connected

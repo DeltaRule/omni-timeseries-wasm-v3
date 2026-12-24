@@ -18,6 +18,12 @@ import {
 
 export const CLIPBOARD_VERSION = 1 as const;
 
+/** Reasonable import limits so a hostile/large clipboard cannot freeze the UI. */
+export const CLIPBOARD_MAX_NODES = 1000;
+export const CLIPBOARD_MAX_EDGES = 5000;
+export const CLIPBOARD_MAX_STRING = 10_000;
+export const CLIPBOARD_MAX_DEPTH = 32;
+
 export interface ClipboardPayload {
   version: typeof CLIPBOARD_VERSION;
   nodes: GraphNode[];
@@ -41,22 +47,28 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isJsonValue(value: unknown): value is JsonValue {
+function isJsonValue(value: unknown, depth = 0): value is JsonValue {
+  if (depth > CLIPBOARD_MAX_DEPTH) {
+    return false;
+  }
   if (
     value === null ||
     typeof value === "string" ||
     typeof value === "boolean"
   ) {
+    if (typeof value === "string" && value.length > CLIPBOARD_MAX_STRING) {
+      return false;
+    }
     return true;
   }
   if (typeof value === "number") {
     return Number.isFinite(value);
   }
   if (Array.isArray(value)) {
-    return value.every(isJsonValue);
+    return value.every((entry) => isJsonValue(entry, depth + 1));
   }
   if (isPlainObject(value)) {
-    return Object.values(value).every(isJsonValue);
+    return Object.values(value).every((entry) => isJsonValue(entry, depth + 1));
   }
   return false;
 }
@@ -73,8 +85,12 @@ export function copySelection(
   // without nodes would be unpasteable.
   for (const edge of graph.edges) {
     if (extraEdges.has(edge.id)) {
-      selected.add(edge.from.node);
-      selected.add(edge.to.node);
+      const sourceExists = graph.nodes.some((node) => node.id === edge.from.node);
+      const targetExists = graph.nodes.some((node) => node.id === edge.to.node);
+      if (sourceExists && targetExists) {
+        selected.add(edge.from.node);
+        selected.add(edge.to.node);
+      }
     }
   }
   const nodes = graph.nodes.filter((node) => selected.has(node.id));
@@ -107,6 +123,12 @@ export function parseClipboard(value: unknown): ClipboardPayload {
   if (!Array.isArray(value.nodes) || !Array.isArray(value.edges)) {
     invalid("nodes and edges must be arrays");
   }
+  if (value.nodes.length > CLIPBOARD_MAX_NODES) {
+    invalid(`too many nodes (${value.nodes.length} > ${CLIPBOARD_MAX_NODES})`);
+  }
+  if (value.edges.length > CLIPBOARD_MAX_EDGES) {
+    invalid(`too many edges (${value.edges.length} > ${CLIPBOARD_MAX_EDGES})`);
+  }
   const seen = new Set<string>();
   const nodes: GraphNode[] = value.nodes.map((raw) => {
     if (!isPlainObject(raw)) {
@@ -116,12 +138,18 @@ export function parseClipboard(value: unknown): ClipboardPayload {
     if (typeof id !== "string" || id === "") {
       invalid("node id must be a non-empty string");
     }
+    if (id.length > CLIPBOARD_MAX_STRING) {
+      invalid("node id is too long");
+    }
     if (seen.has(id)) {
       invalid(`duplicate node id ${id}`);
     }
     seen.add(id);
     if (typeof kind !== "string" || kind === "") {
       invalid("node kind must be a non-empty string");
+    }
+    if (kind.length > CLIPBOARD_MAX_STRING) {
+      invalid("node kind is too long");
     }
     if (!isPlainObject(params) || !isJsonValue(params)) {
       invalid("node params must be finite JSON");

@@ -67,6 +67,11 @@
   outline-offset: 2px;
 }
 
+.react-flow__node:focus-visible .wf-node-card {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
 .wf-node-error {
   border-color: #fca5a5;
 }
