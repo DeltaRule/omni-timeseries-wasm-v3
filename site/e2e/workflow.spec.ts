@@ -180,6 +180,17 @@ test("shows a red edge from a failed upstream node", async ({ page }) => {
   ).toHaveCount(1);
   await expect(page.locator(".wf-edge-red")).toHaveCount(1);
   await expect(page.locator(".wf-edge-green")).toHaveCount(1);
+
+  // Minimap reflects node status colours (red for error/blocked, green for success).
+  const minimapNodes = page
+    .getByLabel("Workflow minimap")
+    .locator(".react-flow__minimap-node");
+  await expect(minimapNodes).toHaveCount(3);
+  const fills = await minimapNodes.evaluateAll((nodes) =>
+    nodes.map((node) => getComputedStyle(node).fill),
+  );
+  expect(fills).toContain("rgb(239, 68, 68)");
+  expect(fills).toContain("rgb(16, 185, 129)");
 });
 
 test("shows blue running edges with a slow source", async ({ page }) => {
@@ -188,6 +199,15 @@ test("shows blue running edges with a slow source", async ({ page }) => {
   await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
   await expect(page.locator(".wf-edge-blue").first()).toBeAttached();
   await expect(page.getByText("Running").first()).toBeVisible();
+  // Minimap reflects running/queued state colour while work is in flight.
+  const minimapNodes = page
+    .getByLabel("Workflow minimap")
+    .locator(".react-flow__minimap-node");
+  await expect(minimapNodes).toHaveCount(3);
+  const fills = await minimapNodes.evaluateAll((nodes) =>
+    nodes.map((node) => getComputedStyle(node).fill),
+  );
+  expect(fills).toContain("rgb(14, 165, 233)");
   await expect(page.locator(".wf-edge-green")).toHaveCount(2, {
     timeout: 15_000,
   });
@@ -239,6 +259,17 @@ test("shows amber stale edges after editing a parameter", async ({ page }) => {
   await order.press("Enter");
   await expect(page.locator(".wf-edge-amber").first()).toBeAttached();
   await expect(page.getByText("Stale").first()).toBeVisible();
+
+  // Minimap reflects stale (amber) and still-success (green) node states.
+  const minimapNodes = page
+    .getByLabel("Workflow minimap")
+    .locator(".react-flow__minimap-node");
+  await expect(minimapNodes).toHaveCount(3);
+  const fills = await minimapNodes.evaluateAll((nodes) =>
+    nodes.map((node) => getComputedStyle(node).fill),
+  );
+  expect(fills).toContain("rgb(245, 158, 11)");
+  expect(fills).toContain("rgb(16, 185, 129)");
 });
 
 test("renders an accessible minimap and grid", async ({ page }) => {
