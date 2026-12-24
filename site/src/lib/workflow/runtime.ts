@@ -307,6 +307,9 @@ export class WorkflowRuntime {
     const visiting = new Set<string>();
     const incoming = new Map<string, GraphEdge[]>();
     for (const edge of this.graph.edges) {
+      if (edge.invalidReason) {
+        continue;
+      }
       const list = incoming.get(edge.to.node) ?? [];
       list.push(edge);
       incoming.set(edge.to.node, list);

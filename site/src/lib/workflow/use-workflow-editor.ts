@@ -117,7 +117,7 @@ function defaultPosition(graph: WorkflowGraph): Point {
   const occupied = new Set(
     graph.nodes.map((node) => `${node.position.x}:${node.position.y}`),
   );
-  let index = graph.nodes.length;
+  let index = 0;
   for (let guard = 0; guard < 10_000; guard += 1, index += 1) {
     const candidate = {
       x: 80 + (index % 4) * 280,
