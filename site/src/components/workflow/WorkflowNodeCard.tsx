@@ -52,6 +52,7 @@ export function PortRow({
   description,
 }: PortRowProps) {
   const isInput = direction === "input";
+  const tooltipId = `port-tip-${direction}-${name.replace(/[^A-Za-z0-9_-]/g, "_")}`;
   const handle = (
     <Handle
       id={name}
@@ -68,6 +69,8 @@ export function PortRow({
       className={`group relative flex items-center gap-1.5 text-[11px] ${
         isInput ? "" : "justify-end text-right"
       }`}
+      tabIndex={0}
+      aria-describedby={tooltipId}
     >
       {isInput && handle}
       <span className="truncate font-medium text-slate-700">{name}</span>
@@ -83,8 +86,9 @@ export function PortRow({
       ) : null}
       {!isInput && handle}
       <span
+        id={tooltipId}
         role="tooltip"
-        className="pointer-events-none absolute bottom-full left-0 z-30 hidden w-max max-w-[240px] rounded border border-slate-300 bg-slate-900 px-2 py-1 text-[10px] leading-snug text-white shadow-lg group-hover:block"
+        className="pointer-events-none absolute bottom-full left-0 z-30 hidden w-max max-w-[240px] rounded border border-slate-300 bg-slate-900 px-2 py-1 text-[10px] leading-snug text-white shadow-lg group-hover:block group-focus-within:block"
       >
         <strong>{name}</strong>: {type}
         {optional ? " (optional)" : ""} — {description}
