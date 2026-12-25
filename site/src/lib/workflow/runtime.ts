@@ -262,6 +262,13 @@ export class WorkflowRuntime {
   }
 
   setGraph(graph: WorkflowGraph): void {
+    // Position-only updates (dragging) do not change topology, params or
+    // execution, so skip the O(n) recompute/pump that would otherwise run
+    // on every pointer move and freeze large canvases.
+    if (this.isPositionOnlyChange(graph)) {
+      this.graph = graph;
+      return;
+    }
     this.graph = graph;
     const known = new Set(graph.nodes.map((node) => node.id));
     for (const id of [...this.states.keys()]) {
@@ -287,6 +294,40 @@ export class WorkflowRuntime {
     if (this.live) {
       this.pump();
     }
+  }
+
+  private isPositionOnlyChange(graph: WorkflowGraph): boolean {
+    if (this.graph.nodes.length !== graph.nodes.length) {
+      return false;
+    }
+    if (this.graph.edges.length !== graph.edges.length) {
+      return false;
+    }
+    const nodeById = new Map(this.graph.nodes.map((node) => [node.id, node]));
+    for (const node of graph.nodes) {
+      const previous = nodeById.get(node.id);
+      if (!previous) {
+        return false;
+      }
+      if (previous.kind !== node.kind) {
+        return false;
+      }
+      if (JSON.stringify(previous.params) !== JSON.stringify(node.params)) {
+        return false;
+      }
+      if (previous.position.x === node.position.x && previous.position.y === node.position.y) {
+        // position unchanged is fine; any other difference handled below
+      }
+    }
+    // Edges must be identical (ids, endpoints, invalidReason).
+    const edgeKey = (edge: GraphEdge) =>
+      `${edge.id}:${edge.from.node}:${edge.from.port}->${edge.to.node}:${edge.to.port}:${edge.invalidReason ?? ""}`;
+    const previousEdges = this.graph.edges.map(edgeKey).sort().join("|");
+    const nextEdges = graph.edges.map(edgeKey).sort().join("|");
+    if (previousEdges !== nextEdges) {
+      return false;
+    }
+    return true;
   }
 
   getGraph(): WorkflowGraph {
@@ -486,8 +527,16 @@ export class WorkflowRuntime {
     let order: string[];
     try {
       order = topologicalOrder(this.graph);
-    } catch {
+    } catch (error) {
       order = this.graph.nodes.map((node) => node.id);
+      this.noteCycle(this.cycleNodes);
+      if (this.cycleNodes.size === 0) {
+        this.log(
+          "error",
+          "topology_error",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
     }
     const byId = new Map(this.graph.nodes.map((node) => [node.id, node]));
     for (const id of order) {
@@ -885,6 +934,8 @@ export class WorkflowRuntime {
         error: null,
       });
       this.notify();
+      this.recompute();
+      this.pump();
       return;
     }
     const { inputs, missing } = this.gatherInputs(node);
@@ -895,6 +946,8 @@ export class WorkflowRuntime {
         error: `Blocked: ${missing.join("; ")}`,
       });
       this.notify();
+      this.recompute();
+      this.pump();
       return;
     }
     const controller = new AbortController();

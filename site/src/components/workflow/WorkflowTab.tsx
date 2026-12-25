@@ -32,6 +32,8 @@ export interface WorkflowTabProps {
   initialGraph?: WorkflowGraph;
   /** Optional executor override (the E2E harness uses a controllable one). */
   executor?: NodeExecutor;
+  /** Optional raw document fed to `input.raw` nodes. */
+  rawInput?: unknown;
 }
 
 function Notice({
@@ -129,12 +131,13 @@ export function WorkflowTab({
   active = true,
   initialGraph,
   executor: executorOverride,
+  rawInput,
 }: WorkflowTabProps) {
   const reduceMotion = useReducedMotion();
   const shortcutScopeRef = useRef<HTMLDivElement>(null);
   const localExecutor = useMemo(
-    () => createLocalExecutor({ wasm, sampleSeries }),
-    [wasm, sampleSeries],
+    () => createLocalExecutor({ wasm, sampleSeries, rawInput }),
+    [wasm, sampleSeries, rawInput],
   );
   const executor = executorOverride ?? localExecutor;
   const editor = useWorkflowEditor({ executor, initialGraph });

@@ -198,24 +198,52 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
   const onNodesChange = useCallback(
     (changes: NodeChangeset<WorkflowFlowNode>) => {
       const positions: Record<string, { x: number; y: number }> = {};
+      let selection: string[] | null = null;
       for (const change of changes) {
         if (change.type === "position" && change.position) {
           positions[change.id] = change.position;
         }
+        if (change.type === "select") {
+          selection ??= [...editor.selectedNodeIds];
+          if (change.selected) {
+            if (!selection.includes(change.id)) {
+              selection.push(change.id);
+            }
+          } else {
+            selection = selection.filter((id) => id !== change.id);
+          }
+        }
       }
       if (Object.keys(positions).length > 0) {
         editor.moveNodes(positions);
+      }
+      if (selection !== null) {
+        editor.select(selection, editor.selectedEdgeIds);
       }
     },
     [editor],
   );
 
   const onEdgesChange = useCallback(
-    (_changes: EdgeChangeset<WorkflowFlowEdge>) => {
-      // Selection is handled by onSelectionChange. Edge removal is handled
-      // by keyboard shortcuts / toolbar, so we intentionally ignore it here.
+    (changes: EdgeChangeset<WorkflowFlowEdge>) => {
+      let selection: string[] | null = null;
+      for (const change of changes) {
+        if (change.type === "select") {
+          selection ??= [...editor.selectedEdgeIds];
+          if (change.selected) {
+            if (!selection.includes(change.id)) {
+              selection.push(change.id);
+            }
+          } else {
+            selection = selection.filter((id) => id !== change.id);
+          }
+        }
+      }
+      if (selection !== null) {
+        editor.select(editor.selectedNodeIds, selection);
+      }
     },
-    [],
+    [editor],
   );
 
   const isValidConnection = useCallback(

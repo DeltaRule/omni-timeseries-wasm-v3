@@ -329,6 +329,20 @@ export function pasteClipboard(
           check.reason ?? "invalid pasted connection",
         );
       }
+    } else {
+      // Preserved-invalid edges still occupy their target input, so a
+      // pasted duplicate cannot land on top of an existing connection.
+      const occupied = workingGraph.edges.find(
+        (existing) =>
+          existing.to.node === pastedEdge.to.node &&
+          existing.to.port === pastedEdge.to.port,
+      );
+      if (occupied) {
+        throw new WorkflowEditorError(
+          WORKFLOW_ERROR.PORT_INCOMPATIBLE,
+          `input ${pastedEdge.to.node}:${pastedEdge.to.port} is already connected`,
+        );
+      }
     }
     pastedEdges.push(pastedEdge);
     workingGraph.edges = [...workingGraph.edges, pastedEdge];

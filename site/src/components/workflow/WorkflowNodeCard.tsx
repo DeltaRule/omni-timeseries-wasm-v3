@@ -58,7 +58,7 @@ export function PortRow({
       id={name}
       type={isInput ? "target" : "source"}
       position={isInput ? Position.Left : Position.Right}
-      className="wf-handle"
+      className="wf-handle pointer-events-auto"
       aria-label={`${name} ${direction} port, type ${type}${optional ? ", optional" : ""}`}
       title={`${name}: ${type}`}
       style={{ position: "relative", transform: "none", top: "auto", left: "auto", right: "auto" }}
@@ -66,7 +66,7 @@ export function PortRow({
   );
   return (
     <div
-      className={`group relative flex items-center gap-1.5 text-[11px] ${
+      className={`group pointer-events-none relative flex items-center gap-1.5 text-[11px] ${
         isInput ? "" : "justify-end text-right"
       }`}
       tabIndex={0}
