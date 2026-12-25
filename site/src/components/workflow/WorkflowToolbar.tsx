@@ -117,7 +117,11 @@ export function WorkflowToolbar({
       >
         <Copy className="h-3.5 w-3.5" aria-hidden />
       </ToolButton>
-      <ToolButton label="Paste (Ctrl/Cmd+V)" onClick={editor.paste}>
+      <ToolButton
+        label="Paste (Ctrl/Cmd+V)"
+        onClick={editor.paste}
+        disabled={!editor.canPaste}
+      >
         <ClipboardPaste className="h-3.5 w-3.5" aria-hidden />
       </ToolButton>
       <ToolButton
