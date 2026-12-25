@@ -312,7 +312,10 @@ export class WorkflowRuntime {
       if (previous.kind !== node.kind) {
         return false;
       }
-      if (JSON.stringify(previous.params) !== JSON.stringify(node.params)) {
+      // Params are immutable references in the editor: a position-only drag
+      // keeps the same object, while an edit replaces it. Comparing by
+      // reference avoids an O(n) JSON serialisation on every pointer move.
+      if (previous.params !== node.params) {
         return false;
       }
       if (previous.position.x === node.position.x && previous.position.y === node.position.y) {
