@@ -107,6 +107,24 @@ describe("connection validation", () => {
     expect(check.code).toBe(WORKFLOW_ERROR.PORT_INCOMPATIBLE);
   });
 
+  it("treats a preserved invalid edge as occupying its target input", () => {
+    const g = graph(
+      [node("a", "source"), node("a2", "source"), node("b", "sink")],
+      [
+        {
+          id: "edge-1",
+          from: { node: "a", port: "series" },
+          to: { node: "b", port: "series" },
+          invalidReason: `${WORKFLOW_ERROR.PORT_INCOMPATIBLE}: port no longer exists`,
+        },
+      ],
+    );
+    const check = validateConnection(g, LOOKUP, { node: "a2", port: "series" }, { node: "b", port: "series" });
+    expect(check.ok).toBe(false);
+    expect(check.occupiedEdgeId).toBe("edge-1");
+    expect(check.code).toBe(WORKFLOW_ERROR.PORT_INCOMPATIBLE);
+  });
+
   it("detects cycles including self-loops", () => {
     const g = graph(
       [node("a", "relay"), node("b", "relay")],

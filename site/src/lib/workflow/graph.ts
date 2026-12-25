@@ -141,11 +141,12 @@ export function validateConnection(
       output,
     };
   }
+  // Invalid (preserved) edges still occupy their target input: a port that
+  // currently carries a red preserved edge cannot accept a second
+  // connection, otherwise undo could resurrect the preserved edge and leave
+  // two valid edges into one input.
   const occupied = graph.edges.find(
-    (edge) =>
-      edge.to.node === to.node &&
-      edge.to.port === to.port &&
-      !edge.invalidReason,
+    (edge) => edge.to.node === to.node && edge.to.port === to.port,
   );
   if (occupied) {
     return {
