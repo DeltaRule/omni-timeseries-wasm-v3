@@ -3,16 +3,22 @@ FROM omni-worker:latest
 # verified against SciPy, statsmodels and scikit-learn on real time-series data.
 # System build tools are installed below at image-build time.
 
-# nodejs (20.x on Debian trixie, satisfying the Node >= 20 requirement of
-# demo/demo.web.test.mjs) runs `wasm-pack test --node`,
-# examples/node_placeholder.cjs and `node --test demo/demo.test.mjs`;
-# npm (a separate Debian package -- nodejs does not bundle or depend on
-# it) runs `npm ci`/`npm test`/`npm run build` for site/ in
-# site/build.sh and the site-build pre-commit hook;
-# libgomp1 is the OpenMP runtime used by the NumPy/SciPy/scikit-learn
-# wheels (as in the project Dockerfile).
+# System build tools and libraries: build-essential/pkg-config/cmake/clang
+# for native compilation (openssl-sys, etc.); libssl-dev for TLS;
+# binaryen for wasm-opt; libgomp1 for NumPy/SciPy/scikit-learn wheels;
+# python3/python3-pip/python3-venv for the verification harness;
+# curl/git/jq/ripgrep/unzip/ca-certificates/gnupg for fetching and tooling.
 USER root
-RUN DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev clang libclang-dev cmake binaryen ca-certificates curl git jq ripgrep unzip libgomp1 nodejs npm python3 python3-pip python3-venv && rm -rf /var/lib/apt/lists/*
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev clang libclang-dev cmake binaryen ca-certificates curl git gnupg jq ripgrep unzip libgomp1 python3 python3-pip python3-venv && rm -rf /var/lib/apt/lists/*
+
+# Node.js >= 22 (node/package.json engines requires >=22) runs
+# `wasm-pack test --node`, examples/node_placeholder.cjs,
+# `node --test demo/demo.test.mjs`, the node/ package tests/CLI,
+# and the JS build checks in site/. npm (bundled with the NodeSource
+# nodejs package) runs `npm ci`/`npm test`/`npm run build` for site/
+# in site/build.sh and the site-build pre-commit hook.
+ARG NODE_MAJOR=22
+RUN curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/*
 
 # Playwright Chromium for browser-based wasm/UI tests. Chromium needs OS
 # libraries that are not in the base image (libnss3, libgbm1, libatk-1.0-0,
@@ -21,7 +27,7 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteract
 # `install --with-deps` installs them via apt as root. The browser is baked
 # into the image (not downloaded per worker pod) under
 # PLAYWRIGHT_BROWSERS_PATH, which the runtime/workspace also sees. The
-# version must stay in sync with site/package-lock.json.
+# version must stay in sync with node/package.json (playwright devDependency).
 ARG PLAYWRIGHT_VERSION=1.66.1
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN npm install -g playwright@${PLAYWRIGHT_VERSION} && DEBIAN_FRONTEND=noninteractive playwright install --with-deps chromium && chmod -R a+rX /opt/ms-playwright && rm -rf /var/lib/apt/lists/* /root/.npm /root/.cache
@@ -34,7 +40,7 @@ USER worker
 # stack (the mise-managed Python is 3.12 and carries none of the pinned
 # packages). The --user install below then lands in the 3.13 user site,
 # which PYTHONPATH also names explicitly.
-ENV HOME="/home/worker" PATH="/home/worker/.cargo/bin:/home/worker/.local/bin:/usr/local/bin:/usr/bin:$PATH" CARGO_HOME="/home/worker/.cargo" RUSTUP_HOME="/home/worker/.rustup" PYTHONPATH="/home/worker/.local/lib/python3.13/site-packages" NODE_PATH="/usr/local/lib/node_modules"
+ENV HOME="/home/worker" PATH="/home/worker/.cargo/bin:/home/worker/.local/bin:/usr/local/bin:/usr/bin:$PATH" CARGO_HOME="/home/worker/.cargo" RUSTUP_HOME="/home/worker/.rustup" PYTHONPATH="/home/worker/.local/lib/python3.13/site-packages" NODE_PATH="/usr/lib/node_modules:/usr/local/lib/node_modules"
 
 # Python verification stack (SciPy / statsmodels / scikit-learn and friends),
 # pinned exactly as in requirements-verification.txt (direct and transitive
