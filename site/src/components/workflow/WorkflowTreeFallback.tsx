@@ -290,7 +290,7 @@ export function WorkflowTreeFallback({
                                   pendingSource?.node === node.id &&
                                   pendingSource?.port === port.name
                                 }
-                                aria-label={`Connect from output ${port.name} of node ${node.id}, type ${port.type}`}
+                                aria-label={`Connect from output ${port.name} of node ${node.id}, type ${port.type}${port.optional ? ", optional" : ""}`}
                                 className={`w-full rounded border px-1 py-0.5 text-left text-[10px] hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
                                   pendingSource?.node === node.id &&
                                   pendingSource?.port === port.name
@@ -299,6 +299,7 @@ export function WorkflowTreeFallback({
                                 }`}
                               >
                                 {port.name} · {port.type}
+                                {port.optional ? " (optional)" : ""}
                                 <ArrowRight className="ml-1 inline h-2.5 w-2.5" aria-hidden />
                               </button>
                             </li>

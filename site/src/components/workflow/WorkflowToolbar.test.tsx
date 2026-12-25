@@ -88,6 +88,26 @@ describe("WorkflowToolbar", () => {
       (screen.getByRole("button", { name: "Undo (Ctrl/Cmd+Z)" }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Redo (Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y)" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Copy selection (Ctrl/Cmd+C)" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Paste (Ctrl/Cmd+V)" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Duplicate selection (Ctrl/Cmd+D)" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Delete selection (Delete or Backspace)" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
   });
 
   it("toggles live mode with aria-pressed", () => {
