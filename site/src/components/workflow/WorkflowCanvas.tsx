@@ -199,52 +199,49 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
   const onNodesChange = useCallback(
     (changes: NodeChangeset<WorkflowFlowNode>) => {
       const positions: Record<string, { x: number; y: number }> = {};
-      let selection: string[] | null = null;
+      let dragStart = false;
+      let dragEnd = false;
+      let sawPosition = false;
       for (const change of changes) {
-        if (change.type === "position" && change.position) {
-          positions[change.id] = change.position;
-        }
-        if (change.type === "select") {
-          selection ??= [...editor.selectedNodeIds];
-          if (change.selected) {
-            if (!selection.includes(change.id)) {
-              selection.push(change.id);
-            }
-          } else {
-            selection = selection.filter((id) => id !== change.id);
+        if (change.type === "position") {
+          if (change.position) {
+            positions[change.id] = change.position;
+            sawPosition = true;
+          }
+          if (change.dragging === true) {
+            dragStart = true;
+          }
+          if (change.dragging === false) {
+            dragEnd = true;
           }
         }
+        // Selection is handled by onSelectionChange (authoritative full set)
+        // to avoid stale incremental updates fighting the controlled state.
+      }
+      if (sawPosition) {
+        // beginNodeDrag is idempotent: mouse drags call it on the first frame,
+        // keyboard/one-shot moves call it here before the final position.
+        editor.beginNodeDrag();
       }
       if (Object.keys(positions).length > 0) {
         editor.moveNodes(positions);
       }
-      if (selection !== null) {
-        editor.select(selection, editor.selectedEdgeIds);
+      // End the history entry when React Flow signals drag end, or when this
+      // is a one-shot position change (keyboard move, no dragging flag) so it
+      // still produces an undo step.
+      if (dragEnd || (sawPosition && !dragStart)) {
+        editor.endNodeDrag();
       }
     },
     [editor],
   );
 
   const onEdgesChange = useCallback(
-    (changes: EdgeChangeset<WorkflowFlowEdge>) => {
-      let selection: string[] | null = null;
-      for (const change of changes) {
-        if (change.type === "select") {
-          selection ??= [...editor.selectedEdgeIds];
-          if (change.selected) {
-            if (!selection.includes(change.id)) {
-              selection.push(change.id);
-            }
-          } else {
-            selection = selection.filter((id) => id !== change.id);
-          }
-        }
-      }
-      if (selection !== null) {
-        editor.select(editor.selectedNodeIds, selection);
-      }
+    (_changes: EdgeChangeset<WorkflowFlowEdge>) => {
+      // Selection is handled by onSelectionChange. Delete is handled by the
+      // editor shortcuts (deleteKeyCode is disabled on the canvas).
     },
-    [editor],
+    [],
   );
 
   const isValidConnection = useCallback(
@@ -254,8 +251,9 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
       const sourceHandle = connection.sourceHandle;
       const targetHandle = connection.targetHandle;
       if (!source || !target || !sourceHandle || !targetHandle) {
-        lastCheckRef.current = null;
-        overHandleRef.current = false;
+        // Do not clear the last handle validation: React Flow may probe with
+        // incomplete connections during the same drag, and wiping the state
+        // would hide the invalid-connection tooltip on drop.
         return false;
       }
       overHandleRef.current = true;
@@ -290,20 +288,25 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
   const onConnectStart = useCallback(() => {
     overHandleRef.current = false;
     lastCheckRef.current = null;
+    setHint(null);
   }, []);
 
   const onConnectEnd = useCallback<OnConnectEnd>(
     (_event, connectionState: FinalConnectionState) => {
       if (connectionState.isValid) {
         lastCheckRef.current = null;
+        overHandleRef.current = false;
         return;
       }
       const check = lastCheckRef.current;
       lastCheckRef.current = null;
       // Only show a reason when the drag ended on a real port target (an
       // actual invalid connection attempt). Dropping on the pane or a node
-      // body cancels the drag without a specific port.
-      const droppedOnHandle = overHandleRef.current;
+      // body cancels the drag without a specific port. The handle hover flag
+      // is set by isValidConnection; toHandle is a defensive fallback when
+      // React Flow reports the target handle but no hover callback ran.
+      const toHandle = (connectionState as unknown as { toHandle?: unknown }).toHandle;
+      const droppedOnHandle = overHandleRef.current || toHandle != null;
       overHandleRef.current = false;
       if (droppedOnHandle && check && !check.ok) {
         setHint({

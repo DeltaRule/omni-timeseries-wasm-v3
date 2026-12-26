@@ -297,7 +297,7 @@ export function pasteClipboard(
     }
   }
   const pastedNodes: GraphNode[] = payload.nodes.map((node, index) => ({
-    ...node,
+    ...structuredCloneJson(node),
     id: nodeIds[index],
     position: { x: node.position.x + offset, y: node.position.y + offset },
   }));

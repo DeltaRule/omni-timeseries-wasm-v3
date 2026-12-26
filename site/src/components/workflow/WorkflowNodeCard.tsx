@@ -37,6 +37,7 @@ export interface WorkflowNodeData extends Record<string, unknown> {
 export type WorkflowFlowNode = Node<WorkflowNodeData, "workflow">;
 
 interface PortRowProps {
+  nodeId: string;
   direction: "input" | "output";
   name: string;
   type: string;
@@ -45,6 +46,7 @@ interface PortRowProps {
 }
 
 export function PortRow({
+  nodeId,
   direction,
   name,
   type,
@@ -52,7 +54,8 @@ export function PortRow({
   description,
 }: PortRowProps) {
   const isInput = direction === "input";
-  const tooltipId = `port-tip-${direction}-${name.replace(/[^A-Za-z0-9_-]/g, "_")}`;
+  const safe = (value: string) => value.replace(/[^A-Za-z0-9_-]/g, "_");
+  const tooltipId = `port-tip-${safe(nodeId)}-${direction}-${safe(name)}`;
   const handle = (
     <Handle
       id={name}
@@ -165,6 +168,7 @@ export function NodeCardBody({
             manifest.inputs.map((port) => (
               <PortRow
                 key={`in:${port.name}`}
+                nodeId={nodeId}
                 direction="input"
                 name={port.name}
                 type={port.type}
@@ -181,6 +185,7 @@ export function NodeCardBody({
             manifest.outputs.map((port) => (
               <PortRow
                 key={`out:${port.name}`}
+                nodeId={nodeId}
                 direction="output"
                 name={port.name}
                 type={port.type}

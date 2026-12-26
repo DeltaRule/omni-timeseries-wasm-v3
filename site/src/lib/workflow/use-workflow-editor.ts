@@ -443,6 +443,7 @@ export function useWorkflowEditor(
         selectedNodeIds,
         selectedEdgeIds,
       );
+      pasteCountRef.current = 0;
       setCanPaste(true);
       showNotice(
         "info",
@@ -464,13 +465,14 @@ export function useWorkflowEditor(
       return;
     }
     try {
-      pasteCountRef.current += 1;
+      const nextPasteCount = pasteCountRef.current + 1;
       const result = pasteClipboard(
         graphRef.current,
         payload,
         manifests,
-        32 * pasteCountRef.current,
+        32 * nextPasteCount,
       );
+      pasteCountRef.current = nextPasteCount;
       commit(reconcileEdges(result.graph, manifests));
       select(result.nodeIds, result.edgeIds);
       showNotice("info", `Pasted ${result.nodeIds.length} node(s)`);
