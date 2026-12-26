@@ -591,6 +591,21 @@ export class WorkflowRuntime {
       } else if (current.state === "error" && lastRun === fingerprint) {
         state = "error";
         error = current.error;
+      } else if (current.state === "blocked" && lastRun === fingerprint) {
+        const base = this.baseState(node);
+        if (base === "ready") {
+          // Execution-time block (e.g. missing upstream output port) that
+          // is tied to this fingerprint; keep it until the graph changes
+          // or a force rerun clears the stamp. Recompute would otherwise
+          // reset it to "ready" and the scheduler would livelock.
+          state = "blocked";
+          error = current.error;
+        } else {
+          state = base;
+          if (state === "blocked") {
+            error = "Blocked by an upstream error";
+          }
+        }
       } else if (current.state === "stale") {
         // Keep the stale marker until the node actually reruns, but let
         // structural problems (missing params, blocked upstream) win.
@@ -943,6 +958,15 @@ export class WorkflowRuntime {
     }
     const { inputs, missing } = this.gatherInputs(node);
     if (missing.length > 0) {
+      // A required upstream output is missing by port name even though the
+      // upstream node is marked fresh/success. This can happen when an edge
+      // targets a port that the upstream did not actually produce. Treat it
+      // as a blocked error for this fingerprint and consume the one-shot
+      // force so we do not livelock (recompute would otherwise reset the
+      // transient "blocked" state back to "ready" because baseState only
+      // checks upstream node state, not output port presence).
+      this.forced.delete(nodeId);
+      this.lastRunFingerprint.set(nodeId, this.fingerprints.get(nodeId) ?? "");
       this.states.set(nodeId, {
         ...(this.states.get(nodeId) ?? IDLE_STATE),
         state: "blocked",

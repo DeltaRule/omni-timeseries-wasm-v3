@@ -399,6 +399,42 @@ describe("WorkflowRuntime", () => {
     runtime.dispose();
   });
 
+  it("does not livelock when a forced rerun finds a missing upstream output port", async () => {
+    let sinkRuns = 0;
+    const executor: NodeExecutor = async (node) => {
+      if (node.kind === "source") {
+        // Deliberately omit the expected "series" port.
+        return { wrong_port: { kind: "TimeSeriesSet", series: [] } };
+      }
+      sinkRuns += 1;
+      return { done: true };
+    };
+    const runtime = new WorkflowRuntime({ executor, manifests: MANIFESTS });
+    // node-1 (source) -> node-2 (sink); sink requires "series" input.
+    runtime.setGraph(graph(["source", "sink"]));
+    runtime.runOnce();
+    await eventually(
+      () => runtime.getNodeState("node-1").state === "success",
+      "upstream finished",
+    );
+    // Give the runtime a chance to (incorrectly) reschedule.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const runsBefore = sinkRuns;
+    runtime.rerunNode("node-2");
+    await eventually(
+      () => runtime.getNodeState("node-2").state === "blocked",
+      "missing-port block surfaced",
+    );
+    expect(runtime.getNodeState("node-2").error).toContain(
+      "has no output yet",
+    );
+    // No livelock: the node must not be repeatedly re-executed.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sinkRuns).toBe(runsBefore);
+    runtime.dispose();
+  });
+
   it("pauses scheduling between nodes but lets running work finish", async () => {
     const gate = deferred<void>();
     const started: string[] = [];
