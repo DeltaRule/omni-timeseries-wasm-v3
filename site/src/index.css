@@ -44,3 +44,128 @@
       sans-serif;
   }
 }
+
+/* -------------------------------------------------------------------------
+   Workflow canvas
+   ---------------------------------------------------------------------- */
+
+.wf-node-card {
+  width: 240px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 0.5rem;
+  background: hsl(var(--card));
+  box-shadow: 0 1px 2px rgb(15 23 42 / 0.08);
+  font-family: inherit;
+}
+
+.wf-node-card:hover {
+  box-shadow: 0 4px 14px rgb(15 23 42 / 0.12);
+}
+
+.wf-node-selected {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+.react-flow__node:focus-visible .wf-node-card {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+.wf-node-error {
+  border-color: #fca5a5;
+}
+
+.wf-handle {
+  width: 9px;
+  height: 9px;
+  border: 2px solid #fff;
+  background: #64748b;
+  box-shadow: 0 0 0 1px #94a3b8;
+}
+
+.wf-handle:hover,
+.wf-handle:focus-visible {
+  background: #0284c7;
+  box-shadow: 0 0 0 2px #38bdf8;
+}
+
+.react-flow__node {
+  font-size: 12px;
+}
+
+/* React Flow's own stylesheet removes the outline on focusable nodes and
+   edges; restore a visible keyboard focus ring (the node wrapper, not the
+   card inside, is the element that receives focus). */
+.react-flow__node:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+  border-radius: 0.5rem;
+}
+
+.react-flow__edge:focus-visible .wf-edge {
+  stroke-width: 3;
+  filter: drop-shadow(0 0 2px rgb(2 132 199 / 0.9));
+}
+
+.react-flow__attribution {
+  font-size: 9px;
+}
+
+.wf-edge {
+  stroke-width: 1.6;
+  fill: none;
+}
+
+.wf-edge-grey {
+  stroke: #94a3b8;
+}
+
+.wf-edge-red {
+  stroke: #ef4444;
+  stroke-width: 2;
+}
+
+.wf-edge-blue {
+  stroke: #0ea5e9;
+  stroke-width: 2;
+}
+
+.wf-edge-amber {
+  stroke: #f59e0b;
+  stroke-width: 2;
+}
+
+.wf-edge-green {
+  stroke: #10b981;
+  stroke-width: 2;
+}
+
+@keyframes wf-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes wf-dash {
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+
+.wf-spin {
+  animation: wf-spin 0.9s linear infinite;
+  transform-origin: center;
+}
+
+.wf-edge-active {
+  stroke-dasharray: 6 4;
+  animation: wf-dash 0.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wf-spin,
+  .wf-edge-active {
+    animation: none;
+  }
+}

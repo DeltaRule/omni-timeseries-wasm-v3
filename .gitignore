@@ -18,6 +18,9 @@ venv/
 # the hostable directory is site/dist/, never committed)
 site/node_modules/
 site/dist/
+# Playwright artefacts from the Workflow tab E2E suite
+site/test-results/
+site/playwright-report/
 
 # Node workflow package dependencies and default CLI output
 node/node_modules/
