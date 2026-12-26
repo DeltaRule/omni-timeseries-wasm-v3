@@ -40,7 +40,7 @@ USER worker
 # stack (the mise-managed Python is 3.12 and carries none of the pinned
 # packages). The --user install below then lands in the 3.13 user site,
 # which PYTHONPATH also names explicitly.
-ENV HOME="/home/worker" PATH="/home/worker/.cargo/bin:/home/worker/.local/bin:/usr/local/bin:/usr/bin:$PATH" CARGO_HOME="/home/worker/.cargo" RUSTUP_HOME="/home/worker/.rustup" PYTHONPATH="/home/worker/.local/lib/python3.13/site-packages" NODE_PATH="/usr/lib/node_modules:/usr/local/lib/node_modules"
+ENV HOME="/home/worker" PATH="/home/worker/.cargo/bin:/home/worker/.local/bin:/usr/local/bin:/usr/bin:/home/worker/.rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin:$PATH" CARGO_HOME="/home/worker/.cargo" RUSTUP_HOME="/home/worker/.rustup" PYTHONPATH="/home/worker/.local/lib/python3.13/site-packages" NODE_PATH="/usr/lib/node_modules:/usr/local/lib/node_modules"
 
 # Python verification stack (SciPy / statsmodels / scikit-learn and friends),
 # pinned exactly as in requirements-verification.txt (direct and transitive
