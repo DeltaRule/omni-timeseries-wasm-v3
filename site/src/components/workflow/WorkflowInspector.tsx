@@ -503,7 +503,6 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
         <button
           type="button"
           onClick={() => editor.rerunNode(node.id)}
-          disabled={active}
           className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded border border-slate-300 bg-white text-[11px] font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 disabled:opacity-40"
           aria-label={`Force rerun ${node.id}`}
         >

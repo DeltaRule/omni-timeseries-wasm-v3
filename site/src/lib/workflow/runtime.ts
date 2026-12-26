@@ -508,8 +508,12 @@ export class WorkflowRuntime {
       return "stale";
     }
     if (upstream.some((state) => state !== "success")) {
-      // Waiting for an upstream that has not produced fresh output yet.
-      return "queued";
+      // Waiting for an upstream that has not produced fresh output yet, but
+      // the upstream is itself only runnable/unrun (not executing). Keep this
+      // "ready" rather than "queued": "queued" means scheduled/waiting for a
+      // worker, not merely not-yet-run. upstreamFresh() still prevents
+      // premature scheduling until real outputs exist.
+      return "ready";
     }
     return "ready";
   }
@@ -946,6 +950,9 @@ export class WorkflowRuntime {
       this.validIncoming(node.id).map((edge) => edge.to.port),
     );
     if (missingRequirements(manifest, node.params, connected).length > 0) {
+      // Consume the one-shot force so a forced unconfigured node cannot be
+      // considered for rescheduling on the next pump.
+      this.forced.delete(nodeId);
       this.states.set(nodeId, {
         ...(this.states.get(nodeId) ?? IDLE_STATE),
         state: "unconfigured",
@@ -1003,7 +1010,9 @@ export class WorkflowRuntime {
       nodeId,
       nodeType: node.kind,
     });
-    this.notify();
+    // Recompute so downstream nodes see this upstream as running (and become
+    // "queued" / waiting) rather than staying in their pre-run "ready" state.
+    this.recompute();
     try {
       const result = await this.executor(node, inputs, {
         manifest,

@@ -19,13 +19,13 @@ import {
   useReactFlow,
   type Connection,
   type Edge,
-  type EdgeChangeset,
   type EdgeTypes,
   type FinalConnectionState,
-  type NodeChangeset,
   type NodeTypes,
   type OnConnect,
   type OnConnectEnd,
+  type OnEdgesChange,
+  type OnNodesChange,
   type OnSelectionChangeParams,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
@@ -196,8 +196,8 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
     ],
   );
 
-  const onNodesChange = useCallback(
-    (changes: NodeChangeset<WorkflowFlowNode>) => {
+  const onNodesChange = useCallback<OnNodesChange<WorkflowFlowNode>>(
+    (changes) => {
       const positions: Record<string, { x: number; y: number }> = {};
       let dragStart = false;
       let dragEnd = false;
@@ -236,8 +236,8 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
     [editor],
   );
 
-  const onEdgesChange = useCallback(
-    (_changes: EdgeChangeset<WorkflowFlowEdge>) => {
+  const onEdgesChange = useCallback<OnEdgesChange<WorkflowFlowEdge>>(
+    (_changes) => {
       // Selection is handled by onSelectionChange. Delete is handled by the
       // editor shortcuts (deleteKeyCode is disabled on the canvas).
     },
@@ -251,9 +251,10 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
       const sourceHandle = connection.sourceHandle;
       const targetHandle = connection.targetHandle;
       if (!source || !target || !sourceHandle || !targetHandle) {
-        // Do not clear the last handle validation: React Flow may probe with
-        // incomplete connections during the same drag, and wiping the state
-        // would hide the invalid-connection tooltip on drop.
+        // Keep the last handle validation result (the drag may still end on
+        // that handle), but clear the "currently over a handle" flag so a
+        // later pane/body drop is not mistaken for an invalid handle drop.
+        overHandleRef.current = false;
         return false;
       }
       overHandleRef.current = true;
@@ -386,7 +387,7 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
         selectionOnDrag
         panOnDrag={false}
         panActivationKeyCode="Space"
-        zoomOnScroll={false}
+        zoomOnScroll
         zoomActivationKeyCode={["Meta", "Control"]}
         zoomOnPinch
         zoomOnDoubleClick={false}

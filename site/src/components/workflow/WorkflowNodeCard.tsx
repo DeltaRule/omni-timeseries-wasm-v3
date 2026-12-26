@@ -222,7 +222,6 @@ export function NodeCardBody({
               event.stopPropagation();
               onRerun(nodeId);
             }}
-            disabled={active}
           >
             <Play className="h-3 w-3" aria-hidden />
           </button>

@@ -87,7 +87,10 @@ describe("100+ node performance", () => {
       manifests: MANIFESTS,
     });
     runtime.setGraph(GRAPH);
-    expect(runtime.getSnapshot().nodeStates["node-160"].state).toBe("queued");
+    // Pre-run nodes are runnable but not scheduled; they must not be reported
+    // as queued until execution is actually requested.
+    expect(runtime.getSnapshot().nodeStates["node-1"].state).toBe("ready");
+    expect(runtime.getSnapshot().nodeStates["node-160"].state).toBe("ready");
     runtime.dispose();
 
     const elapsed = performance.now() - start;
