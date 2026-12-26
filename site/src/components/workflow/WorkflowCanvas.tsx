@@ -114,6 +114,7 @@ interface WorkflowCanvasProps {
 export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
   const { screenToFlowPosition } = useReactFlow();
   const lastCheckRef = useRef<ConnectionCheck | null>(null);
+  const overHandleRef = useRef(false);
   const [hint, setHint] = useState<{ code: string; reason: string } | null>(null);
 
   useEffect(() => {
@@ -254,8 +255,10 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
       const targetHandle = connection.targetHandle;
       if (!source || !target || !sourceHandle || !targetHandle) {
         lastCheckRef.current = null;
+        overHandleRef.current = false;
         return false;
       }
+      overHandleRef.current = true;
       const check = editor.checkConnection(
         { node: source, port: sourceHandle },
         { node: target, port: targetHandle },
@@ -284,6 +287,11 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
     [editor],
   );
 
+  const onConnectStart = useCallback(() => {
+    overHandleRef.current = false;
+    lastCheckRef.current = null;
+  }, []);
+
   const onConnectEnd = useCallback<OnConnectEnd>(
     (_event, connectionState: FinalConnectionState) => {
       if (connectionState.isValid) {
@@ -295,8 +303,9 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
       // Only show a reason when the drag ended on a real port target (an
       // actual invalid connection attempt). Dropping on the pane or a node
       // body cancels the drag without a specific port.
-      const attemptedTarget = connectionState.toHandle != null;
-      if (attemptedTarget && check && !check.ok) {
+      const droppedOnHandle = overHandleRef.current;
+      overHandleRef.current = false;
+      if (droppedOnHandle && check && !check.ok) {
         setHint({
           code: check.code ?? "PORT_INCOMPATIBLE",
           reason: check.reason ?? "connection is not allowed",
@@ -361,6 +370,7 @@ export function WorkflowCanvas({ editor, reduceMotion }: WorkflowCanvasProps) {
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onConnect={onConnect}
+        onConnectStart={onConnectStart}
         isValidConnection={isValidConnection}
         onConnectEnd={onConnectEnd}
         onNodeDragStart={editor.beginNodeDrag}
