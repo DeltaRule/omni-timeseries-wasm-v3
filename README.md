@@ -115,7 +115,8 @@ SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependen
 Prerequisites: the pinned Rust toolchain (`rust-toolchain.toml`,
 channel 1.100.1 including the `wasm32-unknown-unknown` target) and,
 for the WASM pipelines, `wasm-pack` 0.15.1 and Node >= 20 (also
-required by the fast JavaScript pre-commit hook and the demo tests).
+required by the fast JavaScript pre-commit hook and for running the
+demo tests manually).
 The Python verification stack is pinned in `requirements-verification.txt`
 (see "Python verification harness" below); Docker pins everything
 again inside the image (see [`DOCKER.md`](DOCKER.md)). The
@@ -1161,9 +1162,8 @@ cargo test --locked generate_parity_report -- --ignored --nocapture
 git diff docs/parity-report.json docs/parity-report.md
 ```
 
-The normal `cargo test --locked` suite (and therefore the local
-`cargo-test` pre-commit hook) fails while the committed report is
-stale. Reading it: native comparisons use `1e-8` absolute+relative
+The normal `cargo test --locked` suite fails when run while the
+committed report is stale. Reading it: native comparisons use `1e-8` absolute+relative
 (WASM re-runs the same cases at `1e-6`); integer-valued results are
 exact (`max_abs_error = 0` by construction); the optimised smoothers
 (SES/Holt/Holt-Winters) are the documented exception — per-case 6%

@@ -871,7 +871,7 @@ the ordinary `parity_report_matches_golden_fixtures` native test
 re-aggregates every golden case and compares against the committed
 JSON (counts exact; error magnitudes with a 1e-9 relative allowance
 absorbing last-ulp codegen variation, e.g. on the FFT power), so the
-local `cargo-test` pre-commit hook fails on a stale report;
+normal `cargo test --locked` suite fails on a stale report when run;
 `verification/test_documentation.py` additionally checks the
 Markdown table against the JSON and that every exported function is
 covered. The WASM run (`wasm-pack test --node`, 1e-6) is asserted by

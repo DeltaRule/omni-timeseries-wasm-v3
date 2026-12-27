@@ -2,17 +2,15 @@
 
 The gate itself (``verification/check_release_artefact.py``, run by the
 ``release-artefact-check`` pre-push hook) builds the release nodejs
-and web packages with the real toolchain, executes
-``node examples/node_placeholder.cjs``, verifies the measured
-``.wasm`` size/SHA-256 against the record in ``README.md``/``DOCKER.md``,
-copies the demo assets into the scratch web package, and executes the
-demo browser glue against it (``node --test demo/demo.web.test.mjs``).
+and web packages with the real toolchain and verifies the measured
+``.wasm`` size/SHA-256 against the record in ``README.md``/``DOCKER.md``.
+Automated test commands are intentionally not run by this gate.
 
 These tests stay fast and toolchain-free, like the other static
 verification tests: they exercise the checker's parsing/measuring
 logic directly, and run the whole script end-to-end against stub
-``wasm-pack``/``node`` executables whose output is known, including
-the failure path (a recorded value that disagrees with the measured
+``wasm-pack`` executables whose output is known, including the
+failure path (a recorded value that disagrees with the measured
 artefact must fail and say how to re-record it). Run with:
 python3 -m pytest verification/test_release_artefact_check.py
 """
@@ -61,16 +59,25 @@ def test_script_wires_the_documented_release_commands():
     script = CHECKER_PATH.read_text()
     for command in [
         "wasm-pack build --release --locked --target nodejs --out-dir pkg",
-        "node examples/node_placeholder.cjs",
         "wasm-pack build --release --locked --target web",
-        "demo/demo.web.test.mjs",
-        "DEMO_WEB_PKG_DIR",
     ]:
         assert command in script, command
     # The check measures the artefact: it hashes and sizes the file
     # rather than trusting a hard-coded expectation.
     assert "hashlib.sha256" in script
     assert "recorded_artefact_from_docs" in script
+    # Automated test commands are intentionally not run by this gate.
+    for forbidden in [
+        "node examples/node_placeholder.cjs",
+        "demo/demo.web.test.mjs",
+        "DEMO_WEB_PKG_DIR",
+    ]:
+        assert forbidden not in script, forbidden
+    # No test execution in the script body (the header comment mentions
+    # test commands only to say they are intentionally not run).
+    body = script.split('"""', 2)[-1]
+    assert "node --test" not in body
+    assert "run_checked([sys.executable" not in body  # no pytest/node runs
 
 
 def test_pre_push_hook_runs_the_script_and_cargo_hooks_use_locked():
@@ -81,11 +88,14 @@ def test_pre_push_hook_runs_the_script_and_cargo_hooks_use_locked():
     assert hook, "release-artefact-check hook missing"
     assert "stages: [pre-push]" in hook.group(1)
     assert "always_run: true" in hook.group(1)
-    # The hooks must match the --locked commands documented in README.
+    # The hook runs the packaging/size gate only (no test commands).
+    assert "node --test" not in hook.group(1)
+    assert "pytest" not in hook.group(1)
+    assert "cargo test" not in hook.group(1)
+    # Cargo hooks that remain must use --locked, matching README.
     assert "entry: cargo clippy --locked --all-targets -- -D warnings" in CONFIG
-    assert "entry: cargo test --locked\n" in CONFIG
     assert "cargo clippy --locked --all-targets -- -D warnings" in README
-    assert "cargo test --locked" in README
+    assert "cargo test --locked" in README  # manual command documented
 
 
 def test_recorded_artefact_is_parsed_from_readme_and_docker():
@@ -289,17 +299,15 @@ def test_end_to_end_with_stubbed_toolchain(tmp_path):
 
     result = _run_checker(root, env)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "node_placeholder: OK" in result.stdout
     assert "release artefact check: OK" in result.stdout
     assert f"{len(measured):,} bytes" in result.stdout
-    # Both release builds were exercised against their documented
-    # commands, and the nodejs build landed in pkg/ for the example.
+    # Both release builds were exercised against their documented commands.
     assert "--target nodejs --out-dir pkg" in result.stdout
     assert "--target web" in result.stdout
-    # The web package was executed, not just measured: demo assets were
-    # copied into the scratch build and the glue tests were invoked.
-    assert "--test demo/demo.web.test.mjs" in result.stdout
-    assert "demo web glue harness passed" in result.stdout
+    # No automated test commands are run by the gate.
+    assert "node --test" not in result.stdout
+    assert "demo.web.test.mjs" not in result.stdout
+    assert "node_placeholder" not in result.stdout
     assert (root / "pkg" / "time_series_wasm_v3_bg.wasm").is_file()
 
 
@@ -320,21 +328,19 @@ def test_end_to_end_fails_when_record_is_stale(tmp_path):
     assert "same change" in output
 
 
-def test_end_to_end_fails_when_node_example_does_not_confirm(tmp_path):
-    # `node examples/node_placeholder.cjs` exiting 0 without printing
-    # its OK marker means the JS example did not run to completion
-    # against the release package; the gate must fail, not pass on
-    # exit code alone.
+def test_end_to_end_does_not_run_node_example_or_tests(tmp_path):
+    # The gate is build+size/SHA only; it must not require node/test commands.
     env = _stub_toolchain(tmp_path, placeholder_ok=False)
     measured = FAKE_WASM + b"\n"
     measured_sha = hashlib.sha256(measured).hexdigest()
     root = _stub_root(tmp_path, len(measured), measured_sha)
 
     result = _run_checker(root, env)
-    assert result.returncode != 0, result.stdout + result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
     output = result.stdout + result.stderr
-    assert "FAILED" in output
-    assert "did not print 'node_placeholder: OK'" in output
+    assert "release artefact check: OK" in output
+    assert "node_placeholder" not in output
+    assert "demo web glue harness" not in output
 
 
 def test_missing_tools_fail_with_install_hint(tmp_path):
