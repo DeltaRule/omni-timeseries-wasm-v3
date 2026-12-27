@@ -168,6 +168,14 @@ describe("WorkflowInspector", () => {
     expect(screen.getByLabelText("params").textContent).toBe('{"factor":7}');
   });
 
+  it("exposes scalar help text via aria-describedby", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add scaler"));
+    const input = screen.getByLabelText(/factor/);
+    expect(input.getAttribute("aria-describedby")).toBe("param-factor-help");
+    expect(document.getElementById("param-factor-help")).toBeTruthy();
+  });
+
   it("edits scalar and boolean Advanced inputs directly", () => {
     render(<Harness />);
     fireEvent.click(screen.getByText("add raw_counter"));

@@ -55,6 +55,18 @@ describe("WorkflowOutputPreview", () => {
     expect((window as any).__last).toBe("csv:out");
   });
 
+  it("does not treat empty forecast bands as present", () => {
+    const payload = {
+      timestamps: [1, 2, 3],
+      mean: [1, 2, 3],
+      lower: [],
+      upper: [],
+    };
+    render(<WorkflowOutputPreview outputs={{ out: payload }} ports={["out"]} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Graph" }));
+    expect(screen.getByText(/Zoom\/pan: not supported/)).toBeTruthy();
+  });
+
   it("renders forecast band and legend toggle", () => {
     const payload = {
       timestamps: [1, 2, 3],

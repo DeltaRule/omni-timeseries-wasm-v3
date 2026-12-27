@@ -258,7 +258,7 @@ function ScalarParamField({
         </p>
       ) : null}
       {spec.description ? (
-        <p className="mt-0.5 text-[10px] text-slate-500">{spec.description}</p>
+        <p id={`param-${spec.name}-help`} className="mt-0.5 text-[10px] text-slate-500">{spec.description}</p>
       ) : null}
     </div>
   );
@@ -295,6 +295,7 @@ function ParamField({
       {options ? (
         <select
           id={id}
+          aria-describedby={spec.description ? `${id}-help` : undefined}
           value={typeof value === "string" ? value : ""}
           onChange={(event) =>
             // "(default)" removes the override instead of storing "".
@@ -313,6 +314,7 @@ function ParamField({
         <input
           id={id}
           type="checkbox"
+          aria-describedby={spec.description ? `${id}-help` : undefined}
           checked={value === true}
           onChange={(event) => onChange(event.target.checked)}
           className="h-3.5 w-3.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
@@ -321,7 +323,7 @@ function ParamField({
         <ScalarParamField spec={spec} value={value} onChange={onChange} />
       )}
       {spec.description ? (
-        <p className="mt-0.5 text-[10px] text-slate-500">{spec.description}</p>
+        <p id={`param-${spec.name}-help`} className="mt-0.5 text-[10px] text-slate-500">{spec.description}</p>
       ) : null}
     </div>
   );

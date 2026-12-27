@@ -239,7 +239,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     }
   };
 
-  const hasBand = Boolean(series[0]?.lower && series[0]?.upper);
+  const hasBand = Array.isArray(series[0]?.lower) && (series[0]?.lower as unknown[]).length > 0 && Array.isArray(series[0]?.upper) && (series[0]?.upper as unknown[]).length > 0;
 
   return (
     <section aria-label="Output preview" className="space-y-2">
