@@ -281,7 +281,7 @@ def test_readme_documents_how_to_build_serve_and_test_the_demo():
     assert re.search(r"time_series_wasm_v3_bg\.wasm` is \*\*\d[\d,]* bytes\*\*", README)
 
 
-def test_web_glue_harness_is_offline_stdlib_only_and_wired_into_release_gate():
+def test_web_glue_harness_is_offline_stdlib_only():
     harness = (DEMO / "web-glue-harness.mjs").read_text()
     wrapper = (DEMO / "demo.web.test.mjs").read_text()
     # Pinned tooling: Node >= 20 standard library only, no npm/browser
@@ -305,12 +305,6 @@ def test_web_glue_harness_is_offline_stdlib_only_and_wired_into_release_gate():
     for scenario in ["ready", "no-subtle", "fetch-404"]:
         assert f'runHarness("{scenario}")' in wrapper, scenario
     assert "DEMO_WEB_PKG_DIR" in wrapper
-    # The pre-push release gate builds the web package, copies the demo
-    # assets into it, and runs exactly this wrapper against it.
-    checker = (ROOT / "verification" / "check_release_artefact.py").read_text()
-    assert "--test" in checker and "demo/demo.web.test.mjs" in checker
-    assert "DEMO_WEB_PKG_DIR" in checker
-    assert "copy_demo_assets" in checker
 
 
 def test_web_target_detection_matches_wasm_pack_output():

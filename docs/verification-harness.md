@@ -135,7 +135,7 @@ audit_dependencies.py` — the local-only project's slow-hook answer
 to the automated-testing skill's "wire the suite into the existing
 command so regressions fail before merge", adapted to the explicit
 no-CI/CD non-goal (the sole GitHub Actions workflow is the
-site-test-gated Pages deploy, which never runs this audit; the audit
+Pages deploy, which never runs this audit; the audit
 is a `pre-push` hook plus the documented manual command) —
 closes that gap:
 
@@ -871,7 +871,7 @@ the ordinary `parity_report_matches_golden_fixtures` native test
 re-aggregates every golden case and compares against the committed
 JSON (counts exact; error magnitudes with a 1e-9 relative allowance
 absorbing last-ulp codegen variation, e.g. on the FFT power), so the
-local `cargo-test` pre-commit hook fails on a stale report;
+normal `cargo test --locked` suite fails on a stale report when run;
 `verification/test_documentation.py` additionally checks the
 Markdown table against the JSON and that every exported function is
 covered. The WASM run (`wasm-pack test --node`, 1e-6) is asserted by
@@ -888,7 +888,7 @@ the golden tests themselves and is not re-aggregated into the report.
 | `wasm-pack test --node` | WASM golden cases at 1e-6 (fixtures embedded, no network) + boundary sweep over the real exports | ~40 s first compile, seconds after |
 | `python3 -m pytest verification/test_golden_fixtures.py -q` | Fixture integrity, provenance, seeded-series pin, independent recomputation (incl. statsmodels smoother/ARIMA fits) | ~4 s |
 | `python3 -m pytest verification/test_fixture_hash_pins.py -q` | Pinned CSV hashes: pin == committed CSV == manifest, same-shape revision fails with nothing overwritten, `--accept-new-upstream-data` opt-in path (all offline) | <1 s |
-| `python3 -m pytest verification/ -q` | Whole Python suite (includes the above) — the pre-push hook | a few seconds |
+| `python3 -m pytest verification/ -q` | Whole Python suite (includes the above) (manual; no CI/CD or pre-push hook) | a few seconds |
 | `python3 -m pytest verification/test_release_artefact_check.py -q` | Release-artefact gate logic: record parsing (README/DOCKER agreement), measuring/verification, and the script end-to-end against stub `wasm-pack`/`node` (no toolchain) | <1 s |
 | `python3 verification/audit_dependencies.py` | Dependency-vulnerability audit — the pre-push `cargo-audit`/`pip-audit` hooks: pinned cargo-audit 0.23.0 over `Cargo.lock` + pinned pip-audit 2.10.1 over `requirements-verification.txt`, with tool-version checks and the reviewed allowlist (network: advisory databases) | seconds (first cargo-audit run clones the RustSec DB) |
 | `python3 -m pytest verification/test_dependency_audit.py -q` | Audit wrapper logic offline: pinned-version/doc agreement, pre-push wiring, allowlist schema, end-to-end against stub `cargo`/`pip-audit` (clean/vulnerable/mismatched/missing paths) | <1 s |
@@ -900,27 +900,25 @@ the golden tests themselves and is not re-aggregated into the report.
 | `wasm-pack build --release --locked --target nodejs --out-dir pkg && python3 verification/timing_audit.py --compare docs/timing-baseline.json` | Timing-baseline audit (manual only, never a hook): median-of-5 native release + Node WASM (`examples/node_timing.cjs`) shapes incl. over-budget rejects vs the recorded baseline (2.0× + 25 ms thresholds) | seconds |
 | `python3 -m pytest verification/test_timing_audit.py -q` | Timing-audit static pins: baseline/report/shape consistency, manual-only wiring, median/validation/compare logic offline (subprocesses stubbed, Node script vs stub package); no wall-clock timing | <1 s |
 | `python3 -m pytest verification/test_smoke_check.py -q` | Docker `verify` smoke check offline: stubbed stack imports (versions/`unknown`/failure), missing/incomplete/complete WASM package, `main()` paths, `--help` entry | <1 s |
-| `python3 verification/check_release_artefact.py` | Release gate itself — the pre-push `release-artefact-check` hook: release `--target nodejs` build + `node examples/node_placeholder.cjs`, release `--target web` build + offline demo web-glue harness (`node --test demo/demo.web.test.mjs`) against that scratch build, measured `.wasm` size/SHA-256 vs the record in `README.md`/`DOCKER.md` | seconds after the first release compile |
+| `python3 verification/check_release_artefact.py` | Release gate itself — the pre-push `release-artefact-check` hook: builds the release `--target nodejs` and `--target web` packages and verifies the measured `.wasm` size/SHA-256 of both against the record in `README.md`/`DOCKER.md` (no automated test commands) | seconds after the first release compile |
 | `node --test demo/demo.test.mjs` | Browser-demo pure logic (CSV parsing, time split, metrics, export wrappers, SVG chart) against a stub WASM module; no build needed | <1 s |
 | `node --test demo/demo.web.test.mjs` | Browser-demo glue (`fetchChecked`/`initBrowser`, wasm init from fetched bytes, SubtleCrypto + fallback, DOM tables, submit/click handlers, error display, fetch-failure startup error) against the real `--target web` package in `pkg/` (after `./demo/build.sh`, or `DEMO_WEB_PKG_DIR`): Node >= 20 stdlib only, minimal DOM parsed from the package `index.html`, fetch stub serving only the bundled CSV/`.wasm` from disk; no browser, no network | <1 s |
 | `python3 -m pytest verification/test_browser_demo.py -q` | Browser-demo static wiring (HTML ids ↔ JS, exported API, dataset identity with the AirPassengers fixture, build/Docker packaging) plus the Node core tests above when Node is present | <1 s |
 | `.venv-verification/bin/python verification/generate_fixtures.py` | Regenerate fixtures (network; pinned-hash check runs first and aborts with nothing written on a mismatch; review the diff) | a few seconds |
 | `.venv-verification/bin/python verification/generate_fixtures.py --accept-new-upstream-data` | Explicit opt-in regeneration accepting new upstream data (warns per new hash; update `EXPECTED_CSV_SHA256`, parity report, and `NOTICE` in the same change) | a few seconds |
 
-The fast `cargo-test` pre-commit hook already runs the native golden
-tests, the fast `mypy` hook type-checks the changed harness files
-(pinned `mypy==1.18.2`, local only — see *Python type checking*
-above), and the fast `node-check-demo-test` hook syntax-checks each
-changed JS/CJS/MJS file (`node verification/check_javascript.mjs`,
-Node >= 20 standard library only) and runs the demo pure-logic suite
-(`node --test demo/demo.test.mjs`) whenever JS files change; the
-web-glue harness stays in the pre-push release gate, which builds its
-web package. The pre-push `wasm-pack-test`, `release-artefact-check`,
-`verification-pytest`, `cargo-audit`, and `pip-audit` hooks run the
-WASM, release-artefact, Python, and dependency-audit sides. The fast
-cargo hooks carry `--locked`, matching the commands documented above
-and in `README.md`. There is intentionally no CI/CD anywhere in this
-repository.
+The fast pre-commit hooks cover format/lint/type/docs/syntax/build checks
+locally (for example `cargo-fmt`/`cargo-clippy`/`cargo-doc`, `mypy`, and
+`node-check-js-syntax`, which syntax-checks changed JS/CJS/MJS files via
+`node verification/check_javascript.mjs` with Node >= 20 standard library
+only). The pre-push hooks run non-test gates: `release-artefact-check`
+(release WASM build + size/SHA-256 record check), plus `cargo-audit` and
+`pip-audit` for dependency advisories. Automated test commands
+(`cargo test`, `wasm-pack test`, `pytest`, `node --test`, etc.) are
+intentionally not run by pre-commit/pre-push hooks or CI/CD workflows; run
+them manually when needed. The fast cargo hooks carry `--locked`, matching
+the commands documented above and in `README.md`. There is intentionally no
+CI/CD test pipeline anywhere in this repository.
 
 Both Rust pipelines above also run the deterministic boundary
 sweep (`src/boundary_sweep_tests.rs`, part of `cargo test --locked`

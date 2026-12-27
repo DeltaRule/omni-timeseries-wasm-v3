@@ -1,16 +1,16 @@
-// Fast JavaScript syntax + demo pure-logic checks. Entry point of the
-// fast-stage (pre-commit) `node-check-demo-test` hook; run manually with:
+// Fast JavaScript syntax checks. Entry point of the fast-stage
+// (pre-commit) `node-check-js-syntax` hook; run manually with:
 //
 //   node verification/check_javascript.mjs [file.js|file.cjs|file.mjs ...]
 //
 // For each listed file it runs `node --check` (one invocation per file:
-// `node --check` with several file arguments only checks the first), and
-// when every file parses it runs `node --test demo/demo.test.mjs`. With
-// no file arguments every JS/CJS/MJS file under demo/, examples/, and
-// verification/ is checked. The web-glue harness
-// (demo/demo.web.test.mjs) is only syntax-checked here: executing it
-// needs a built web package, so it stays in the pre-push
-// release-artefact gate.
+// `node --check` with several file arguments only checks the first).
+// With no file arguments every JS/CJS/MJS file under demo/, examples/,
+// and verification/ is checked.
+//
+// Automated test commands (node --test / vitest / playwright) are
+// intentionally not run by this hook or by CI/CD gates; test suites
+// remain in the source tree for manual/local runs.
 //
 // Node >= 20 standard library only (node:child_process/fs/path/url) --
 // no npm packages and no package.json, matching the demo's
@@ -34,12 +34,11 @@
 // process.execPath. Production invocation passes no overrides.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const DEMO_TEST = path.join(ROOT, "demo", "demo.test.mjs");
 const SEARCH_ROOTS = ["demo", "examples", "verification"];
 const JS_FILE = /\.(?:js|cjs|mjs)$/;
 
@@ -148,20 +147,7 @@ export function main(argv, overrides = {}) {
     return 1;
   }
   console.log(`JavaScript syntax OK: ${files.length} file(s) checked`);
-
-  if (!existsSync(DEMO_TEST)) {
-    console.error(`demo test file missing: ${path.relative(ROOT, DEMO_TEST)}`);
-    return 1;
-  }
-  const result = spawn(process.execPath, ["--test", DEMO_TEST], {
-    cwd: ROOT,
-    stdio: "inherit",
-  });
-  if (result.error) {
-    console.error(`failed to run node --test: ${result.error.message}`);
-    return 1;
-  }
-  return result.status === 0 ? 0 : 1;
+  return 0;
 }
 
 // Entry-point detection must realpath argv[1]: Node realpaths

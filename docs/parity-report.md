@@ -162,5 +162,4 @@ git diff docs/parity-report.json docs/parity-report.md   # review
 Regeneration is deterministic for a given fixture set and
 implementation (operations sorted by name, no timestamps). Commit
 the regenerated pair together with any code/fixture change that
-moves the numbers; `cargo test --locked` (the local pre-commit
-`cargo-test` hook) fails while the committed report is stale.
+moves the numbers so the committed report stays in sync.

@@ -2,14 +2,11 @@
 #
 # This is the ONLY GitHub Actions workflow in this repository, added at
 # the owner's request so the site can be hosted (§ ticket "Commit the
-# hostable github page"). It is a hosting deploy, not a general CI/test
-# pipeline: it never runs the full local Rust/Python verification suite
-# (the Rust tests/lints, the Python suite, the pre-commit hooks — those
-# stay local).
-# But it is *test-gated by the site build*: it runs ./site/build.sh,
-# whose steps (`set -eu`) include the Node script tests, the real-WASM
-# smoke suite, the Vitest unit tests and the TypeScript type-check, so
-# a failing site test fails this build job and nothing is deployed.
+# hostable github page"). It is a hosting/deploy workflow, not a CI/test
+# pipeline: it does not run the Rust/Python verification suite or any
+# automated test commands. It runs ./site/build.sh, which builds the
+# WASM web package, lints/type-checks, and produces site/dist/ for
+# deployment.
 #
 # One-time setup: repository Settings -> Pages -> Source: "GitHub
 # Actions". After that, every push to main (or a manual trigger from

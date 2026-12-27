@@ -399,7 +399,7 @@ must never depend on them.
 | Source | Live execution that stays manual | Offline boundary that covers its lines and branches |
 | --- | --- | --- |
 | `demo/demo.js` (pure logic) | — (no live-only execution: the pure helpers are fully exercised against the stub WASM module) | `demo/demo.test.mjs` stub module with the documented flat layouts |
-| `demo/demo.js` (browser glue) | Real-browser layout/painting and the served-page half of artefact loading (the pre-push release gate builds the real web package and runs `demo/demo.web.test.mjs` against it) | Minimal-DOM harness against the real `--target web` package (ready/no-subtle/fetch-404) plus stub-package scenarios (short/loading/stub-ready/stub-init-throw) needing no build |
+| `demo/demo.js` (browser glue) | Real-browser layout/painting and the served-page half of artefact loading (the pre-push release gate builds the real web package but does not run the web-glue tests) | Minimal-DOM harness against the real `--target web` package (ready/no-subtle/fetch-404) plus stub-package scenarios (short/loading/stub-ready/stub-init-throw) needing no build |
 | `verification/check_javascript.mjs` | The hook invocation itself (`node verification/check_javascript.mjs` from pre-commit, with a real Node >= 20 and the real tree) | End-to-end subprocess runs in `verification/test_check_javascript.py`, plus exported-`main` override scenarios for the version/spawn/discovery guards a real subprocess cannot provoke |
 
 ## Re-recording the baseline

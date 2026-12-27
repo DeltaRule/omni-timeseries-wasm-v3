@@ -10,15 +10,13 @@ framework at all, while this site is the full showcase.
 **Hosted on GitHub Pages by `.github/workflows/pages.yml`** (added
 at the owner's request so the page can be hosted). That workflow is
 the repository's *only* GitHub Actions workflow and it is a hosting
-deploy, not a general CI/test pipeline: the full Rust/Python checks
-still run locally via pre-commit (see the root README), but the
-deploy *is* gated by the site tests `build.sh` runs — on every push
-to `main` (or a
-manual `workflow_dispatch` from the Actions tab) it installs the
-pinned Rust toolchain (1.100.1 + `wasm32-unknown-unknown`),
-`wasm-pack` 0.15.1 and Node 20, runs `./site/build.sh`, uploads
-`site/dist/` with `actions/upload-pages-artifact` and deploys it
-with `actions/deploy-pages`. One-time setup: repository
+deploy, not a CI/test pipeline: it does not run automated test
+commands. On every push to `main` (or a manual `workflow_dispatch`
+from the Actions tab) it installs the pinned Rust toolchain
+(1.100.1 + `wasm32-unknown-unknown`), `wasm-pack` 0.15.1 and Node 20,
+runs `./site/build.sh`, uploads `site/dist/` with
+`actions/upload-pages-artifact` and deploys it with
+`actions/deploy-pages`. One-time setup: repository
 **Settings → Pages → Source: GitHub Actions**. What the workflow
 publishes is the self-contained static site at **`site/dist/`**
 (Vite bundle, the `wasm-pack --target web` package under `wasm/`,
@@ -31,7 +29,7 @@ and can equally be served by any static host.
 ## Build and serve
 
 ```sh
-./site/build.sh                                     # wasm-pack + prepare data + coverage check + tests + Vite build -> site/dist/
+./site/build.sh                                     # wasm-pack + prepare data + coverage check + lint/type-check + Vite build -> site/dist/
 python3 -m http.server 8000 --directory site/dist   # serve the hostable directory
 # open http://localhost:8000/
 ```
@@ -46,25 +44,16 @@ multi-column weather example into `site/public/data/` with a generated
 offline docs can open them), `node site/scripts/generate-icons.mjs`
 (the PWA icon set, generated as build output), `node
 site/scripts/check-wasm-coverage.mjs`, `node
-site/scripts/check-manual-forecast-models.mjs`, the Node-stdlib script
-tests (`node --test site/scripts/check-wasm-coverage.test.mjs
-site/scripts/check-manual-forecast-models.test.mjs
-site/scripts/prepare-data.test.mjs site/scripts/pwa-sw.test.mjs
-site/scripts/pwa-plugin.test.mjs site/scripts/check-dist-pwa.test.mjs
-site/scripts/generate-icons.test.mjs` — Vitest only covers
-`site/src/**`), `npm ci` on every build (pinned by
-`site/package-lock.json`; unconditional, so a stale `node_modules/`
-from an older lockfile can never satisfy a build), `npm run lint`
-(`node --check` over the plain-JS build assets), the real-WASM smoke
-suite (`src/lib/real-wasm.test.ts`: pipeline + showcase against the
-just built package over every bundled fixture), the site unit tests
-(`npm test`, Vitest), the browser E2E suite (`npm run test:e2e`,
-Playwright against the dev-only `workflow-e2e.html` harness), the
-TypeScript type-check, the Vite production
-build into `site/dist/`, and finally `node
-site/scripts/check-dist-pwa.mjs site/dist` (the offline/PWA end-to-end
-check: every shipped asset is precached and really served with the
-network down).
+site/scripts/check-manual-forecast-models.mjs`, `npm ci` on every
+build (pinned by `site/package-lock.json`; unconditional, so a stale
+`node_modules/` from an older lockfile can never satisfy a build),
+`npm run lint` (`node --check` over the plain-JS build assets), the
+TypeScript type-check + Vite production build (`npm run build`) into
+`site/dist/`, and finally `node site/scripts/check-dist-pwa.mjs
+site/dist` (the offline/PWA end-to-end check: every shipped asset is
+precached and really served with the network down). Automated test
+suites (Vitest/Playwright/node --test) remain in the source tree but
+are intentionally not run by `site/build.sh` or CI/CD gates.
 
 For development, after one `./site/build.sh` (which builds the WASM
 package the page loads from `public/wasm/`):
@@ -333,6 +322,7 @@ Three local hooks in the root `.pre-commit-config.yaml` (stage
   key switched to the wrong export fails.
 - `site-build` — `sh site/build.sh`: auto-builds the GitHub
   Pages-ready `site/dist/` (WASM package, dataset preparation,
-  coverage checks, Vitest suite, Playwright E2E suite, type-check,
-  Vite build) whenever the site or the WASM surface changes. Every build reinstalls the pinned
-  npm dependencies with `npm ci` from the lockfile.
+  coverage checks, lint, type-check, Vite build) whenever the site or
+  the WASM surface changes. Every build reinstalls the pinned
+  npm dependencies with `npm ci` from the lockfile. Automated test
+  suites are not run by this hook.

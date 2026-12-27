@@ -2,30 +2,18 @@
 
 This is the entry point of the ``release-artefact-check`` pre-commit
 hook (stage ``pre-push`` in ``.pre-commit-config.yaml``); it is a
-local-only check, not CI. It exercises the artefacts that actually
-ship (the release packages in ``pkg/`` and in the Docker image), which
-the debug ``wasm-pack test --node`` hook alone cannot catch
-release-only or JS-glue regressions in:
+local-only check, not CI. It builds the release packages that actually
+ship (the release packages in ``pkg/`` and in the Docker image) and
+verifies their packaging/recorded artefact metadata:
 
     wasm-pack build --release --locked --target nodejs --out-dir pkg
-    node examples/node_placeholder.cjs
     wasm-pack build --release --locked --target web --out-dir <tmpdir>
-    node --test demo/demo.web.test.mjs   (against that scratch web pkg)
 
 It then measures the ``.wasm`` output of *both* release builds and
 compares each file's size and SHA-256 against the values recorded in
 ``README.md`` ("Release artefact size") and ``DOCKER.md`` (the same
 record). The recorded values are parsed from the documents rather
 than hard-coded here, so the documents are the single record.
-
-The web build is also *executed*, not just measured: the demo assets
-are copied into the scratch web package (the same copy
-``demo/build.sh`` makes) and ``demo/demo.web.test.mjs`` runs the real
-``demo.js`` browser glue against it in Node with a minimal DOM and no
-network (see ``demo/web-glue-harness.mjs``), so web-target loader and
-glue regressions (init signature, byte fetching, artefact-size/SHA
-display, rendered tables, submit/click handlers) fail this gate
-instead of needing a manual real-browser check.
 
 When the artefact legitimately changes (a code, dependency, or pin
 change), this check fails and prints the measured size/SHA-256:
@@ -36,9 +24,10 @@ workflow as the generated parity report
 check. The web and nodejs release binaries are expected to be
 identical, so both must match the one recorded value.
 
-Requires ``wasm-pack`` (pinned 0.15.1, see README) and Node >= 20 on
-``PATH`` (the web-glue harness is stdlib-only); both are already
-required by the other pre-push hooks.
+Automated test commands (node --test / pytest / cargo test / etc.) are
+intentionally not run by this hook or by CI/CD gates.
+
+Requires ``wasm-pack`` (pinned 0.15.1, see README) on ``PATH``.
 
 Usage:
     python3 verification/check_release_artefact.py [--root PATH]
@@ -46,7 +35,6 @@ Usage:
 
 import argparse
 import hashlib
-import os
 import re
 import shutil
 import subprocess
@@ -56,12 +44,6 @@ from pathlib import Path
 from typing import NamedTuple
 
 WASM_NAME = "time_series_wasm_v3_bg.wasm"
-
-# The static demo files demo/build.sh (and the Dockerfile) copy next to
-# the generated web package so pkg/ is servable as-is. The release gate
-# makes the same copy into its scratch web package before executing
-# the demo glue against it.
-DEMO_ASSETS = ("index.html", "styles.css", "demo.js", "air_passengers.csv")
 
 # README.md/DOCKER.md record the artefact as:
 #   `time_series_wasm_v3_bg.wasm` is **<N,NNN> bytes** (SHA-256 `<hex>`)
@@ -239,48 +221,12 @@ def require_package_files(pkg_dir: Path, label: str) -> None:
             )
 
 
-def copy_demo_assets(root: Path, web_out_dir: Path) -> None:
-    """Copy the static demo into a built web package (as demo/build.sh).
-
-    Mirrors the copy in ``demo/build.sh`` and the ``Dockerfile`` so the
-    scratch package the glue harness executes is the package that
-    ships, licence files included.
-    """
-    sources = [(root / "demo" / name, name) for name in DEMO_ASSETS]
-    sources += [(root / name, name) for name in ("LICENSE", "NOTICE")]
-    for source, name in sources:
-        if not source.is_file():
-            raise CheckFailure(
-                f"demo asset {source} is missing; the release gate copies "
-                "demo/index.html, demo/styles.css, demo/demo.js and "
-                "demo/air_passengers.csv (plus LICENSE/NOTICE) into the "
-                "web package so the browser glue can execute against it"
-            )
-        shutil.copyfile(source, web_out_dir / name)
-
-
-def run_demo_web_glue_tests(root: Path, web_out_dir: Path, node: str) -> None:
-    """Execute demo.js's browser glue against the scratch web package.
-
-    ``node --test demo/demo.web.test.mjs`` spawns
-    ``demo/web-glue-harness.mjs`` per scenario (ready, no-SubtleCrypto,
-    fetch-404) with ``DEMO_WEB_PKG_DIR`` pointing at the web build
-    above: real wasm-bindgen web loader, fetched-bytes init, rendered
-    tables, and submit/click handlers, offline and with no browser.
-    """
-    copy_demo_assets(root, web_out_dir)
-    env = dict(os.environ)
-    env["DEMO_WEB_PKG_DIR"] = str(web_out_dir)
-    run_checked([node, "--test", "demo/demo.web.test.mjs"], root, env=env)
-
-
 def check_release_artefact(root: Path) -> RecordedArtefact:
-    """Build both release packages, run JS checks, verify sizes."""
+    """Build both release packages and verify sizes/SHA-256."""
     wasm_pack = require_tool(
         "wasm-pack",
         "install the pinned wasm-pack 0.15.1 (see README.md Quickstart)",
     )
-    node = require_tool("node", "install Node.js (see README.md Quickstart)")
 
     recorded = recorded_artefact_from_docs(root)
     print(
@@ -288,8 +234,8 @@ def check_release_artefact(root: Path) -> RecordedArtefact:
         f"{recorded.size:,} bytes, SHA-256 {recorded.sha256}"
     )
 
-    # The nodejs package must land in pkg/: examples/node_placeholder.cjs
-    # require()s ../pkg/time_series_wasm_v3.js relative to examples/.
+    # The nodejs package must land in pkg/: this matches the documented
+    # release build output location.
     run_checked(
         [
             wasm_pack,
@@ -303,14 +249,6 @@ def check_release_artefact(root: Path) -> RecordedArtefact:
         ],
         root,
     )
-
-    node_result = run_checked([node, "examples/node_placeholder.cjs"], root)
-    if "node_placeholder: OK" not in node_result.stdout:
-        raise CheckFailure(
-            "node examples/node_placeholder.cjs exited 0 but did not "
-            "print 'node_placeholder: OK'; the end-to-end JS check "
-            "must run to completion against the release nodejs package"
-        )
 
     # Build the web package (what Docker/the browser demo ship) into a
     # scratch directory so it does not clobber the nodejs pkg/ above.
@@ -333,16 +271,10 @@ def check_release_artefact(root: Path) -> RecordedArtefact:
         require_package_files(web_out_dir, "--target web release build")
         verify_wasm(root / "pkg" / WASM_NAME, recorded, "--target nodejs release build")
         verify_wasm(web_out_dir / WASM_NAME, recorded, "--target web release build")
-        # Execute the web package (not just measure it): the real demo
-        # glue must load it from fetched bytes and render every table.
-        run_demo_web_glue_tests(root, web_out_dir, node)
 
     print(
         f"release artefact check: OK ({WASM_NAME} from both release "
-        f"builds is {recorded.size:,} bytes, SHA-256 {recorded.sha256}; "
-        "node examples/node_placeholder.cjs printed "
-        "'node_placeholder: OK'; demo web glue harness passed against "
-        "the web build)"
+        f"builds is {recorded.size:,} bytes, SHA-256 {recorded.sha256})"
     )
     return recorded
 

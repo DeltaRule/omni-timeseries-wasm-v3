@@ -4415,8 +4415,7 @@ fn parity_report_markdown(aggregates: &[ParityAggregate]) -> String {
          Regeneration is deterministic for a given fixture set and\n\
          implementation (operations sorted by name, no timestamps). Commit\n\
          the regenerated pair together with any code/fixture change that\n\
-         moves the numbers; `cargo test --locked` (the local pre-commit\n\
-         `cargo-test` hook) fails while the committed report is stale.\n",
+         moves the numbers so the committed report stays in sync.\n",
     );
     markdown
 }

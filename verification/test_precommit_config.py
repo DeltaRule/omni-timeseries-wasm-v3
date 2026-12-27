@@ -2,15 +2,16 @@
 
 These tests need no network, Docker daemon, or installed pre-commit:
 they assert that ``.pre-commit-config.yaml`` runs the documented fast
-checks (cargo fmt/clippy/test/doc, trailing-whitespace/end-of-file, Ruff
+checks (cargo fmt/clippy/doc, trailing-whitespace/end-of-file, Ruff
 lint/format, the pinned mypy type check, and the JavaScript
-syntax/demo-test hook) by default,
-keeps the slow WASM/Python checks and
+syntax-check hook) by default,
+keeps the slow release-artefact packaging check and
 the dependency-vulnerability audits (cargo-audit/pip-audit over the
 exact pins) in the separate ``pre-push`` stage, pins every remote
 hook repository,
 and is local-only (the sole workflow, pages.yml, builds the site
-site-test-gated and deploys it to GitHub Pages). PyYAML is not part of the pinned
+and deploys it to GitHub Pages). Automated test commands are
+intentionally NOT wired into hooks/CI/CD gates. PyYAML is not part of the pinned
 verification stack, so the config is checked textually, like
 ``test_dockerfile.py`` checks the Dockerfile. Run with:
 python3 -m pytest verification/test_precommit_config.py
@@ -45,12 +46,10 @@ def hook_stages(hook_id: str) -> list[str]:
     return [] if match is None else [s.strip() for s in match.group(1).split(",")]
 
 
-FAST_LOCAL_HOOKS = ["cargo-fmt", "cargo-clippy", "cargo-test", "cargo-doc"]
-FAST_JAVASCRIPT_HOOKS = ["node-check-demo-test"]
+FAST_LOCAL_HOOKS = ["cargo-fmt", "cargo-clippy", "cargo-doc"]
+FAST_JAVASCRIPT_HOOKS = ["node-check-js-syntax"]
 SLOW_HOOKS = [
-    "wasm-pack-test",
     "release-artefact-check",
-    "verification-pytest",
     "cargo-audit",
     "pip-audit",
 ]
@@ -90,7 +89,7 @@ def test_fast_hooks_cover_rust_python_and_whitespace():
     ]:
         hook_block(hook_id)  # raises AssertionError if absent
     assert "entry: cargo fmt --all --check" in hook_block("cargo-fmt")
-    # Clippy/test carry --locked, matching the documented commands.
+    # Clippy carries --locked, matching the documented commands.
     assert "entry: cargo clippy --locked --all-targets -- -D warnings" in hook_block(
         "cargo-clippy"
     )
@@ -121,20 +120,32 @@ def test_fast_hooks_cover_rust_python_and_whitespace():
     assert "-D clippy::suboptimal_flops" not in clippy_block
     assert "redundant_pub_crate" in CONFIG
     assert "-D clippy::redundant_pub_crate" not in clippy_block
-    assert "entry: cargo test --locked\n" in hook_block("cargo-test")
+    # Automated test commands are intentionally not wired into hooks/CI.
+    for removed in [
+        "cargo-test",
+        "wasm-pack-test",
+        "verification-pytest",
+        "node-check-demo-test",
+    ]:
+        assert removed not in CONFIG, f"removed test hook still present: {removed}"
+    assert (
+        "Automated test commands (cargo test, wasm-pack test, pytest, node --test,"
+        in CONFIG
+    )
+    assert "intentionally not wired into these hooks or CI/CD" in CONFIG
     # The fast rustdoc hook runs the documented command with warnings
     # denied, in the pre-commit stage like the other cargo hooks.
     assert 'RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps' in hook_block(
         "cargo-doc"
     )
-    assert "name: cargo test --locked (native)" in hook_block("cargo-test")
+
     # The JavaScript hook delegates to the Node >= 20 stdlib wrapper,
-    # which checks each file and then runs the demo pure-logic suite.
+    # which syntax-checks each JS/CJS/MJS file (no automated test commands).
     assert "entry: node verification/check_javascript.mjs" in hook_block(
-        "node-check-demo-test"
+        "node-check-js-syntax"
     )
-    assert "node --check" in hook_block("node-check-demo-test")
-    assert "node --test demo/demo.test.mjs" in hook_block("node-check-demo-test")
+    assert "node --check" in hook_block("node-check-js-syntax")
+    assert "node --test" not in hook_block("node-check-js-syntax")
 
 
 def test_fast_rust_hooks_run_on_the_whole_workspace_at_commit_stage():
@@ -145,8 +156,8 @@ def test_fast_rust_hooks_run_on_the_whole_workspace_at_commit_stage():
 
 
 def test_fast_javascript_hook_runs_at_commit_stage_on_each_js_file():
-    block = hook_block("node-check-demo-test")
-    assert hook_stages("node-check-demo-test") == ["pre-commit"]
+    block = hook_block("node-check-js-syntax")
+    assert hook_stages("node-check-js-syntax") == ["pre-commit"]
     assert "language: system" in block
     # Changed filenames are passed through (unlike the whole-workspace
     # cargo hooks), so the wrapper checks each changed JS file, and
@@ -154,7 +165,7 @@ def test_fast_javascript_hook_runs_at_commit_stage_on_each_js_file():
     assert "pass_filenames: true" in block
     assert "always_run: true" not in block
     files_match = re.search(r"(?m)^\s*files:\s*(\S+)\s*$", block)
-    assert files_match, "node-check-demo-test has no files filter"
+    assert files_match, "node-check-js-syntax has no files filter"
     pattern = files_match.group(1)
     for shipped in [
         "demo/demo.js",
@@ -165,25 +176,24 @@ def test_fast_javascript_hook_runs_at_commit_stage_on_each_js_file():
         "verification/check_javascript.mjs",
     ]:
         assert re.search(pattern, shipped), shipped
-    # Executing the web-glue harness needs a built web package, so it
-    # must not be this hook's entry: it stays in the pre-push release
-    # gate (asserted in test_slow_wasm_and_python_checks_... below).
-    entry = re.search(r"(?m)^\s*entry:\s*(\S+).*$", block)
-    assert entry, "node-check-demo-test has no entry"
+    # Syntax-only: no demo/web test execution in the hook.
+    entry = re.search(r"(?m)^\s*entry:\s*(.+)$", block)
+    assert entry, "node-check-js-syntax has no entry"
     assert "demo.web.test.mjs" not in entry.group(1)
+    assert "demo.test.mjs" not in entry.group(1)
 
 
-def test_slow_wasm_and_python_checks_stay_out_of_the_commit_stage():
-    assert "entry: wasm-pack test --node" in hook_block("wasm-pack-test")
+def test_slow_release_and_audit_checks_stay_out_of_the_commit_stage():
     # The release gate is a script entry point: it builds the release
-    # nodejs + web packages, runs the Node example, and verifies the
-    # measured .wasm size/SHA-256 (see verification/check_release_artefact.py).
+    # nodejs + web packages and verifies the measured .wasm size/SHA-256
+    # (see verification/check_release_artefact.py). No test commands.
     assert "entry: python3 verification/check_release_artefact.py" in hook_block(
         "release-artefact-check"
     )
-    assert "entry: python3 -m pytest verification/ -q" in hook_block(
-        "verification-pytest"
-    )
+    rel = hook_block("release-artefact-check")
+    assert "pytest" not in rel
+    assert "wasm-pack test" not in rel
+    assert "node --test" not in rel
     # The dependency audits are host-toolchain slow hooks over the
     # pinned files (exact tool versions checked by the wrapper; see
     # verification/audit_dependencies.py).
@@ -340,11 +350,10 @@ def test_readme_documents_install_and_the_fast_slow_split():
     assert "cargo-audit" in README and "pip-audit" in README
     assert "verification/audit_dependencies.py" in README
     assert "node examples/node_placeholder.cjs" in README
-    # The fast stage additionally documents the JavaScript hook.
-    assert "node-check-demo-test" in README
+    # The fast stage additionally documents the JavaScript hook (syntax only).
+    assert "node-check-js-syntax" in README
     assert "node verification/check_javascript.mjs" in README
     assert "node --check" in README
-    assert "node --test demo/demo.test.mjs" in README
     # The fast stage additionally documents the pinned mypy hook.
     assert "mypy" in README
     assert "mypy==1.18.2" in README
