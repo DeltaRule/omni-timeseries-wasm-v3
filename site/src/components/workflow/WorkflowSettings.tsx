@@ -1,7 +1,7 @@
 // Settings panel: engine settings fields, persistence, clear local data,
 // storage usage and default output format.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Trash2 } from "lucide-react";
 
 import type { EngineSettings as SharedEngineSettings } from "@/lib/workflow/types";
@@ -14,13 +14,34 @@ export { DEFAULT_ENGINE_SETTINGS } from "@/lib/workflow/types";
 
 const STORAGE_KEY = "omni:engineSettings";
 
+export function isEngineSettings(value: unknown): value is WorkflowSettingsValue {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  if (typeof v.timezone !== "string" || v.timezone.trim() === "") return false;
+  if (typeof v.seed !== "number" || !Number.isFinite(v.seed)) return false;
+  if (typeof v.maxWorkers !== "number" || !Number.isInteger(v.maxWorkers) || v.maxWorkers < 1) return false;
+  if (typeof v.debounceMs !== "number" || !Number.isInteger(v.debounceMs) || v.debounceMs < 0) return false;
+  if (typeof v.previewMaxPoints !== "number" || !Number.isInteger(v.previewMaxPoints) || v.previewMaxPoints < 1) return false;
+  if (v.workBudget !== null && (typeof v.workBudget !== "number" || !Number.isInteger(v.workBudget) || (v.workBudget as number) <= 0)) return false;
+  if (v.theme !== "system" && v.theme !== "light" && v.theme !== "dark") return false;
+  if (typeof v.reduceMotion !== "boolean") return false;
+  if (v.defaultOutputFormat !== undefined && v.defaultOutputFormat !== "csv" && v.defaultOutputFormat !== "tsv" && v.defaultOutputFormat !== "json") return false;
+  return true;
+}
+
+export function validateEngineSettings(value: unknown): WorkflowSettingsValue | null {
+  if (!isEngineSettings(value)) return null;
+  return { ...DEFAULT_WORKFLOW_SETTINGS, ...(value as Partial<WorkflowSettingsValue>) };
+}
+
 function loadStored(key: string = STORAGE_KEY): WorkflowSettingsValue {
   if (typeof localStorage === "undefined") return { ...DEFAULT_WORKFLOW_SETTINGS };
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return { ...DEFAULT_WORKFLOW_SETTINGS };
     const parsed = JSON.parse(raw);
-    return { ...DEFAULT_WORKFLOW_SETTINGS, ...parsed };
+    const validated = validateEngineSettings(parsed);
+    return validated ?? { ...DEFAULT_WORKFLOW_SETTINGS };
   } catch {
     return { ...DEFAULT_WORKFLOW_SETTINGS };
   }
@@ -37,6 +58,52 @@ function calculateStorageUsage(storage: Storage = (typeof localStorage !== "unde
     total += (key.length + value.length) * 2;
   }
   return total;
+}
+
+
+function NumericSettingField({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: number | null;
+  onChange: (value: number | null) => void;
+}) {
+  const [draft, setDraft] = useState(value === null ? "" : String(value));
+  const lastValueRef = useRef(value);
+
+  useEffect(() => {
+    if (Object.is(value, lastValueRef.current)) return;
+    lastValueRef.current = value;
+    setDraft(value === null ? "" : String(value));
+  }, [value]);
+
+  return (
+    <label className="flex flex-col gap-0.5">
+      <span className="text-slate-500">{label}</span>
+      <input
+        aria-label={label}
+        type="text"
+        inputMode="decimal"
+        value={draft}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          const text = e.target.value.trim();
+          if (text === "") {
+            onChange(null);
+            return;
+          }
+          const num = Number(text);
+          onChange(Number.isFinite(num) ? num : NaN);
+        }}
+        onBlur={() => {
+          setDraft(lastValueRef.current === null ? "" : String(lastValueRef.current));
+        }}
+        className="h-7 rounded border border-slate-300 px-1.5"
+      />
+    </label>
+  );
 }
 
 export interface WorkflowSettingsProps {
@@ -128,56 +195,31 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
             className="h-7 rounded border border-slate-300 px-1.5"
           />
         </label>
-        <label className="flex flex-col gap-0.5">
-          <span className="text-slate-500">seed</span>
-          <input
-            aria-label="seed"
-            type="number"
-            value={state.seed}
-            onChange={(e) => update({ seed: Number(e.target.value) })}
-            className="h-7 rounded border border-slate-300 px-1.5"
-          />
-        </label>
-        <label className="flex flex-col gap-0.5">
-          <span className="text-slate-500">maxWorkers</span>
-          <input
-            aria-label="maxWorkers"
-            type="number"
-            value={state.maxWorkers}
-            onChange={(e) => update({ maxWorkers: Number(e.target.value) })}
-            className="h-7 rounded border border-slate-300 px-1.5"
-          />
-        </label>
-        <label className="flex flex-col gap-0.5">
-          <span className="text-slate-500">debounceMs</span>
-          <input
-            aria-label="debounceMs"
-            type="number"
-            value={state.debounceMs}
-            onChange={(e) => update({ debounceMs: Number(e.target.value) })}
-            className="h-7 rounded border border-slate-300 px-1.5"
-          />
-        </label>
-        <label className="flex flex-col gap-0.5">
-          <span className="text-slate-500">previewMaxPoints</span>
-          <input
-            aria-label="previewMaxPoints"
-            type="number"
-            value={state.previewMaxPoints}
-            onChange={(e) => update({ previewMaxPoints: Number(e.target.value) })}
-            className="h-7 rounded border border-slate-300 px-1.5"
-          />
-        </label>
-        <label className="flex flex-col gap-0.5">
-          <span className="text-slate-500">workBudget</span>
-          <input
-            aria-label="workBudget"
-            type="number"
-            value={state.workBudget ?? ""}
-            onChange={(e) => update({ workBudget: e.target.value === "" ? null : Number(e.target.value) })}
-            className="h-7 rounded border border-slate-300 px-1.5"
-          />
-        </label>
+        <NumericSettingField
+          label="seed"
+          value={state.seed}
+          onChange={(v) => update({ seed: v as number })}
+        />
+        <NumericSettingField
+          label="maxWorkers"
+          value={state.maxWorkers}
+          onChange={(v) => update({ maxWorkers: v as number })}
+        />
+        <NumericSettingField
+          label="debounceMs"
+          value={state.debounceMs}
+          onChange={(v) => update({ debounceMs: v as number })}
+        />
+        <NumericSettingField
+          label="previewMaxPoints"
+          value={state.previewMaxPoints}
+          onChange={(v) => update({ previewMaxPoints: v as number })}
+        />
+        <NumericSettingField
+          label="workBudget"
+          value={state.workBudget}
+          onChange={(v) => update({ workBudget: v })}
+        />
         <label className="flex flex-col gap-0.5">
           <span className="text-slate-500">theme</span>
           <select

@@ -88,8 +88,11 @@ function JsonParamField({
   const [draft, setDraft] = useState(
     value === undefined ? "" : JSON.stringify(value, null, 2),
   );
+  const lastValueRef = useRef(value);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
+    if (Object.is(value, lastValueRef.current)) return;
+    lastValueRef.current = value;
     setDraft(value === undefined ? "" : JSON.stringify(value, null, 2));
     setError(null);
   }, [value]);
@@ -114,7 +117,12 @@ function JsonParamField({
         onChange={(event) => setDraft(event.target.value)}
         onBlur={() => {
           if (draft.trim() === "") {
+            if (spec.required) {
+              setError("FORM_VALIDATION_FAILED: required");
+              return;
+            }
             setError(null);
+            lastValueRef.current = undefined;
             onChange(undefined);
             return;
           }
@@ -125,6 +133,7 @@ function JsonParamField({
               return;
             }
             setError(null);
+            lastValueRef.current = parsed;
             onChange(parsed);
           } catch {
             setError("FORM_VALIDATION_FAILED: Invalid JSON");
@@ -320,16 +329,23 @@ function ParamField({
 
 function AdvancedJsonEditor({
   params,
+  specs = [],
   onChange,
 }: {
   params: Record<string, unknown>;
+  specs?: ParamSpec[];
   onChange: (next: Record<string, unknown>) => void;
 }) {
   const [draft, setDraft] = useState(() =>
     JSON.stringify(params ?? {}, null, 2),
   );
+  const lastParamsRef = useRef(params);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
+    if (document.activeElement === textareaRef.current) return;
+    if (Object.is(params, lastParamsRef.current)) return;
+    lastParamsRef.current = params;
     setDraft(JSON.stringify(params ?? {}, null, 2));
     setError(null);
   }, [params]);
@@ -340,6 +356,7 @@ function AdvancedJsonEditor({
       </label>
       <textarea
         id="advanced-json"
+        ref={textareaRef}
         value={draft}
         rows={6}
         onChange={(e) => setDraft(e.target.value)}
@@ -376,7 +393,14 @@ function AdvancedJsonEditor({
               setError(`ADVANCED_JSON_INVALID: ${err}`);
               return;
             }
+            for (const spec of specs) {
+              if (spec.required && (parsed as Record<string, unknown>)[spec.name] === undefined) {
+                setError(`ADVANCED_JSON_INVALID: missing required ${spec.name}`);
+                return;
+              }
+            }
             setError(null);
+            lastParamsRef.current = parsed as Record<string, unknown>;
             onChange(parsed as Record<string, unknown>);
           } catch (e) {
             setError(`ADVANCED_JSON_INVALID: ${(e as Error).message}`);
@@ -443,7 +467,7 @@ function ParamTabs({
           ))}
         </div>
       ) : (
-        <AdvancedJsonEditor params={params} onChange={onAdvancedChange} />
+        <AdvancedJsonEditor params={params} specs={specs} onChange={onAdvancedChange} />
       )}
     </div>
   );
@@ -815,8 +839,9 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
         nodeId={node.id}
         node={node}
         state={state === "running" ? "running" : state === "error" ? "error" : state === "stale" ? "stale" : undefined}
-        stale={state === "stale"}
+        stale={state === "stale" || (state === "running" && !!nodeOutput && Object.keys(nodeOutput).length > 0)}
         error={runtime?.error}
+        onCancel={() => editor.cancelNode(node.id)}
       />
 
       <section aria-label="Connections" className="space-y-1">

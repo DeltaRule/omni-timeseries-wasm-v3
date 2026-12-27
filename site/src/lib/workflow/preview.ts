@@ -184,6 +184,19 @@ export function payloadToSeries(payload: unknown): PreviewSeries[] {
   return [];
 }
 
+function sanitizeForJson(value: unknown): unknown {
+  if (typeof value === "bigint") return value.toString();
+  if (Array.isArray(value)) return value.map(sanitizeForJson);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = sanitizeForJson(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 export function serializePayload(
   payload: unknown,
   format: "csv" | "tsv" | "json",
@@ -198,12 +211,16 @@ export function serializePayload(
   if (format === "json") {
     const table = payloadToTable(payload, resolvedMax);
     // JSON preview is pretty-printed record array
-    return JSON.stringify(table.rows, null, 2);
+    return JSON.stringify(sanitizeForJson(table.rows), null, 2);
   }
   const delimiter = format === "tsv" ? "\t" : ",";
-  const table = payloadToTable(payload);
+  const table = payloadToTable(payload, resolvedMax);
   const escape = (value: unknown) => {
-    const text = value === null || value === undefined ? "" : String(value);
+    let text = value === null || value === undefined ? "" : String(value);
+    // Formula-injection protection.
+    if (/^(=|\+|@|\t|\r)/.test(text) || /^-(?!\d)/.test(text)) {
+      text = `'${text}`;
+    }
     if (text.includes(delimiter) || text.includes('"') || text.includes("\n")) {
       return `"${text.replace(/"/g, '""')}"`;
     }
@@ -217,8 +234,53 @@ export function serializePayload(
 }
 
 export function samplePayload(payload: unknown, maxPoints: number): unknown {
-  void maxPoints;
-  // For preview sampling we just rely on payloadToTable slicing; downloads use raw payload.
+  if (maxPoints < 0) maxPoints = 0;
+  if (Array.isArray(payload)) {
+    return payload.slice(0, maxPoints);
+  }
+  if (!payload || typeof payload !== "object") return payload;
+  const p = payload as Record<string, unknown>;
+
+  // Columnar table payload.
+  if (Array.isArray(p.columns) && (p.columns as unknown[]).every((c) => c && typeof c === "object" && Array.isArray((c as { values?: unknown }).values))) {
+    const columns = (p.columns as Array<{ name?: string; values?: unknown[] }>).map((c) => ({
+      ...c,
+      values: Array.isArray(c.values) ? c.values.slice(0, maxPoints) : c.values,
+    }));
+    return { ...p, columns };
+  }
+
+  // Row-based table payload.
+  if (Array.isArray(p.rows)) {
+    return { ...p, rows: (p.rows as unknown[]).slice(0, maxPoints) };
+  }
+
+  // TimeSeriesSet / Dataset.
+  if (Array.isArray(p.series)) {
+    const series = (p.series as Array<Record<string, unknown>>).map((s) => {
+      const next: Record<string, unknown> = { ...s };
+      if (Array.isArray(s.timestamps)) next.timestamps = (s.timestamps as unknown[]).slice(0, maxPoints);
+      if (Array.isArray(s.timestamps_ms)) next.timestamps_ms = (s.timestamps_ms as unknown[]).slice(0, maxPoints);
+      if (Array.isArray(s.values)) next.values = (s.values as unknown[]).slice(0, maxPoints);
+      return next;
+    });
+    return { ...p, series };
+  }
+
+  // Forecast payload.
+  if (Array.isArray(p.timestamps) && Array.isArray(p.mean)) {
+    const slice = (v: unknown) => (Array.isArray(v) ? (v as unknown[]).slice(0, maxPoints) : v);
+    return {
+      ...p,
+      timestamps: slice(p.timestamps),
+      mean: slice(p.mean),
+      lower: slice(p.lower),
+      upper: slice(p.upper),
+      fitted: slice(p.fitted),
+      actual: slice(p.actual),
+    };
+  }
+
   return payload;
 }
 
@@ -227,12 +289,15 @@ export function downloadText(filename: string, text: string, mime = "text/plain"
   const blob = new Blob([text], { type: mime });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  document.body.removeChild(anchor);
-  URL.revokeObjectURL(url);
+  try {
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+  } finally {
+    if (anchor.parentNode) anchor.parentNode.removeChild(anchor);
+    URL.revokeObjectURL(url);
+  }
 }
 
 export function fileExtension(format: "csv" | "tsv" | "json"): string {

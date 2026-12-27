@@ -61,6 +61,10 @@ interface VirtualTableProps {
 function VirtualTable({ table }: VirtualTableProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
+  useEffect(() => {
+    setScrollTop(0);
+    if (containerRef.current) containerRef.current.scrollTop = 0;
+  }, [table]);
   const rowHeight = 22;
   const fallbackViewport = 192;
   const viewportHeight = containerRef.current?.clientHeight || fallbackViewport;
@@ -228,7 +232,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
       for (const port of ports) {
         bundle[port] = resolvedOutputs[port];
       }
-      const text = JSON.stringify(bundle, null, 2);
+      const text = JSON.stringify(bundle, (_key, val) => (typeof val === "bigint" ? val.toString() : val), 2);
       downloadText(`${workflowName}__${resolvedNodeId}__all.json`, text, "application/json");
     } catch {
       if (typeof window !== "undefined") window.alert("DOWNLOAD_FAILED");
@@ -265,7 +269,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
           {errorMessage(error) || "Preview failed"}
         </div>
       ) : null}
-      {!hasError && currentPayload === undefined && ports.length > 0 ? (
+      {!hasError && currentPayload === undefined && (((portsProp?.length ?? 0) > 0 || ports.length > 0)) && !((portsProp ?? ports).includes(selectedPort)) ? (
         <div className="rounded border border-red-200 bg-red-50 px-1.5 py-1 text-[10px] text-red-800" role="alert">
           PORT_NOT_FOUND: {selectedPort}
         </div>
