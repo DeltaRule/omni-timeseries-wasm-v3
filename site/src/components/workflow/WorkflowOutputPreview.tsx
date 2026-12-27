@@ -263,7 +263,11 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
             onChange={(e) => handlePortChange(e.target.value)}
             className="ml-2 h-7 rounded border border-slate-300 bg-white px-1.5 text-[11px]"
           >
-            {ports.length === 0 ? <option value="output">output</option> : ports.map((p) => (
+            {ports.length === 0 ? <option value={selectedPort || "output"}>{selectedPort || "output"}</option> : null}
+            {ports.length > 0 && !ports.includes(selectedPort) ? (
+              <option value={selectedPort}>{selectedPort} (missing)</option>
+            ) : null}
+            {ports.map((p) => (
               <option key={p} value={p}>{p}</option>
             ))}
           </select>

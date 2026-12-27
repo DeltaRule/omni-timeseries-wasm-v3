@@ -87,4 +87,32 @@ describe("WorkflowOutputPreview", () => {
     expect(screen.getByLabelText("stale")).toBeTruthy();
     expect(screen.getByText(/Running/)).toBeTruthy();
   });
+
+  it("shows PORT_NOT_FOUND for an invalid controlled selectedPort without coercion", () => {
+    const { rerender } = render(
+      <WorkflowOutputPreview
+        outputs={{ out: [{ a: 1 }] }}
+        ports={["out"]}
+        selectedPort="missing"
+        onPortChange={() => {}}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toContain("PORT_NOT_FOUND");
+    expect(screen.getByRole("alert").textContent).toContain("missing");
+    // The controlled value must not be coerced to the first available port.
+    expect(
+      (screen.getByRole("combobox", { name: "Output port" }) as HTMLSelectElement).value,
+    ).toBe("missing");
+
+    // Updating to a valid port clears the error.
+    rerender(
+      <WorkflowOutputPreview
+        outputs={{ out: [{ a: 1 }] }}
+        ports={["out"]}
+        selectedPort="out"
+        onPortChange={() => {}}
+      />,
+    );
+    expect(screen.queryByText(/PORT_NOT_FOUND/)).toBeNull();
+  });
 });

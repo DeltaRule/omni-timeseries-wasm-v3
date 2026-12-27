@@ -232,4 +232,44 @@ describe("WorkflowInspector", () => {
       screen.getByRole("heading", { name: "Inspector" }),
     );
   });
+
+  it("toggles output port visibility and persists to node ui", () => {
+    function UiHarness() {
+      const editor = useWorkflowEditor({
+        catalog: CATALOG,
+        executor: async () => ({ output: 42 }),
+      });
+      return (
+        <>
+          <button type="button" onClick={() => editor.addNode("producer")}>
+            add producer
+          </button>
+          <output aria-label="ui">
+            {JSON.stringify(editor.graph.nodes[0]?.ui ?? null)}
+          </output>
+          <WorkflowInspector editor={editor} />
+        </>
+      );
+    }
+    render(<UiHarness />);
+    fireEvent.click(screen.getByText("add producer"));
+
+    const toggle = screen.getByRole("checkbox", {
+      name: "output visibility output",
+    }) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(false);
+    expect(
+      JSON.parse(screen.getByLabelText("ui").textContent ?? "null")
+        ?.outputVisibility?.output,
+    ).toBe(false);
+
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(true);
+    expect(
+      JSON.parse(screen.getByLabelText("ui").textContent ?? "null")
+        ?.outputVisibility?.output,
+    ).toBe(true);
+  });
 });
