@@ -118,11 +118,7 @@ function tableColumnsFromPayload(payload: unknown): PreviewTable | null {
 
 /** Normalise an arbitrary payload into a preview table. */
 export function payloadToTable(payload: unknown, maxPoints?: number): PreviewTable {
-  try {
-    return payloadToTableImpl(payload, maxPoints);
-  } catch {
-    return { columns: [], rows: [] };
-  }
+  return payloadToTableImpl(payload, maxPoints);
 }
 
 function payloadToTableImpl(payload: unknown, maxPoints?: number): PreviewTable {
@@ -276,11 +272,7 @@ export function serializePayload(
   format: "csv" | "tsv" | "json",
   maxPoints?: number | { maxPoints?: number; previewMaxPoints?: number },
 ): string {
-  try {
-    return serializePayloadImpl(payload, format, maxPoints);
-  } catch {
-    return "";
-  }
+  return serializePayloadImpl(payload, format, maxPoints);
 }
 
 function serializePayloadImpl(

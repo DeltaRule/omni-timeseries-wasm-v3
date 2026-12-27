@@ -65,36 +65,48 @@ function NumericSettingField({
   label,
   value,
   onChange,
+  nullable = false,
+  integer = false,
+  min,
 }: {
   label: string;
   value: number | null;
   onChange: (value: number | null) => void;
+  nullable?: boolean;
+  integer?: boolean;
+  min?: number;
 }) {
   const [draft, setDraft] = useState(value === null ? "" : String(value));
   const lastValueRef = useRef(value);
+  const [localError, setLocalError] = useState<string | null>(null);
 
   useEffect(() => {
     if (Object.is(value, lastValueRef.current)) return;
     lastValueRef.current = value;
     setDraft(value === null ? "" : String(value));
+    setLocalError(null);
   }, [value]);
 
   const commit = () => {
     const text = draft.trim();
     if (text === "") {
-      lastValueRef.current = null;
-      onChange(null);
+      if (nullable) {
+        setLocalError(null);
+        lastValueRef.current = null;
+        onChange(null);
+        return;
+      }
+      setLocalError("SETTINGS_INVALID: value required");
       return;
     }
     const num = Number(text);
-    if (Number.isFinite(num)) {
-      lastValueRef.current = num;
-      onChange(num);
-    } else {
-      // Reset to the last committed value and surface invalidity.
-      setDraft(lastValueRef.current === null ? "" : String(lastValueRef.current));
-      onChange(NaN);
+    if (!Number.isFinite(num) || (integer && !Number.isInteger(num)) || (min !== undefined && num < min)) {
+      setLocalError("SETTINGS_INVALID: invalid number");
+      return;
     }
+    setLocalError(null);
+    lastValueRef.current = num;
+    onChange(num);
   };
 
   return (
@@ -107,8 +119,14 @@ function NumericSettingField({
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}
+        aria-invalid={localError !== null}
         className="h-7 rounded border border-slate-300 px-1.5"
       />
+      {localError ? (
+        <span className="text-[10px] text-red-700" role="alert">
+          {localError}
+        </span>
+      ) : null}
     </label>
   );
 }
@@ -140,6 +158,7 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
   const key = storageKey ?? STORAGE_KEY;
   const [error, setError] = useState<string | null>(null);
   const [tzDraft, setTzDraft] = useState<string>("");
+  const [formVersion, setFormVersion] = useState(0);
   const [state, setState] = useState<WorkflowSettingsValue>(() => {
     const base = loadStored(key);
     const merged = { ...base, ...(initialSettings ?? {}), ...(settings ?? {}), ...(value ?? {}) };
@@ -209,6 +228,8 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
     setError(null);
     const next = { ...DEFAULT_WORKFLOW_SETTINGS };
     setState(next);
+    setTzDraft(next.timezone);
+    setFormVersion((v) => v + 1);
     onChange?.(next);
     onSave?.(next);
     onClearData?.();
@@ -220,7 +241,7 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
   return (
     <section aria-label="Settings" className="space-y-2 rounded-lg border border-slate-200 bg-white p-3">
       <h2 className="text-xs font-semibold text-slate-800">Settings</h2>
-      <div className="grid grid-cols-2 gap-2 text-[11px]">
+      <div key={formVersion} className="grid grid-cols-2 gap-2 text-[11px]">
         <label className="flex flex-col gap-0.5">
           <span className="text-slate-500">timezone</span>
           <input
@@ -246,21 +267,30 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
         <NumericSettingField
           label="maxWorkers"
           value={state.maxWorkers}
+          integer
+          min={1}
           onChange={(v) => update({ maxWorkers: v as number })}
         />
         <NumericSettingField
           label="debounceMs"
           value={state.debounceMs}
+          integer
+          min={0}
           onChange={(v) => update({ debounceMs: v as number })}
         />
         <NumericSettingField
           label="previewMaxPoints"
           value={state.previewMaxPoints}
+          integer
+          min={1}
           onChange={(v) => update({ previewMaxPoints: v as number })}
         />
         <NumericSettingField
           label="workBudget"
           value={state.workBudget}
+          nullable
+          integer
+          min={1}
           onChange={(v) => update({ workBudget: v })}
         />
         <label className="flex flex-col gap-0.5">

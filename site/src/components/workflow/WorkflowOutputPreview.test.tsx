@@ -313,4 +313,106 @@ describe("WorkflowOutputPreview", () => {
       HTMLAnchorElement.prototype.click = origClick;
     }
   });
+
+  it("does not show PORT_NOT_FOUND for a valid controlled port with missing output", () => {
+    render(
+      <WorkflowOutputPreview
+        outputs={{}}
+        ports={["out"]}
+        selectedPort="out"
+        onPortChange={() => {}}
+      />,
+    );
+    expect(screen.queryByText(/PORT_NOT_FOUND/)).toBeNull();
+    expect(screen.getByText("No rows")).toBeTruthy();
+  });
+
+  it("does not show No rows alongside PORT_NOT_FOUND for an invalid controlled port", () => {
+    render(
+      <WorkflowOutputPreview
+        outputs={{}}
+        ports={["out"]}
+        selectedPort="missing"
+        onPortChange={() => {}}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toContain("PORT_NOT_FOUND");
+    expect(screen.queryByText("No rows")).toBeNull();
+  });
+
+  it("shows DOWNLOAD_FAILED when a download handler rejects", async () => {
+    const onDownload = () => Promise.reject(new Error("boom"));
+    const alerts: string[] = [];
+    const origAlert = window.alert;
+    // @ts-ignore
+    window.alert = (msg: string) => { alerts.push(String(msg)); };
+    try {
+      render(
+        <WorkflowOutputPreview outputs={{ out: [{ a: 1 }] }} ports={["out"]} onDownload={onDownload} />,
+      );
+      fireEvent.click(screen.getByText(/Download CSV/));
+      await Promise.resolve();
+      expect(alerts).toContain("DOWNLOAD_FAILED");
+    } finally {
+      window.alert = origAlert;
+    }
+  });
+
+  it("shows DOWNLOAD_FAILED and does not export an empty file when serialization fails", async () => {
+    const circular: any = { a: 1 };
+    circular.self = circular;
+    const clicks: string[] = [];
+    const alerts: string[] = [];
+    const origAlert = window.alert;
+    const origClick = HTMLAnchorElement.prototype.click;
+    // @ts-ignore
+    window.alert = (msg: string) => { alerts.push(String(msg)); };
+    HTMLAnchorElement.prototype.click = function () { clicks.push((this as HTMLAnchorElement).download); };
+    try {
+      render(
+        <WorkflowOutputPreview
+          outputs={{ out: [circular] }}
+          ports={["out"]}
+          workflowName="wf"
+          nodeId="n1"
+        />,
+      );
+      fireEvent.click(screen.getByText(/Download JSON/));
+      await Promise.resolve();
+      expect(alerts).toContain("DOWNLOAD_FAILED");
+      expect(clicks).toEqual([]);
+    } finally {
+      window.alert = origAlert;
+      HTMLAnchorElement.prototype.click = origClick;
+    }
+  });
+
+  it("shows an error instead of a blank JSON preview when serialization fails", () => {
+    const circular: any = { a: 1 };
+    circular.self = circular;
+    render(
+      <WorkflowOutputPreview outputs={{ out: [circular] }} ports={["out"]} />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "JSON" }));
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("DOWNLOAD_FAILED");
+    const pre = screen.queryByRole("tabpanel", { name: "JSON preview" })?.querySelector("pre");
+    expect(pre).toBeNull();
+  });
+
+  it("samples graph preview data to previewMaxPoints", () => {
+    const timestamps = Array.from({ length: 10 }, (_, i) => i);
+    const values = Array.from({ length: 10 }, (_, i) => i * 10);
+    const payload = { timestamps, mean: values };
+    const { container } = render(
+      <WorkflowOutputPreview
+        outputs={{ out: payload }}
+        ports={["out"]}
+        previewMaxPoints={3}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Graph" }));
+    expect(screen.getByText(/PREVIEW_TOO_LARGE/)).toBeTruthy();
+    expect(container.querySelector('[data-chart]') || container.querySelector('svg') || screen.getByText(/Zoom\/pan/)).toBeTruthy();
+  });
 });

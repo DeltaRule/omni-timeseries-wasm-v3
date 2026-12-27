@@ -45,4 +45,24 @@ describe("WorkflowSettings", () => {
     render(<WorkflowSettings />);
     expect(screen.getByText(/Storage usage:/).textContent).toContain("12");
   });
+
+  it("keeps invalid numeric draft visible without corrupting stored settings", () => {
+    render(<WorkflowSettings />);
+    const seed = screen.getByLabelText("seed") as HTMLInputElement;
+    fireEvent.change(seed, { target: { value: "not-a-number" } });
+    fireEvent.blur(seed);
+    expect(screen.getByRole("alert").textContent).toContain("SETTINGS_INVALID");
+    // draft stays visible (not silently reverted to old value) while state is not corrupted
+    expect(seed.value).toBe("not-a-number");
+    const stored = localStorage.getItem("omni:engineSettings");
+    const storedSeed = stored ? JSON.parse(stored).seed : DEFAULT_WORKFLOW_SETTINGS.seed;
+    expect(storedSeed).toBe(DEFAULT_WORKFLOW_SETTINGS.seed);
+
+    // fix it
+    fireEvent.change(seed, { target: { value: "7" } });
+    fireEvent.blur(seed);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(seed.value).toBe("7");
+    expect(JSON.parse(localStorage.getItem("omni:engineSettings")!).seed).toBe(7);
+  });
 });

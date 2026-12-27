@@ -194,8 +194,20 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
   };
 
   const currentPayload = resolvedOutputs[selectedPort];
-  const table = useMemo(() => payloadToTable(currentPayload, limit), [currentPayload, limit]);
-  const fullTable = useMemo(() => payloadToTable(currentPayload), [currentPayload]);
+  const table = useMemo(() => {
+    try {
+      return payloadToTable(currentPayload, limit);
+    } catch {
+      return { columns: [], rows: [] };
+    }
+  }, [currentPayload, limit]);
+  const fullTable = useMemo(() => {
+    try {
+      return payloadToTable(currentPayload);
+    } catch {
+      return { columns: [], rows: [] };
+    }
+  }, [currentPayload]);
   const sampled = fullTable.rows.length > table.rows.length;
   const graphable = isGraphablePayload(currentPayload);
   const series = useMemo(() => payloadToSeries(currentPayload), [currentPayload]);
@@ -205,7 +217,12 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
   const running = state === "running";
   const stale = staleProp || state === "stale";
   const hasError = state === "error" || !!error;
-  const showNoRows = !hasError && !running && table.rows.length === 0;
+  const portNotFound =
+    !hasError &&
+    currentPayload === undefined &&
+    !ports.includes(selectedPort) &&
+    (ports.length > 0 || selectedPortProp !== undefined);
+  const showNoRows = !hasError && !running && !portNotFound && table.rows.length === 0;
 
   const [legendVisible, setLegendVisible] = useState(true);
 
@@ -241,11 +258,14 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     }
     try {
       const targets = ports.length > 0 ? ports : Object.keys(resolvedOutputs);
-      for (const port of targets) {
+      const files = targets.map((port) => {
         const text = serializePayload(resolvedOutputs[port], format);
         const filename = `${workflowName}__${resolvedNodeId}__${port}.${format}`;
         const mime = format === "json" ? "application/json" : "text/plain";
-        downloadText(filename, text, mime);
+        return { filename, text, mime };
+      });
+      for (const file of files) {
+        downloadText(file.filename, file.text, file.mime);
       }
     } catch {
       if (typeof window !== "undefined") window.alert("DOWNLOAD_FAILED");
@@ -288,11 +308,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
           {errorMessage(error) || "Preview failed"}
         </div>
       ) : null}
-      {!hasError &&
-      currentPayload === undefined &&
-      (selectedPortProp !== undefined
-        ? !Object.prototype.hasOwnProperty.call(resolvedOutputs, selectedPort)
-        : ports.length > 0 && !ports.includes(selectedPort)) ? (
+      {portNotFound ? (
         <div className="rounded border border-red-200 bg-red-50 px-1.5 py-1 text-[10px] text-red-800" role="alert">
           PORT_NOT_FOUND: {selectedPort}
         </div>
@@ -332,14 +348,27 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
       </div>
 
       <div role="tabpanel" id={`preview-panel-${tab}`} aria-label={`${tab} preview`} className="rounded border border-slate-200 bg-white p-2">
-        {hasError ? (
+        {hasError || portNotFound ? (
           <p className="text-[10px] text-slate-500">No preview available.</p>
         ) : showNoRows ? (
           <p className="text-[10px] text-slate-500">No rows</p>
         ) : tab === "JSON" ? (
-          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[9px] text-slate-700">
-            {serializePayload(currentPayload, "json", limit)}
-          </pre>
+          (() => {
+            try {
+              return (
+                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[9px] text-slate-700">
+                  {serializePayload(currentPayload, "json", limit)}
+                </pre>
+              );
+            } catch (e) {
+              const msg = e instanceof Error ? e.message : String(e);
+              return (
+                <p className="text-[10px] text-red-700" role="alert">
+                  DOWNLOAD_FAILED: {msg || "preview serialization failed"}
+                </p>
+              );
+            }
+          })()
         ) : tab === "Graph" ? (
           graphable ? (
             <div className="h-48 w-full">
@@ -356,14 +385,14 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
               </div>
               {series.length > 0 && (series.length > 1 || hasBand) ? (
                 <ChartContainer config={{}} className="aspect-auto h-40 w-full">
-                  <ComposedChart data={series[0]?.timestamps.map((ts, i) => {
+                  <ComposedChart data={(series[0]?.timestamps ?? []).slice(0, limit).map((ts, i) => {
                     const row: Record<string, unknown> = { t: isoTimestamp(ts) };
                     series.forEach((s) => { row[s.name] = s.values[i] ?? null; });
                     if (hasBand) {
                       row.band = [series[0].lower?.[i] ?? null, series[0].upper?.[i] ?? null];
                     }
                     return row;
-                  }) ?? []}>
+                  })}>
                     <CartesianGrid vertical={false} />
                     <XAxis dataKey="t" minTickGap={40} />
                     <YAxis width={48} />
@@ -378,7 +407,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
                 </ChartContainer>
               ) : (
                 <ChartContainer config={{}} className="aspect-auto h-40 w-full">
-                  <LineChart data={series[0]?.timestamps.map((ts, i) => ({ t: isoTimestamp(ts), value: series[0].values[i] ?? null })) ?? []}>
+                  <LineChart data={(series[0]?.timestamps ?? []).slice(0, limit).map((ts, i) => ({ t: isoTimestamp(ts), value: series[0].values[i] ?? null }))}>
                     <CartesianGrid vertical={false} />
                     <XAxis dataKey="t" minTickGap={40} />
                     <YAxis width={48} />
