@@ -149,12 +149,20 @@ function payloadToTableImpl(payload: unknown, maxPoints?: number): PreviewTable 
     return { columns: [{ key: "metric", label: "metric" }, { key: "value", label: "value" }], rows: sliced };
   }
 
-  // Array of records
+  // Array of records (or primitives)
   if (Array.isArray(payload)) {
-    const rows = payload as Array<Record<string, unknown>>;
-    const keys = rows.length > 0 && rows[0] && typeof rows[0] === "object" ? Object.keys(rows[0]) : [];
+    const first = payload.length > 0 ? payload[0] : undefined;
+    const isRecordArray =
+      first !== null && typeof first === "object" && !Array.isArray(first);
+    if (isRecordArray) {
+      const rows = payload as Array<Record<string, unknown>>;
+      const keys = Object.keys(first as Record<string, unknown>);
+      const sliced = typeof maxPoints === "number" ? rows.slice(0, maxPoints) : rows;
+      return { columns: keys.map((k) => ({ key: k, label: k })), rows: sliced };
+    }
+    const rows = payload.map((v) => ({ value: v }));
     const sliced = typeof maxPoints === "number" ? rows.slice(0, maxPoints) : rows;
-    return { columns: keys.map((k) => ({ key: k, label: k })), rows: sliced };
+    return { columns: [{ key: "value", label: "value" }], rows: sliced };
   }
 
   // Scalar / object

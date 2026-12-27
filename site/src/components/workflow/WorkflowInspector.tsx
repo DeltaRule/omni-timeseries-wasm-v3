@@ -1,7 +1,7 @@
 // Inspector: selected node/edge details, parameter editing, live state,
 // timings, errors and per-node force-rerun/cancel controls.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Play,
   Square,
@@ -504,6 +504,28 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
     headingRef.current?.focus();
   }, [selectedEdgeIds, selectedNodeIds]);
 
+  // Memoise output port names even though they are only meaningful for a
+  // single selected node: hooks must run unconditionally.
+  const primaryNode = selectedNodes.length === 1 ? selectedNodes[0] : null;
+  const primaryManifest = primaryNode ? manifests.get(primaryNode.kind) : undefined;
+  const primaryNodeOutput = primaryNode ? outputs[primaryNode.id] : undefined;
+  const primaryOutputEntries = useMemo<{ name: string; type: string | null }[]>(() => {
+    if (!primaryNode) return [];
+    return [
+      ...(primaryManifest?.outputs ?? []).map((port) => ({
+        name: port.name,
+        type: port.type as string,
+      })),
+      ...Object.keys(primaryNodeOutput ?? {})
+        .filter((name) => !(primaryManifest?.outputs ?? []).some((port) => port.name === name))
+        .map((name) => ({ name, type: null })),
+    ];
+  }, [primaryManifest, primaryNode, primaryNodeOutput]);
+  const primaryOutputPortNames = useMemo(
+    () => primaryOutputEntries.map((e) => e.name),
+    [primaryOutputEntries],
+  );
+
   if (selectedNodes.length === 0 && selectedEdges.length === 0) {
     return (
       <aside
@@ -581,7 +603,7 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
   }
 
   const node = selectedNodes[0];
-  const manifest = manifests.get(node.kind);
+  const manifest = primaryManifest;
   const runtime = nodeStates[node.id];
   const state = runtime?.state ?? "unconfigured";
   const StatusIcon = STATUS_ICONS[state];
@@ -600,18 +622,11 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
     (port) =>
       SCALAR_INPUT_TYPES.has(port.type) &&
       !connectedInputs.has(port.name) &&
-      !manifest?.params.some((spec) => spec.name === port.name),
+      !(manifest?.params ?? []).some((spec) => spec.name === port.name),
   );
-  const nodeOutput = outputs[node.id];
-  const outputEntries: { name: string; type: string | null }[] = [
-    ...(manifest?.outputs ?? []).map((port) => ({
-      name: port.name,
-      type: port.type as string,
-    })),
-    ...Object.keys(nodeOutput ?? {})
-      .filter((name) => !manifest?.outputs.some((port) => port.name === name))
-      .map((name) => ({ name, type: null })),
-  ];
+  const nodeOutput = primaryNodeOutput;
+  const outputEntries = primaryOutputEntries;
+  const outputPortNames = primaryOutputPortNames;
   const setNodeParam = (name: string, value: unknown) => {
     const next = { ...node.params };
     if (value === undefined) {
@@ -836,7 +851,7 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
 
       <WorkflowOutputPreview
         outputs={nodeOutput ?? {}}
-        ports={outputEntries.map((e) => e.name)}
+        ports={outputPortNames}
         workflowName="workflow"
         nodeId={node.id}
         node={node}

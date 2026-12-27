@@ -403,7 +403,9 @@ export function useWorkflowEditor(
             : node,
         ),
       };
-      commit(reconcileEdges(next, manifests));
+      const reconciled = reconcileEdges(next, manifests);
+      if (sameGraph(reconciled, current)) return;
+      commit(reconciled);
     },
     [commit, manifests],
   );

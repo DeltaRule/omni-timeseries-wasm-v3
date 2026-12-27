@@ -167,7 +167,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     return {};
   }, [outputs, output, payload, value, data, portsProp]);
 
-  const ports = (portsProp && portsProp.length > 0) ? portsProp : Object.keys(resolvedOutputs);
+  const ports = useMemo(() => ((portsProp && portsProp.length > 0) ? portsProp : Object.keys(resolvedOutputs)), [portsProp, resolvedOutputs]);
   const [internalPort, setInternalPort] = useState<string>(ports[0] ?? "output");
   const selectedPort = selectedPortProp ?? internalPort;
   useEffect(() => {

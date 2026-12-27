@@ -65,10 +65,12 @@ function NumericSettingField({
   label,
   value,
   onChange,
+  onClearError,
 }: {
   label: string;
   value: number | null;
   onChange: (value: number | null) => void;
+  onClearError?: () => void;
 }) {
   const [draft, setDraft] = useState(value === null ? "" : String(value));
   const lastValueRef = useRef(value);
@@ -99,6 +101,7 @@ function NumericSettingField({
         }}
         onBlur={() => {
           setDraft(lastValueRef.current === null ? "" : String(lastValueRef.current));
+          onClearError?.();
         }}
         className="h-7 rounded border border-slate-300 px-1.5"
       />
@@ -206,26 +209,31 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
           label="seed"
           value={state.seed}
           onChange={(v) => update({ seed: v as number })}
+          onClearError={() => setError(null)}
         />
         <NumericSettingField
           label="maxWorkers"
           value={state.maxWorkers}
           onChange={(v) => update({ maxWorkers: v as number })}
+          onClearError={() => setError(null)}
         />
         <NumericSettingField
           label="debounceMs"
           value={state.debounceMs}
           onChange={(v) => update({ debounceMs: v as number })}
+          onClearError={() => setError(null)}
         />
         <NumericSettingField
           label="previewMaxPoints"
           value={state.previewMaxPoints}
           onChange={(v) => update({ previewMaxPoints: v as number })}
+          onClearError={() => setError(null)}
         />
         <NumericSettingField
           label="workBudget"
           value={state.workBudget}
           onChange={(v) => update({ workBudget: v })}
+          onClearError={() => setError(null)}
         />
         <label className="flex flex-col gap-0.5">
           <span className="text-slate-500">theme</span>
