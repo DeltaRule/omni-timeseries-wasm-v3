@@ -174,16 +174,18 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
   const ports = useMemo(() => (portsProp !== undefined ? portsProp : Object.keys(resolvedOutputs)), [portsProp, resolvedOutputs]);
   const [internalPort, setInternalPort] = useState<string>(ports[0] ?? "output");
   const selectedPortRaw = selectedPortProp ?? internalPort;
-  // Correct a stale selected port synchronously so the first render never
-  // reports a false PORT_NOT_FOUND for a port that is about to be fixed.
-  const selectedPort = ports.length > 0 && !ports.includes(selectedPortRaw) ? ports[0] : selectedPortRaw;
+  // Respect a controlled selectedPort verbatim, including invalid ones, so
+  // that the PORT_NOT_FOUND state stays reachable. Only the uncontrolled
+  // (internal) port is auto-corrected to a valid port.
+  const selectedPort = selectedPortRaw;
   useEffect(() => {
-    if (ports.length > 0 && !ports.includes(selectedPortRaw)) {
+    if (selectedPortProp !== undefined) return;
+    if (ports.length > 0 && !ports.includes(internalPort)) {
       const next = ports[0];
       setInternalPort(next);
       onPortChange?.(next);
     }
-  }, [ports, selectedPortRaw, onPortChange]);
+  }, [ports, internalPort, selectedPortProp, onPortChange]);
   const handlePortChange = (next: string) => {
     if (selectedPortProp === undefined) setInternalPort(next);
     onPortChange?.(next);
