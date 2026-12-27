@@ -102,6 +102,10 @@ export interface GraphNode {
   kind: string;
   params: Record<string, JsonValue>;
   position: Point;
+  ui?: {
+    outputVisibility?: Record<string, boolean>;
+    [key: string]: unknown;
+  };
 }
 
 export interface PortRef {

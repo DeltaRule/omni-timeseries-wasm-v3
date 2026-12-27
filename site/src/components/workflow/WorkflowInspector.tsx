@@ -13,6 +13,8 @@ import { edgeColorLabel, nodeStatusMeta } from "@/lib/workflow/state";
 import type { JsonValue, ParamSpec, ParamType } from "@/lib/workflow/types";
 import type { WorkflowEditor } from "@/lib/workflow/use-workflow-editor";
 
+import { WorkflowOutputPreview } from "./WorkflowOutputPreview";
+
 import {
   EDGE_DOT_CLASSES,
   PORT_CLASSES,
@@ -300,6 +302,137 @@ function ParamField({
   );
 }
 
+function AdvancedJsonEditor({
+  params,
+  onChange,
+}: {
+  params: Record<string, unknown>;
+  onChange: (next: Record<string, unknown>) => void;
+}) {
+  const [draft, setDraft] = useState(() =>
+    JSON.stringify(params ?? {}, null, 2),
+  );
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    setDraft(JSON.stringify(params ?? {}, null, 2));
+    setError(null);
+  }, [params]);
+  return (
+    <div className="space-y-1">
+      <label className="text-[10px] font-semibold text-slate-700" htmlFor="advanced-json">
+        Advanced JSON
+      </label>
+      <textarea
+        id="advanced-json"
+        value={draft}
+        rows={6}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={() => {
+          try {
+            const parsed = JSON.parse(draft);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("params must be a JSON object");
+            }
+            // Validate finite numbers
+            const check = (v: unknown, path: string): string | null => {
+              if (v === null) return null;
+              if (typeof v === "number") {
+                return Number.isFinite(v) ? null : `${path}: non-finite number`;
+              }
+              if (Array.isArray(v)) {
+                for (let i = 0; i < v.length; i += 1) {
+                  const r = check(v[i], `${path}[${i}]`);
+                  if (r) return r;
+                }
+                return null;
+              }
+              if (typeof v === "object") {
+                for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+                  const r = check(val, `${path}.${k}`);
+                  if (r) return r;
+                }
+                return null;
+              }
+              return null;
+            };
+            const err = check(parsed, "$");
+            if (err) {
+              setError(`ADVANCED_JSON_INVALID: ${err}`);
+              return;
+            }
+            setError(null);
+            onChange(parsed as Record<string, unknown>);
+          } catch (e) {
+            setError(`ADVANCED_JSON_INVALID: ${(e as Error).message}`);
+          }
+        }}
+        aria-invalid={error !== null}
+        className="w-full rounded border border-slate-300 bg-white px-1.5 py-1 font-mono text-[11px] focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-200"
+      />
+      {error ? (
+        <p className="text-[10px] text-red-700" role="alert">
+          {error}
+        </p>
+      ) : (
+        <p className="text-[10px] text-slate-500">Edit all parameters as JSON.</p>
+      )}
+    </div>
+  );
+}
+
+
+function ParamTabs({
+  specs,
+  params,
+  onParamChange,
+  onAdvancedChange,
+}: {
+  specs: ParamSpec[];
+  params: Record<string, unknown>;
+  onParamChange: (name: string, value: unknown) => void;
+  onAdvancedChange: (next: Record<string, unknown>) => void;
+}) {
+  const [tab, setTab] = useState<"form" | "advanced">("form");
+  return (
+    <div className="space-y-2">
+      <div role="tablist" aria-label="Parameter editor" className="flex gap-1">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "form"}
+          onClick={() => setTab("form")}
+          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold"
+        >
+          Form
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "advanced"}
+          onClick={() => setTab("advanced")}
+          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold"
+        >
+          Advanced JSON
+        </button>
+      </div>
+      {tab === "form" ? (
+        <div className="space-y-2">
+          {specs.map((spec) => (
+            <ParamField
+              key={spec.name}
+              spec={spec}
+              value={params[spec.name]}
+              onChange={(value) => onParamChange(spec.name, value)}
+            />
+          ))}
+        </div>
+      ) : (
+        <AdvancedJsonEditor params={params} onChange={onAdvancedChange} />
+      )}
+    </div>
+  );
+}
+
 export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
   const {
     graph,
@@ -537,14 +670,12 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
           <h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
             Parameters
           </h3>
-          {manifest.params.map((spec) => (
-            <ParamField
-              key={spec.name}
-              spec={spec}
-              value={node.params[spec.name]}
-              onChange={(value) => setNodeParam(spec.name, value)}
-            />
-          ))}
+          <ParamTabs
+            specs={manifest.params}
+            params={node.params}
+            onParamChange={(name, value) => setNodeParam(name, value)}
+            onAdvancedChange={(next) => editor.updateParams(node.id, next)}
+          />
         </section>
       ) : null}
 
@@ -602,6 +733,32 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
         </section>
       ) : null}
 
+      {manifest && (manifest.outputs?.length ?? 0) > 0 ? (
+        <section aria-label="Output visibility" className="space-y-1">
+          <h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+            Output visibility
+          </h3>
+          {manifest.outputs.map((port) => {
+            const visible = node.ui?.outputVisibility?.[port.name] !== false;
+            return (
+              <label key={port.name} className="flex items-center gap-1.5 text-[10px]">
+                <input
+                  type="checkbox"
+                  aria-label={`output visibility ${port.name}`}
+                  checked={visible}
+                  onChange={(e) => {
+                    const next = { ...(node.ui?.outputVisibility ?? {}) };
+                    next[port.name] = e.target.checked;
+                    editor.updateNodeUi(node.id, { outputVisibility: next });
+                  }}
+                />
+                <span>{port.name}</span>
+              </label>
+            );
+          })}
+        </section>
+      ) : null}
+
       <section aria-label="Node outputs" className="space-y-1">
         <h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
           Outputs
@@ -634,6 +791,17 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
           ))
         )}
       </section>
+
+      <WorkflowOutputPreview
+        outputs={nodeOutput ?? {}}
+        ports={outputEntries.map((e) => e.name)}
+        workflowName="workflow"
+        nodeId={node.id}
+        node={node}
+        state={state === "running" ? "running" : state === "error" ? "error" : state === "stale" ? "stale" : undefined}
+        stale={state === "stale"}
+        error={runtime?.error}
+      />
 
       <section aria-label="Connections" className="space-y-1">
         <h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">

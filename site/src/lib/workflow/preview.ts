@@ -1,0 +1,230 @@
+// Output preview/download helpers for workflow node outputs.
+//
+// Payloads are loosely typed (TimeSeriesSet, Dataset, Table, Forecast, ...);
+// these helpers normalise them into rows + columns for CSV/TSV/JSON previews
+// and into Recharts-friendly series for the Graph tab. Sampling is applied to
+// previews only; downloads serialise the full payload.
+
+export interface PreviewColumn {
+  key: string;
+  label: string;
+}
+
+export interface PreviewTable {
+  columns: PreviewColumn[];
+  rows: Array<Record<string, unknown>>;
+}
+
+export interface PreviewSeries {
+  name: string;
+  timestamps: Array<number | bigint>;
+  values: Array<number | null>;
+  lower?: Array<number | null>;
+  upper?: Array<number | null>;
+}
+
+/** Coerce a timestamp to ISO-8601 UTC. */
+export function isoTimestamp(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "bigint") {
+    const ms = Number(value);
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+    return String(value);
+  }
+  if (typeof value === "number") {
+    if (Number.isFinite(value)) return new Date(value).toISOString();
+    return String(value);
+  }
+  if (value instanceof Date) return value.toISOString();
+  return String(value);
+}
+
+function asSeriesEntries(payload: unknown): Array<{ name: string; timestamps: Array<number | bigint>; values: Array<number | null> }> {
+  if (!payload || typeof payload !== "object") return [];
+  const record = payload as { series?: unknown };
+  if (!Array.isArray(record.series)) return [];
+  return record.series.map((raw, index) => {
+    const entry = raw as { name?: string; timestamps_ms?: unknown[]; timestamps?: unknown[]; values?: unknown[] };
+    const timestamps = (entry.timestamps_ms ?? entry.timestamps ?? []) as Array<number | bigint>;
+    const values = (entry.values ?? []) as Array<number | null>;
+    return {
+      name: entry.name ?? `series-${index}`,
+      timestamps,
+      values,
+    };
+  });
+}
+
+function tableColumnsFromPayload(payload: unknown): PreviewTable | null {
+  const record = payload as { columns?: unknown; rows?: unknown };
+  if (Array.isArray(record?.columns)) {
+    const columns = record.columns as Array<{ name?: string; values?: unknown[] }>;
+    const keys = columns.map((c, i) => c.name ?? `column_${i}`);
+    const length = columns.reduce((m, c) => Math.max(m, c.values?.length ?? 0), 0);
+    const rows = Array.from({ length }, (_, i) => {
+      const row: Record<string, unknown> = {};
+      columns.forEach((c, ci) => {
+        row[keys[ci]] = c.values?.[i] ?? null;
+      });
+      return row;
+    });
+    return { columns: keys.map((k) => ({ key: k, label: k })), rows };
+  }
+  if (Array.isArray(record?.rows)) {
+    const rows = record.rows as Array<Record<string, unknown>>;
+    const keys = rows.length > 0 ? Object.keys(rows[0]) : [];
+    return { columns: keys.map((k) => ({ key: k, label: k })), rows };
+  }
+  return null;
+}
+
+/** Normalise an arbitrary payload into a preview table. */
+export function payloadToTable(payload: unknown, maxPoints?: number): PreviewTable {
+  // Table payload
+  const table = tableColumnsFromPayload(payload);
+  if (table) {
+    const rows = maxPoints ? table.rows.slice(0, maxPoints) : table.rows;
+    return { columns: table.columns, rows };
+  }
+
+  // TimeSeriesSet / Dataset
+  const series = asSeriesEntries(payload);
+  if (series.length > 0) {
+    const allTimestamps = series[0].timestamps;
+    const keys = ["timestamp", ...series.map((s) => s.name)];
+    const rows = allTimestamps.map((ts, i) => {
+      const row: Record<string, unknown> = { timestamp: isoTimestamp(ts) };
+      series.forEach((s) => {
+        row[s.name] = s.values[i] ?? null;
+      });
+      return row;
+    });
+    const sliced = maxPoints ? rows.slice(0, maxPoints) : rows;
+    return { columns: keys.map((k) => ({ key: k, label: k })), rows: sliced };
+  }
+
+  // Forecast
+  const f = payload as { timestamps?: unknown[]; mean?: unknown[]; lower?: unknown[]; upper?: unknown[]; fitted?: unknown[]; actual?: unknown[] };
+  if (Array.isArray(f?.mean) && Array.isArray(f?.timestamps)) {
+    const rows = f.timestamps.map((ts, i) => ({
+      timestamp: isoTimestamp(ts),
+      mean: (f.mean as unknown[])?.[i] ?? null,
+      lower: (f.lower as unknown[])?.[i] ?? null,
+      upper: (f.upper as unknown[])?.[i] ?? null,
+      fitted: (f.fitted as unknown[])?.[i] ?? null,
+      actual: (f.actual as unknown[])?.[i] ?? null,
+    }));
+    const sliced = maxPoints ? rows.slice(0, maxPoints) : rows;
+    const keys = ["timestamp", "mean", "lower", "upper", "fitted", "actual"].filter((k) =>
+      sliced.some((r) => (r as Record<string, unknown>)[k] !== null && (r as Record<string, unknown>)[k] !== undefined),
+    );
+    // ensure timestamp+mean
+    if (!keys.includes("timestamp")) keys.unshift("timestamp");
+    if (!keys.includes("mean")) keys.push("mean");
+    return { columns: keys.map((k) => ({ key: k, label: k })), rows: sliced };
+  }
+
+  // Metrics
+  const m = payload as { values?: Record<string, unknown> };
+  if (m?.values && typeof m.values === "object") {
+    const rows = Object.entries(m.values).map(([k, v]) => ({ metric: k, value: v }));
+    return { columns: [{ key: "metric", label: "metric" }, { key: "value", label: "value" }], rows };
+  }
+
+  // Array of records
+  if (Array.isArray(payload)) {
+    const rows = payload as Array<Record<string, unknown>>;
+    const keys = rows.length > 0 ? Object.keys(rows[0]) : [];
+    const sliced = maxPoints ? rows.slice(0, maxPoints) : rows;
+    return { columns: keys.map((k) => ({ key: k, label: k })), rows: sliced };
+  }
+
+  // Scalar / object
+  if (payload !== null && typeof payload === "object") {
+    const entries = Object.entries(payload as Record<string, unknown>);
+    const rows = entries.map(([k, v]) => ({ key: k, value: typeof v === "object" ? JSON.stringify(v) : v }));
+    return { columns: [{ key: "key", label: "key" }, { key: "value", label: "value" }], rows };
+  }
+
+  if (payload === undefined || payload === null) {
+    return { columns: [], rows: [] };
+  }
+  return { columns: [{ key: "value", label: "value" }], rows: [{ value: payload }] };
+}
+
+export function previewRowCount(table: PreviewTable): number {
+  return table.rows.length;
+}
+
+export function isGraphablePayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") return false;
+  const p = payload as { series?: unknown; mean?: unknown; timestamps?: unknown };
+  if (Array.isArray(p.series)) return true;
+  if (Array.isArray(p.mean) && Array.isArray(p.timestamps)) return true;
+  return false;
+}
+
+export function payloadToSeries(payload: unknown): PreviewSeries[] {
+  const series = asSeriesEntries(payload);
+  if (series.length > 0) {
+    return series.map((s) => ({ name: s.name, timestamps: s.timestamps, values: s.values }));
+  }
+  const f = payload as { timestamps?: unknown[]; mean?: unknown[]; lower?: unknown[]; upper?: unknown[]; series?: unknown[] };
+  if (Array.isArray(f?.mean) && Array.isArray(f?.timestamps)) {
+    return [
+      {
+        name: "mean",
+        timestamps: f.timestamps as Array<number | bigint>,
+        values: f.mean as Array<number | null>,
+        lower: f.lower as Array<number | null> | undefined,
+        upper: f.upper as Array<number | null> | undefined,
+      },
+    ];
+  }
+  return [];
+}
+
+export function serializePayload(payload: unknown, format: "csv" | "tsv" | "json"): string {
+  if (format === "json") {
+    const table = payloadToTable(payload);
+    // JSON preview is pretty-printed record array
+    return JSON.stringify(table.rows, null, 2);
+  }
+  const delimiter = format === "tsv" ? "\t" : ",";
+  const table = payloadToTable(payload);
+  const escape = (value: unknown) => {
+    const text = value === null || value === undefined ? "" : String(value);
+    if (text.includes(delimiter) || text.includes('"') || text.includes("\n")) {
+      return `"${text.replace(/"/g, '""')}"`;
+    }
+    return text;
+  };
+  const lines = [table.columns.map((c) => escape(c.label)).join(delimiter)];
+  for (const row of table.rows) {
+    lines.push(table.columns.map((c) => escape(row[c.key])).join(delimiter));
+  }
+  return lines.join("\n");
+}
+
+export function samplePayload(payload: unknown, maxPoints: number): unknown {
+  void maxPoints;
+  // For preview sampling we just rely on payloadToTable slicing; downloads use raw payload.
+  return payload;
+}
+
+export function downloadText(filename: string, text: string, mime = "text/plain"): void {
+  if (typeof document === "undefined") return;
+  const blob = new Blob([text], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(url);
+}
+
+export function fileExtension(format: "csv" | "tsv" | "json"): string {
+  return format;
+}

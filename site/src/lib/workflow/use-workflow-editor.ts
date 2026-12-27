@@ -88,6 +88,7 @@ export interface WorkflowEditor {
   moveNodes: (positions: Record<string, Point>) => void;
   endNodeDrag: () => void;
   updateParams: (nodeId: string, params: Record<string, unknown>) => void;
+  updateNodeUi: (nodeId: string, ui: Record<string, unknown>) => void;
   undo: () => void;
   redo: () => void;
   copySelection: () => void;
@@ -407,6 +408,22 @@ export function useWorkflowEditor(
     [commit, manifests],
   );
 
+  const updateNodeUi = useCallback(
+    (nodeId: string, ui: Record<string, unknown>) => {
+      const current = graphRef.current;
+      const next: WorkflowGraph = {
+        ...current,
+        nodes: current.nodes.map((node) =>
+          node.id === nodeId
+            ? { ...node, ui: { ...(node.ui ?? {}), ...ui } as GraphNode["ui"] }
+            : node,
+        ),
+      };
+      commit(reconcileEdges(next, manifests));
+    },
+    [commit, manifests],
+  );
+
   const undo = useCallback(() => {
     try {
       const previous = historyRef.current?.undo(graphRef.current);
@@ -586,6 +603,7 @@ export function useWorkflowEditor(
     moveNodes,
     endNodeDrag,
     updateParams,
+    updateNodeUi,
     undo,
     redo,
     copySelection: copy,
