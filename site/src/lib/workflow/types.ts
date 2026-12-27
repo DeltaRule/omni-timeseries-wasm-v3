@@ -191,3 +191,32 @@ export function workflowErrorText(error: unknown): string {
   }
   return String(error);
 }
+
+
+/** Global engine/workflow settings (shared contract). */
+export interface EngineSettings {
+  timezone: string;
+  seed: number;
+  maxWorkers: number;
+  debounceMs: number;
+  previewMaxPoints: number;
+  workBudget: number | null;
+  theme: "system" | "light" | "dark";
+  reduceMotion: boolean;
+  defaultOutputFormat?: "csv" | "tsv" | "json";
+}
+
+/** Back-compat alias for the settings panel value. */
+export type WorkflowSettingsValue = EngineSettings;
+
+export const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
+  timezone: "UTC",
+  seed: 42,
+  maxWorkers: 2,
+  debounceMs: 300,
+  previewMaxPoints: 2000,
+  workBudget: null,
+  theme: "system",
+  reduceMotion: false,
+  defaultOutputFormat: "csv",
+};

@@ -2,13 +2,20 @@
 // sampled virtualized table, forecast graph, stale/running/error/empty states
 // and explicit downloads.
 
-import { useEffect, useMemo, useState } from "react";
-import { Area, AreaChart, CartesianGrid, Legend, Line, LineChart, XAxis, YAxis } from "recharts";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Area, ComposedChart, CartesianGrid, Legend, Line, LineChart, XAxis, YAxis } from "recharts";
 import { Download, Loader2 } from "lucide-react";
 
 import { ChartContainer } from "@/components/ui/chart";
 import type { GraphNode } from "@/lib/workflow/types";
-import { payloadToSeries, payloadToTable, serializePayload, downloadText, isGraphablePayload, isoTimestamp } from "@/lib/workflow/preview";
+import {
+  payloadToSeries,
+  payloadToTable,
+  serializePayload,
+  downloadText,
+  isGraphablePayload,
+  isoTimestamp,
+} from "@/lib/workflow/preview";
 
 export interface WorkflowOutputPreviewProps {
   // Node outputs keyed by port name.
@@ -47,6 +54,73 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
+interface VirtualTableProps {
+  table: ReturnType<typeof payloadToTable>;
+}
+
+function VirtualTable({ table }: VirtualTableProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const rowHeight = 22;
+  const fallbackViewport = 192;
+  const viewportHeight = containerRef.current?.clientHeight || fallbackViewport;
+  const visibleCount = Math.ceil(viewportHeight / rowHeight) + 6;
+  const startIndex = Math.max(0, Math.floor(scrollTop / rowHeight) - 2);
+  const endIndex = Math.min(table.rows.length, startIndex + visibleCount);
+  const topPadding = startIndex * rowHeight;
+  const bottomPadding = Math.max(0, (table.rows.length - endIndex) * rowHeight);
+
+  return (
+    <div
+      ref={containerRef}
+      className="max-h-48 overflow-auto"
+      onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+      aria-label="Preview table"
+      data-testid="virtualized-table"
+    >
+      <table className="w-full text-[10px]" aria-rowcount={table.rows.length}>
+        <thead>
+          <tr>
+            {table.columns.map((c) => (
+              <th key={c.key} className="border-b px-1 py-0.5 text-left font-semibold" scope="col">
+                {c.label}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {topPadding > 0 ? (
+            <tr aria-hidden="true" style={{ height: topPadding }}>
+              <td colSpan={table.columns.length || 1} />
+            </tr>
+          ) : null}
+          {table.rows.slice(startIndex, endIndex).map((row, i) => (
+            <tr key={startIndex + i} style={{ height: rowHeight }}>
+              {table.columns.map((c) => (
+                <td key={c.key} className="border-b px-1 py-0.5 font-mono">
+                  {row[c.key] === null || row[c.key] === undefined ? "" : String(row[c.key])}
+                </td>
+              ))}
+            </tr>
+          ))}
+          {bottomPadding > 0 ? (
+            <tr aria-hidden="true" style={{ height: bottomPadding }}>
+              <td colSpan={table.columns.length || 1} />
+            </tr>
+          ) : null}
+          {table.rows.length === 0 ? (
+            <tr>
+              <td colSpan={table.columns.length || 1} className="px-1 py-2 text-center text-slate-500">
+                No rows
+              </td>
+            </tr>
+          ) : null}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
   const {
     outputs,
@@ -79,7 +153,6 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     if (outputs && typeof outputs === "object" && !Array.isArray(outputs)) return outputs as Record<string, unknown>;
     const single = output ?? payload ?? value ?? data;
     if (single !== undefined) {
-      // If ports provided, map first port to single payload.
       if (portsProp && portsProp.length > 0) {
         const map: Record<string, unknown> = {};
         map[portsProp[0]] = single;
@@ -107,6 +180,8 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
 
   const currentPayload = resolvedOutputs[selectedPort];
   const table = useMemo(() => payloadToTable(currentPayload, limit), [currentPayload, limit]);
+  const fullTable = useMemo(() => payloadToTable(currentPayload), [currentPayload]);
+  const sampled = fullTable.rows.length > table.rows.length;
   const graphable = isGraphablePayload(currentPayload);
   const series = useMemo(() => payloadToSeries(currentPayload), [currentPayload]);
 
@@ -116,9 +191,15 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
   const hasError = state === "error" || !!error;
   const isEmpty = !running && !hasError && table.rows.length === 0;
 
+  const [legendVisible, setLegendVisible] = useState(true);
+
   const handleDownload = (format: "csv" | "tsv" | "json") => {
     if (onDownload) {
-      onDownload(format, selectedPort);
+      try {
+        onDownload(format, selectedPort);
+      } catch {
+        if (typeof window !== "undefined") window.alert("DOWNLOAD_FAILED");
+      }
       return;
     }
     try {
@@ -135,16 +216,26 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
 
   const handleDownloadAll = () => {
     if (onDownloadAll) {
-      onDownloadAll();
+      try {
+        onDownloadAll();
+      } catch {
+        if (typeof window !== "undefined") window.alert("DOWNLOAD_FAILED");
+      }
       return;
     }
-    const bundle: Record<string, unknown> = {};
-    for (const port of ports) {
-      bundle[port] = resolvedOutputs[port];
+    try {
+      const bundle: Record<string, unknown> = {};
+      for (const port of ports) {
+        bundle[port] = resolvedOutputs[port];
+      }
+      const text = JSON.stringify(bundle, null, 2);
+      downloadText(`${workflowName}__${resolvedNodeId}__all.json`, text, "application/json");
+    } catch {
+      if (typeof window !== "undefined") window.alert("DOWNLOAD_FAILED");
     }
-    const text = JSON.stringify(bundle, null, 2);
-    downloadText(`${workflowName}__${resolvedNodeId}__all.json`, text, "application/json");
   };
+
+  const hasBand = Boolean(series[0]?.lower && series[0]?.upper);
 
   return (
     <section aria-label="Output preview" className="space-y-2">
@@ -184,11 +275,15 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
         <div className="flex items-center gap-2 text-[10px] text-slate-600" role="status">
           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
           Running…
-          {onCancel ? (
-            <button type="button" onClick={onCancel} className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px]">
-              Cancel
-            </button>
-          ) : null}
+          <button type="button" onClick={() => onCancel?.()} className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px]">
+            Cancel
+          </button>
+        </div>
+      ) : null}
+
+      {sampled ? (
+        <div className="rounded border border-amber-200 bg-amber-50 px-1.5 py-1 text-[10px] text-amber-800" role="status">
+          PREVIEW_TOO_LARGE: showing {table.rows.length} of {fullTable.rows.length} rows
         </div>
       ) : null}
 
@@ -212,40 +307,52 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
           <p className="text-[10px] text-slate-500">No rows</p>
         ) : tab === "JSON" ? (
           <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[9px] text-slate-700">
-            {serializePayload(currentPayload, "json")}
+            {serializePayload(currentPayload, "json", limit)}
           </pre>
         ) : tab === "Graph" ? (
           graphable ? (
             <div className="h-48 w-full">
-              {series.length > 1 || (series[0]?.lower && series[0]?.upper) ? (
-                <ChartContainer config={{}} className="aspect-auto h-48 w-full">
-                  <AreaChart data={series[0]?.timestamps.map((ts, i) => {
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setLegendVisible((v) => !v)}
+                  className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[9px] font-medium"
+                  aria-pressed={legendVisible}
+                >
+                  {legendVisible ? "Hide legend" : "Show legend"}
+                </button>
+                <span className="text-[9px] text-slate-500">Zoom/pan: not supported</span>
+              </div>
+              {series.length > 0 && (series.length > 1 || hasBand) ? (
+                <ChartContainer config={{}} className="aspect-auto h-40 w-full">
+                  <ComposedChart data={series[0]?.timestamps.map((ts, i) => {
                     const row: Record<string, unknown> = { t: isoTimestamp(ts) };
                     series.forEach((s) => { row[s.name] = s.values[i] ?? null; });
-                    const s0 = series[0];
-                    if (s0.lower) row.lower = s0.lower[i] ?? null;
-                    if (s0.upper) row.upper = s0.upper[i] ?? null;
+                    if (hasBand) {
+                      row.band = [series[0].lower?.[i] ?? null, series[0].upper?.[i] ?? null];
+                    }
                     return row;
                   }) ?? []}>
                     <CartesianGrid vertical={false} />
                     <XAxis dataKey="t" minTickGap={40} />
                     <YAxis width={48} />
-                    {series[0]?.lower && series[0]?.upper ? (
-                      <Area dataKey="upper" stroke="none" fill="hsl(var(--chart-1))" fillOpacity={0.15} />
+                    {hasBand ? (
+                      <Area dataKey="band" type="monotone" stroke="none" fill="hsl(var(--chart-1))" fillOpacity={0.18} name="interval" />
                     ) : null}
                     {series.map((s) => (
                       <Line key={s.name} dataKey={s.name} type="monotone" dot={false} stroke="hsl(var(--chart-2))" />
                     ))}
-                    <Legend />
-                  </AreaChart>
+                    {legendVisible ? <Legend /> : null}
+                  </ComposedChart>
                 </ChartContainer>
               ) : (
-                <ChartContainer config={{}} className="aspect-auto h-48 w-full">
+                <ChartContainer config={{}} className="aspect-auto h-40 w-full">
                   <LineChart data={series[0]?.timestamps.map((ts, i) => ({ t: isoTimestamp(ts), value: series[0].values[i] ?? null })) ?? []}>
                     <CartesianGrid vertical={false} />
                     <XAxis dataKey="t" minTickGap={40} />
                     <YAxis width={48} />
                     <Line dataKey="value" type="monotone" dot={false} />
+                    {legendVisible ? <Legend /> : null}
                   </LineChart>
                 </ChartContainer>
               )}
@@ -254,32 +361,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
             <p className="text-[10px] text-slate-500">Graph not supported for this output</p>
           )
         ) : (
-          <div className="max-h-48 overflow-auto">
-            <table className="w-full text-[10px]">
-              <thead>
-                <tr>
-                  {table.columns.map((c) => (
-                    <th key={c.key} className="border-b px-1 py-0.5 text-left font-semibold">{c.label}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {table.rows.length === 0 ? (
-                  <tr><td colSpan={table.columns.length || 1} className="px-1 py-2 text-center text-slate-500">No rows</td></tr>
-                ) : (
-                  table.rows.map((row, i) => (
-                    <tr key={i}>
-                      {table.columns.map((c) => (
-                        <td key={c.key} className="border-b px-1 py-0.5 font-mono">
-                          {row[c.key] === null || row[c.key] === undefined ? "" : String(row[c.key])}
-                        </td>
-                      ))}
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+          <VirtualTable table={table} />
         )}
       </div>
 

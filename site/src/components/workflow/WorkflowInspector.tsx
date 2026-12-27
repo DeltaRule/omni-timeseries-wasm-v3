@@ -121,13 +121,13 @@ function JsonParamField({
           try {
             const parsed: unknown = JSON.parse(draft);
             if (!isJsonValue(parsed)) {
-              setError("JSON numbers must be finite");
+              setError("FORM_VALIDATION_FAILED: JSON numbers must be finite");
               return;
             }
             setError(null);
             onChange(parsed);
           } catch {
-            setError("Invalid JSON");
+            setError("FORM_VALIDATION_FAILED: Invalid JSON");
           }
         }}
         aria-invalid={error !== null}
@@ -171,11 +171,13 @@ function ScalarParamField({
 }) {
   const [draft, setDraft] = useState(() => formatParamValue(value));
   const lastValueRef = useRef(value);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!Object.is(value, lastValueRef.current)) {
       lastValueRef.current = value;
       setDraft(formatParamValue(value));
+      setError(null);
     }
   }, [value]);
 
@@ -183,6 +185,11 @@ function ScalarParamField({
   const commit = (text: string, final: boolean): boolean => {
     if (text.trim() === "") {
       if (final) {
+        if (spec.required) {
+          setError("FORM_VALIDATION_FAILED: required");
+          return false;
+        }
+        setError(null);
         lastValueRef.current = undefined;
         onChange(undefined);
       }
@@ -190,8 +197,10 @@ function ScalarParamField({
     }
     const parsed = parseParamValue(spec, text);
     if (parsed === undefined) {
+      if (final) setError(`FORM_VALIDATION_FAILED: invalid value for ${spec.name}`);
       return false;
     }
+    setError(null);
     lastValueRef.current = parsed;
     onChange(parsed);
     return true;
@@ -230,8 +239,15 @@ function ScalarParamField({
             setDraft(formatParamValue(lastValueRef.current));
           }
         }}
+        aria-invalid={error !== null}
+        aria-describedby={error ? `param-${spec.name}-error` : spec.description ? `param-${spec.name}-help` : undefined}
         className="h-7 w-full rounded border border-slate-300 bg-white px-1.5 text-[11px] focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-200"
       />
+      {error ? (
+        <p id={`param-${spec.name}-error`} className="mt-0.5 text-[10px] text-red-700" role="alert">
+          {error}
+        </p>
+      ) : null}
       {spec.description ? (
         <p className="mt-0.5 text-[10px] text-slate-500">{spec.description}</p>
       ) : null}

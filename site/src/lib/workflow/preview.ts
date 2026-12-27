@@ -184,9 +184,19 @@ export function payloadToSeries(payload: unknown): PreviewSeries[] {
   return [];
 }
 
-export function serializePayload(payload: unknown, format: "csv" | "tsv" | "json"): string {
+export function serializePayload(
+  payload: unknown,
+  format: "csv" | "tsv" | "json",
+  maxPoints?: number | { maxPoints?: number; previewMaxPoints?: number },
+): string {
+  const resolvedMax =
+    typeof maxPoints === "number"
+      ? maxPoints
+      : maxPoints && typeof maxPoints === "object"
+        ? maxPoints.maxPoints ?? maxPoints.previewMaxPoints
+        : undefined;
   if (format === "json") {
-    const table = payloadToTable(payload);
+    const table = payloadToTable(payload, resolvedMax);
     // JSON preview is pretty-printed record array
     return JSON.stringify(table.rows, null, 2);
   }

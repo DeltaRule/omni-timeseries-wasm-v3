@@ -4,42 +4,39 @@
 import { useEffect, useState } from "react";
 import { Trash2 } from "lucide-react";
 
-export interface WorkflowSettingsValue {
-  timezone: string;
-  seed: number;
-  maxWorkers: number;
-  debounceMs: number;
-  previewMaxPoints: number;
-  workBudget: number | null;
-  theme: "system" | "light" | "dark";
-  reduceMotion: boolean;
-  defaultOutputFormat?: "csv" | "tsv" | "json";
-}
+import type { EngineSettings as SharedEngineSettings } from "@/lib/workflow/types";
+import { DEFAULT_ENGINE_SETTINGS } from "@/lib/workflow/types";
 
-export const DEFAULT_WORKFLOW_SETTINGS: WorkflowSettingsValue = {
-  timezone: "UTC",
-  seed: 42,
-  maxWorkers: 2,
-  debounceMs: 300,
-  previewMaxPoints: 2000,
-  workBudget: null,
-  theme: "system",
-  reduceMotion: false,
-  defaultOutputFormat: "csv",
-};
+export type WorkflowSettingsValue = SharedEngineSettings;
+export type EngineSettings = WorkflowSettingsValue;
+export const DEFAULT_WORKFLOW_SETTINGS: WorkflowSettingsValue = { ...DEFAULT_ENGINE_SETTINGS };
+export { DEFAULT_ENGINE_SETTINGS } from "@/lib/workflow/types";
 
 const STORAGE_KEY = "omni:engineSettings";
 
-function loadStored(): WorkflowSettingsValue {
+function loadStored(key: string = STORAGE_KEY): WorkflowSettingsValue {
   if (typeof localStorage === "undefined") return { ...DEFAULT_WORKFLOW_SETTINGS };
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(key);
     if (!raw) return { ...DEFAULT_WORKFLOW_SETTINGS };
     const parsed = JSON.parse(raw);
     return { ...DEFAULT_WORKFLOW_SETTINGS, ...parsed };
   } catch {
     return { ...DEFAULT_WORKFLOW_SETTINGS };
   }
+}
+
+function calculateStorageUsage(storage: Storage = (typeof localStorage !== "undefined" ? localStorage : undefined as unknown as Storage)): number {
+  if (!storage) return 0;
+  let total = 0;
+  for (let i = 0; i < storage.length; i += 1) {
+    const key = storage.key(i);
+    if (key === null) continue;
+    const value = storage.getItem(key) ?? "";
+    // UTF-16 storage: 2 bytes per char for key and value.
+    total += (key.length + value.length) * 2;
+  }
+  return total;
 }
 
 export interface WorkflowSettingsProps {
@@ -69,7 +66,7 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
   const key = storageKey ?? STORAGE_KEY;
   const [error, setError] = useState<string | null>(null);
   const [state, setState] = useState<WorkflowSettingsValue>(() => {
-    const base = loadStored();
+    const base = loadStored(key);
     return { ...base, ...(initialSettings ?? {}), ...(settings ?? {}), ...(value ?? {}) };
   });
 
@@ -110,11 +107,13 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
     } catch {
       /* ignore */
     }
+    setError(null);
+    setState({ ...DEFAULT_WORKFLOW_SETTINGS });
     onClearData?.();
     clearLocalData?.();
   };
 
-  const usage = storageUsage ?? (typeof localStorage !== "undefined" ? JSON.stringify(localStorage).length : 0);
+  const usage = storageUsage ?? (typeof localStorage !== "undefined" ? calculateStorageUsage(localStorage) : 0);
 
   return (
     <section aria-label="Settings" className="space-y-2 rounded-lg border border-slate-200 bg-white p-3">
