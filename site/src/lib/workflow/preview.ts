@@ -79,6 +79,50 @@ function asSeriesEntries(payload: unknown): Array<{ name: string; timestamps: Ar
   });
 }
 
+function isTimestampKey(key: string): boolean {
+  const k = key.toLowerCase();
+  return k === "timestamp" || k === "timestamp_ms" || k === "time" || k === "ts" || k === "datetime";
+}
+
+function normalizeTimestampValue(key: string, value: unknown): unknown {
+  if (!isTimestampKey(key)) return value;
+  if (value === null || value === undefined) return value;
+  // Only normalize epoch-like timestamps (number/bigint/Date) or numeric strings.
+  if (typeof value === "number" || typeof value === "bigint" || value instanceof Date) {
+    return isoTimestamp(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed !== "" && /^-?\d+$/.test(trimmed)) {
+      // Preserve precision for bigint-like integer strings.
+      try {
+        const asBig = BigInt(trimmed);
+        // Heuristic: treat as epoch ms when it looks like ms magnitude.
+        // (>= 10 digits) or any integer string used as timestamp value.
+        if (trimmed.replace('-', '').length >= 10) return isoTimestamp(asBig);
+        // small integers: still treat as epoch ms for timestamp-named columns
+        return isoTimestamp(Number(trimmed));
+      } catch {
+        return value;
+      }
+    }
+    // Already ISO or other string - leave as-is.
+    return value;
+  }
+  return value;
+}
+
+function normalizeRowTimestamps(row: Record<string, unknown>): Record<string, unknown> {
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(row)) {
+    const nv = normalizeTimestampValue(k, v);
+    if (nv !== v) changed = true;
+    out[k] = nv;
+  }
+  return changed ? out : row;
+}
+
 function tableColumnsFromPayload(payload: unknown): PreviewTable | null {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   const record = payload as { columns?: unknown; rows?: unknown };
@@ -90,14 +134,18 @@ function tableColumnsFromPayload(payload: unknown): PreviewTable | null {
       const rows = Array.from({ length }, (_, i) => {
         const row: Record<string, unknown> = {};
         columns.forEach((c, ci) => {
-          row[keys[ci]] = Array.isArray(c?.values) ? (c.values[i] ?? null) : null;
+          const key = keys[ci];
+          const raw = Array.isArray(c?.values) ? (c.values[i] ?? null) : null;
+          row[key] = normalizeTimestampValue(String(key), raw);
         });
         return row;
       });
       return { columns: keys.map((k) => ({ key: String(k), label: String(k) })), rows };
     }
     if (Array.isArray(record.rows)) {
-      const rows = record.rows.filter((r) => r && typeof r === "object" && !Array.isArray(r)) as Array<Record<string, unknown>>;
+      const rows = record.rows
+        .filter((r) => r && typeof r === "object" && !Array.isArray(r))
+        .map((r) => normalizeRowTimestamps(r as Record<string, unknown>));
       const keys: string[] = [];
       const seen = new Set<string>();
       for (const row of rows) {
@@ -181,9 +229,10 @@ function payloadToTableImpl(payload: unknown, maxPoints?: number): PreviewTable 
     );
     const isRecordArray = recordRows.length > 0 && recordRows.length === payload.length;
     if (isRecordArray) {
+      const normalized = recordRows.map((r) => normalizeRowTimestamps(r));
       const keys: string[] = [];
       const seen = new Set<string>();
-      for (const row of recordRows) {
+      for (const row of normalized) {
         for (const k of Object.keys(row)) {
           if (!seen.has(k)) {
             seen.add(k);
@@ -191,7 +240,7 @@ function payloadToTableImpl(payload: unknown, maxPoints?: number): PreviewTable 
           }
         }
       }
-      const sliced = typeof maxPoints === "number" ? recordRows.slice(0, maxPoints) : recordRows;
+      const sliced = typeof maxPoints === "number" ? normalized.slice(0, maxPoints) : normalized;
       return { columns: keys.map((k) => ({ key: k, label: k })), rows: sliced };
     }
     const rows = payload.map((v) => ({ value: v }));

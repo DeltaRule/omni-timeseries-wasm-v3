@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { WorkflowOutputPreview } from "./WorkflowOutputPreview";
-import { isGraphablePayload, payloadToSeries } from "@/lib/workflow/preview";
+import { isGraphablePayload, payloadToSeries, serializePayload, payloadToTable } from "@/lib/workflow/preview";
 
 afterEach(cleanup);
 
@@ -414,5 +414,62 @@ describe("WorkflowOutputPreview", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Graph" }));
     expect(screen.getByText(/PREVIEW_TOO_LARGE/)).toBeTruthy();
     expect(container.querySelector('[data-chart]') || container.querySelector('svg') || screen.getByText(/Zoom\/pan/)).toBeTruthy();
+  });
+
+  it("normalizes timestamps to ISO-8601 UTC for Table/record-shaped previews and downloads", () => {
+    const recordPayload = [
+      { timestamp: 1704067200000, value: 1 },
+      { timestamp: 1704153600000, value: 2 },
+    ];
+
+    // Record-shaped (array of records): table normalization
+    const table = payloadToTable(recordPayload);
+    expect(table.rows[0].timestamp).toBe("2024-01-01T00:00:00.000Z");
+    expect(table.rows[1].timestamp).toBe("2024-01-02T00:00:00.000Z");
+
+    // CSV/TSV/JSON serialization uses ISO timestamps (preview + download path)
+    const csv = serializePayload(recordPayload, "csv");
+    expect(csv).toContain("timestamp,value");
+    expect(csv).toContain("2024-01-01T00:00:00.000Z,1");
+    expect(csv).toContain("2024-01-02T00:00:00.000Z,2");
+    expect(csv).not.toContain("1704067200000");
+
+    const tsv = serializePayload(recordPayload, "tsv");
+    expect(tsv).toContain("2024-01-01T00:00:00.000Z\t1");
+    expect(tsv).not.toContain("1704067200000");
+
+    const json = serializePayload(recordPayload, "json");
+    expect(json).toContain('"timestamp": "2024-01-01T00:00:00.000Z"');
+    expect(json).not.toContain("1704067200000");
+
+    // Columnar table payload
+    const columnar = {
+      columns: [
+        { name: "timestamp", values: [1704067200000, 1704153600000] },
+        { name: "value", values: [10, 20] },
+      ],
+    };
+    const columnarTable = payloadToTable(columnar);
+    expect(columnarTable.rows[0].timestamp).toBe("2024-01-01T00:00:00.000Z");
+    expect(serializePayload(columnar, "csv")).toContain("2024-01-01T00:00:00.000Z");
+
+    // Row-based table payload
+    const rowTable = { rows: [{ timestamp_ms: 1704067200000, v: 5 }] };
+    const rowTableNormalized = payloadToTable(rowTable);
+    expect(rowTableNormalized.rows[0].timestamp_ms).toBe("2024-01-01T00:00:00.000Z");
+    expect(serializePayload(rowTable, "json")).toContain("2024-01-01T00:00:00.000Z");
+
+    // Rendered preview shows ISO timestamp (not raw epoch)
+    const { container } = render(
+      <WorkflowOutputPreview outputs={{ out: recordPayload }} ports={["out"]} workflowName="wf" nodeId="n1" />,
+    );
+    expect(container.textContent).toContain("2024-01-01T00:00:00.000Z");
+    expect(container.textContent).not.toContain("1704067200000");
+
+    // JSON tab preview also shows ISO
+    fireEvent.click(screen.getByRole("tab", { name: "JSON" }));
+    const pre = screen.getByRole("tabpanel", { name: "JSON preview" });
+    expect(pre.textContent).toContain("2024-01-01T00:00:00.000Z");
+    expect(pre.textContent).not.toContain("1704067200000");
   });
 });
