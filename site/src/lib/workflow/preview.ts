@@ -29,14 +29,23 @@ export function isoTimestamp(value: unknown): string {
   try {
     if (typeof value === "bigint") {
       const ms = Number(value);
-      if (Number.isFinite(ms)) return new Date(ms).toISOString();
+      if (Number.isFinite(ms)) {
+        const date = new Date(ms);
+        if (Number.isFinite(date.getTime())) return date.toISOString();
+      }
       return String(value);
     }
     if (typeof value === "number") {
-      if (Number.isFinite(value)) return new Date(value).toISOString();
+      if (Number.isFinite(value)) {
+        const date = new Date(value);
+        if (Number.isFinite(date.getTime())) return date.toISOString();
+      }
       return String(value);
     }
-    if (value instanceof Date) return value.toISOString();
+    if (value instanceof Date) {
+      if (Number.isFinite(value.getTime())) return value.toISOString();
+      return String(value);
+    }
     return String(value);
   } catch {
     return String(value);
@@ -48,14 +57,25 @@ function asSeriesEntries(payload: unknown): Array<{ name: string; timestamps: Ar
   const record = payload as { series?: unknown };
   if (!Array.isArray(record.series)) return [];
   return record.series.map((raw, index) => {
-    const entry = (raw && typeof raw === "object" ? raw : {}) as { name?: string; timestamps_ms?: unknown[]; timestamps?: unknown[]; values?: unknown[] };
-    const timestamps = (Array.isArray(entry.timestamps_ms) ? entry.timestamps_ms : Array.isArray(entry.timestamps) ? entry.timestamps : []) as Array<number | bigint>;
-    const values = (Array.isArray(entry.values) ? entry.values : []) as Array<number | null>;
-    return {
-      name: typeof entry.name === "string" ? entry.name : `series-${index}`,
-      timestamps,
-      values,
-    };
+    try {
+      const entry =
+        raw && typeof raw === "object" && !Array.isArray(raw)
+          ? (raw as { name?: unknown; timestamps_ms?: unknown; timestamps?: unknown; values?: unknown })
+          : {};
+      const timestamps = (Array.isArray((entry as any).timestamps_ms)
+        ? (entry as any).timestamps_ms
+        : Array.isArray((entry as any).timestamps)
+          ? (entry as any).timestamps
+          : []) as Array<number | bigint>;
+      const values = (Array.isArray((entry as any).values) ? (entry as any).values : []) as Array<number | null>;
+      return {
+        name: typeof (entry as any).name === "string" ? (entry as any).name : `series-${index}`,
+        timestamps: Array.isArray(timestamps) ? timestamps : [],
+        values: Array.isArray(values) ? values : [],
+      };
+    } catch {
+      return { name: `series-${index}`, timestamps: [], values: [] };
+    }
   });
 }
 
@@ -78,7 +98,7 @@ function tableColumnsFromPayload(payload: unknown): PreviewTable | null {
     }
     if (Array.isArray(record.rows)) {
       const rows = record.rows.filter((r) => r && typeof r === "object" && !Array.isArray(r)) as Array<Record<string, unknown>>;
-      const keys = rows.length > 0 ? Object.keys(rows[0]) : [];
+      const keys = rows.length > 0 && rows[0] && typeof rows[0] === "object" ? Object.keys(rows[0]) : [];
       return { columns: keys.map((k) => ({ key: k, label: k })), rows };
     }
   } catch {
@@ -253,7 +273,7 @@ function serializePayloadImpl(
   const resolvedMax =
     typeof maxPoints === "number"
       ? maxPoints
-      : maxPoints && typeof maxPoints === "object"
+      : maxPoints !== undefined && typeof maxPoints === "object"
         ? maxPoints.maxPoints ?? maxPoints.previewMaxPoints
         : undefined;
   if (format === "json") {
@@ -267,7 +287,7 @@ function serializePayloadImpl(
     let text = value === null || value === undefined ? "" : String(value);
     // Formula-injection protection (hardened for leading whitespace).
     const trimmed = text.trimStart();
-    if (/^(=|\+|@|\t|\r|\n)/.test(trimmed) || /^-(?!\d)/.test(trimmed)) {
+    if (/^[=+@]/.test(trimmed) || /^[\t\r\n]/.test(trimmed) || /^-(?!\d)/.test(trimmed)) {
       text = `'${text}`;
     }
     if (text.includes(delimiter) || text.includes('"') || text.includes("\n")) {

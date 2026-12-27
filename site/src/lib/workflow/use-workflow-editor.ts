@@ -422,7 +422,9 @@ export function useWorkflowEditor(
         ),
       };
       // UI-only state (such as output visibility) must not pollute the undo stack.
-      applyGraph(reconcileEdges(next, manifests));
+      const reconciled = reconcileEdges(next, manifests);
+      if (sameGraph(reconciled, current)) return;
+      applyGraph(reconciled);
     },
     [applyGraph, manifests],
   );

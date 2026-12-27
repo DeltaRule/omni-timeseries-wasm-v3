@@ -65,12 +65,10 @@ function NumericSettingField({
   label,
   value,
   onChange,
-  onClearError,
 }: {
   label: string;
   value: number | null;
   onChange: (value: number | null) => void;
-  onClearError?: () => void;
 }) {
   const [draft, setDraft] = useState(value === null ? "" : String(value));
   const lastValueRef = useRef(value);
@@ -81,6 +79,24 @@ function NumericSettingField({
     setDraft(value === null ? "" : String(value));
   }, [value]);
 
+  const commit = () => {
+    const text = draft.trim();
+    if (text === "") {
+      lastValueRef.current = null;
+      onChange(null);
+      return;
+    }
+    const num = Number(text);
+    if (Number.isFinite(num)) {
+      lastValueRef.current = num;
+      onChange(num);
+    } else {
+      // Reset to the last committed value and surface invalidity.
+      setDraft(lastValueRef.current === null ? "" : String(lastValueRef.current));
+      onChange(NaN);
+    }
+  };
+
   return (
     <label className="flex flex-col gap-0.5">
       <span className="text-slate-500">{label}</span>
@@ -89,20 +105,8 @@ function NumericSettingField({
         type="text"
         inputMode="decimal"
         value={draft}
-        onChange={(e) => {
-          setDraft(e.target.value);
-          const text = e.target.value.trim();
-          if (text === "") {
-            onChange(null);
-            return;
-          }
-          const num = Number(text);
-          onChange(Number.isFinite(num) ? num : NaN);
-        }}
-        onBlur={() => {
-          setDraft(lastValueRef.current === null ? "" : String(lastValueRef.current));
-          onClearError?.();
-        }}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
         className="h-7 rounded border border-slate-300 px-1.5"
       />
     </label>
@@ -135,23 +139,37 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
   } = props;
   const key = storageKey ?? STORAGE_KEY;
   const [error, setError] = useState<string | null>(null);
+  const [tzDraft, setTzDraft] = useState<string>("");
   const [state, setState] = useState<WorkflowSettingsValue>(() => {
     const base = loadStored(key);
-    return { ...base, ...(initialSettings ?? {}), ...(settings ?? {}), ...(value ?? {}) };
+    const merged = { ...base, ...(initialSettings ?? {}), ...(settings ?? {}), ...(value ?? {}) };
+    return isEngineSettings(merged) ? merged : base;
   });
 
+  const tzLastRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (Object.is(state.timezone, tzLastRef.current)) return;
+    tzLastRef.current = state.timezone;
+    setTzDraft(state.timezone);
+  }, [state.timezone]);
   const initialSettingsRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!initialSettings) return;
     const sig = JSON.stringify(initialSettings);
     if (sig === initialSettingsRef.current) return;
     initialSettingsRef.current = sig;
-    setState((prev) => ({ ...prev, ...initialSettings }));
+    setState((prev) => {
+      const candidate = { ...prev, ...initialSettings };
+      return isEngineSettings(candidate) ? candidate : prev;
+    });
   }, [initialSettings]);
 
   useEffect(() => {
     if (settings || value) {
-      setState((prev) => ({ ...prev, ...(settings ?? {}), ...(value ?? {}) }));
+      setState((prev) => {
+        const candidate = { ...prev, ...(settings ?? {}), ...(value ?? {}) };
+        return isEngineSettings(candidate) ? candidate : prev;
+      });
     }
   }, [settings, value]);
 
@@ -161,13 +179,14 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
       setError("SETTINGS_INVALID: invalid settings");
       return;
     }
-    setError(null);
-    setState(next);
     try {
-      localStorage.setItem(key, JSON.stringify(next));
+      if (typeof localStorage !== "undefined") localStorage.setItem(key, JSON.stringify(next));
     } catch {
       setError("SETTINGS_INVALID: storage write failed");
+      return;
     }
+    setError(null);
+    setState(next);
     onChange?.(next);
     onSave?.(next);
   };
@@ -175,17 +194,23 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
   const handleClear = () => {
     let failed = false;
     try {
-      localStorage.clear();
-    } catch {
-      try {
-        localStorage.removeItem(key);
-      } catch {
-        failed = true;
+      if (storageKey === undefined) {
+        if (typeof localStorage !== "undefined") localStorage.clear();
+      } else {
+        if (typeof localStorage !== "undefined") localStorage.removeItem(key);
       }
+    } catch {
+      failed = true;
     }
-    if (failed) setError("SETTINGS_INVALID: storage clear failed");
-    else setError(null);
-    setState({ ...DEFAULT_WORKFLOW_SETTINGS });
+    if (failed) {
+      setError("SETTINGS_INVALID: storage clear failed");
+      return;
+    }
+    setError(null);
+    const next = { ...DEFAULT_WORKFLOW_SETTINGS };
+    setState(next);
+    onChange?.(next);
+    onSave?.(next);
     onClearData?.();
     clearLocalData?.();
   };
@@ -200,8 +225,16 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
           <span className="text-slate-500">timezone</span>
           <input
             aria-label="timezone"
-            value={state.timezone}
-            onChange={(e) => update({ timezone: e.target.value })}
+            value={tzDraft}
+            onChange={(e) => setTzDraft(e.target.value)}
+            onBlur={() => {
+              if (!isEngineSettings({ ...state, timezone: tzDraft })) {
+                setError("SETTINGS_INVALID: invalid settings");
+                setTzDraft(state.timezone);
+                return;
+              }
+              update({ timezone: tzDraft });
+            }}
             className="h-7 rounded border border-slate-300 px-1.5"
           />
         </label>
@@ -209,31 +242,26 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
           label="seed"
           value={state.seed}
           onChange={(v) => update({ seed: v as number })}
-          onClearError={() => setError(null)}
         />
         <NumericSettingField
           label="maxWorkers"
           value={state.maxWorkers}
           onChange={(v) => update({ maxWorkers: v as number })}
-          onClearError={() => setError(null)}
         />
         <NumericSettingField
           label="debounceMs"
           value={state.debounceMs}
           onChange={(v) => update({ debounceMs: v as number })}
-          onClearError={() => setError(null)}
         />
         <NumericSettingField
           label="previewMaxPoints"
           value={state.previewMaxPoints}
           onChange={(v) => update({ previewMaxPoints: v as number })}
-          onClearError={() => setError(null)}
         />
         <NumericSettingField
           label="workBudget"
           value={state.workBudget}
           onChange={(v) => update({ workBudget: v })}
-          onClearError={() => setError(null)}
         />
         <label className="flex flex-col gap-0.5">
           <span className="text-slate-500">theme</span>

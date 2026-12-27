@@ -42,6 +42,7 @@ export interface WorkflowOutputPreviewProps {
 }
 
 const TABS = ["CSV", "TSV", "JSON", "Graph"] as const;
+const SERIES_COLORS = ["#2563eb", "#16a34a", "#dc2626", "#d97706", "#7c3aed", "#0891b2"];
 type Tab = (typeof TABS)[number];
 
 function errorMessage(error: unknown): string {
@@ -157,26 +158,32 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     if (outputs && typeof outputs === "object" && !Array.isArray(outputs)) return outputs as Record<string, unknown>;
     const single = output ?? payload ?? value ?? data;
     if (single !== undefined) {
-      if (portsProp && portsProp.length > 0) {
+      if (Array.isArray(portsProp) && portsProp.length > 0) {
         const map: Record<string, unknown> = {};
         map[portsProp[0]] = single;
         return map;
       }
-      return { output: single };
+      if (portsProp === undefined) {
+        return { output: single };
+      }
+      return {};
     }
     return {};
   }, [outputs, output, payload, value, data, portsProp]);
 
-  const ports = useMemo(() => ((portsProp && portsProp.length > 0) ? portsProp : Object.keys(resolvedOutputs)), [portsProp, resolvedOutputs]);
+  const ports = useMemo(() => (portsProp !== undefined ? portsProp : Object.keys(resolvedOutputs)), [portsProp, resolvedOutputs]);
   const [internalPort, setInternalPort] = useState<string>(ports[0] ?? "output");
-  const selectedPort = selectedPortProp ?? internalPort;
+  const selectedPortRaw = selectedPortProp ?? internalPort;
+  // Correct a stale selected port synchronously so the first render never
+  // reports a false PORT_NOT_FOUND for a port that is about to be fixed.
+  const selectedPort = ports.length > 0 && !ports.includes(selectedPortRaw) ? ports[0] : selectedPortRaw;
   useEffect(() => {
-    if (!ports.includes(selectedPort) && ports.length > 0) {
+    if (ports.length > 0 && !ports.includes(selectedPortRaw)) {
       const next = ports[0];
       setInternalPort(next);
       onPortChange?.(next);
     }
-  }, [ports, selectedPort, onPortChange]);
+  }, [ports, selectedPortRaw, onPortChange]);
   const handlePortChange = (next: string) => {
     if (selectedPortProp === undefined) setInternalPort(next);
     onPortChange?.(next);
@@ -239,7 +246,9 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     }
   };
 
-  const hasBand = Array.isArray(series[0]?.lower) && (series[0]?.lower as unknown[]).length > 0 && Array.isArray(series[0]?.upper) && (series[0]?.upper as unknown[]).length > 0;
+  const hasNonNullable = (arr: unknown) =>
+    Array.isArray(arr) && (arr as unknown[]).some((v) => v !== null && v !== undefined);
+  const hasBand = hasNonNullable(series[0]?.lower) && hasNonNullable(series[0]?.upper);
 
   return (
     <section aria-label="Output preview" className="space-y-2">
@@ -269,7 +278,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
           {errorMessage(error) || "Preview failed"}
         </div>
       ) : null}
-      {!hasError && currentPayload === undefined && (((portsProp?.length ?? 0) > 0 || ports.length > 0)) && !((portsProp ?? ports).includes(selectedPort)) ? (
+      {!hasError && currentPayload === undefined && (ports.length > 0) && !ports.includes(selectedPort) ? (
         <div className="rounded border border-red-200 bg-red-50 px-1.5 py-1 text-[10px] text-red-800" role="alert">
           PORT_NOT_FOUND: {selectedPort}
         </div>
@@ -297,6 +306,8 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
             key={t}
             type="button"
             role="tab"
+            id={`preview-tab-${t}`}
+            aria-controls={`preview-panel-${t}`}
             aria-selected={tab === t}
             onClick={() => setTab(t)}
             className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${tab === t ? "border-sky-500 bg-sky-50 text-sky-800" : "border-slate-300 bg-white text-slate-600"}`}
@@ -306,7 +317,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
         ))}
       </div>
 
-      <div role="tabpanel" aria-label={`${tab} preview`} className="rounded border border-slate-200 bg-white p-2">
+      <div role="tabpanel" id={`preview-panel-${tab}`} aria-label={`${tab} preview`} className="rounded border border-slate-200 bg-white p-2">
         {isEmpty ? (
           <p className="text-[10px] text-slate-500">No rows</p>
         ) : tab === "JSON" ? (
@@ -343,8 +354,8 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
                     {hasBand ? (
                       <Area dataKey="band" type="monotone" stroke="none" fill="hsl(var(--chart-1))" fillOpacity={0.18} name="interval" />
                     ) : null}
-                    {series.map((s) => (
-                      <Line key={s.name} dataKey={s.name} type="monotone" dot={false} stroke="hsl(var(--chart-2))" />
+                    {series.map((s, i) => (
+                      <Line key={s.name} dataKey={s.name} type="monotone" dot={false} stroke={SERIES_COLORS[i % SERIES_COLORS.length]} />
                     ))}
                     {legendVisible ? <Legend /> : null}
                   </ComposedChart>

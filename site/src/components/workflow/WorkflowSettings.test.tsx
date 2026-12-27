@@ -11,6 +11,7 @@ describe("WorkflowSettings", () => {
   it("persists and reloads", () => {
     const { unmount } = render(<WorkflowSettings />);
     fireEvent.change(screen.getByLabelText("seed"), { target: { value: "7" } });
+    fireEvent.blur(screen.getByLabelText("seed"));
     expect(JSON.parse(localStorage.getItem("omni:engineSettings")!).seed).toBe(7);
     unmount();
     render(<WorkflowSettings />);
@@ -20,6 +21,7 @@ describe("WorkflowSettings", () => {
   it("validates settings", () => {
     render(<WorkflowSettings />);
     fireEvent.change(screen.getByLabelText("maxWorkers"), { target: { value: "0" } });
+    fireEvent.blur(screen.getByLabelText("maxWorkers"));
     expect(screen.getByRole("alert").textContent).toContain("SETTINGS_INVALID");
   });
 
