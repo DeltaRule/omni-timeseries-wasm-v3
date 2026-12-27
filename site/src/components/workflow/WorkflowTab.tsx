@@ -1,0 +1,171 @@
+// Workflow tab: the dedicated React Flow editor with palette, inspector,
+// accessible graph list, logs/timings and live states. Existing tabs are
+// untouched; this component owns all of its own state.
+
+import { useEffect, useMemo, useRef, type RefObject } from "react";
+import { Info, X } from "lucide-react";
+import { ReactFlowProvider } from "@xyflow/react";
+
+import { createLocalExecutor, type SampleSeries } from "@/lib/workflow/executors";
+import type { NodeExecutor } from "@/lib/workflow/runtime";
+import { useReducedMotion } from "@/lib/workflow/use-reduced-motion";
+import type { WorkflowGraph } from "@/lib/workflow/types";
+import { useWorkflowEditor } from "@/lib/workflow/use-workflow-editor";
+import type { TimeSeriesWasm } from "@/lib/wasm";
+
+import { WorkflowCanvas } from "./WorkflowCanvas";
+import { WorkflowInspector } from "./WorkflowInspector";
+import { WorkflowLogs } from "./WorkflowLogs";
+import { WorkflowPalette } from "./WorkflowPalette";
+import { WorkflowToolbar } from "./WorkflowToolbar";
+import { WorkflowTreeFallback } from "./WorkflowTreeFallback";
+import { useWorkflowShortcuts } from "./useWorkflowShortcuts";
+
+export interface WorkflowTabProps {
+  wasm: TimeSeriesWasm | null;
+  sampleSeries: SampleSeries | null;
+  /** Shown next to the toolbar so users know which data feeds the graph. */
+  dataLabel?: string;
+  /** When false, global keyboard shortcuts are disabled (e.g. tab hidden). */
+  active?: boolean;
+  /** Optional graph to open with (persistence/tests); empty by default. */
+  initialGraph?: WorkflowGraph;
+  /** Optional executor override (the E2E harness uses a controllable one). */
+  executor?: NodeExecutor;
+  /** Optional raw document fed to `input.raw` nodes. */
+  rawInput?: unknown;
+}
+
+function Notice({
+  notice,
+  onDismiss,
+}: {
+  notice: NonNullable<ReturnType<typeof useWorkflowEditor>["notice"]>;
+  onDismiss: () => void;
+}) {
+  const error = notice.kind === "error";
+  // Messages are allowed to embed their own `[CODE]` prefix (the editor
+  // stores the same text for notices with and without a typed code). Render
+  // the code exactly once: as the chip, with the prefix removed from text.
+  const code = notice.code ? `[${notice.code}]` : null;
+  const message =
+    code && notice.message.startsWith(code)
+      ? notice.message.slice(code.length).trimStart()
+      : notice.message;
+  return (
+    <div
+      role={error ? "alert" : "status"}
+      className={`flex items-start gap-2 rounded border px-2 py-1.5 text-[11px] ${
+        error
+          ? "border-red-300 bg-red-50 text-red-900"
+          : "border-sky-200 bg-sky-50 text-sky-900"
+      }`}
+    >
+      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
+      <p className="min-w-0 flex-1">
+        {code ? (
+          <code className="mr-1 rounded bg-white/70 px-1 font-mono text-[10px] font-semibold">
+            {code}
+          </code>
+        ) : null}
+        {message}
+      </p>
+      <button
+        type="button"
+        onClick={onDismiss}
+        className="rounded p-0.5 hover:bg-white/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+        aria-label="Dismiss notice"
+      >
+        <X className="h-3 w-3" aria-hidden />
+      </button>
+    </div>
+  );
+}
+
+function WorkflowWorkspace({
+  editor,
+  reduceMotion,
+  dataLabel,
+  shortcutScopeRef,
+}: {
+  editor: ReturnType<typeof useWorkflowEditor>;
+  reduceMotion: boolean;
+  dataLabel: string;
+  shortcutScopeRef: RefObject<HTMLDivElement | null>;
+}) {
+  return (
+    <div ref={shortcutScopeRef} className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <WorkflowToolbar editor={editor} reduceMotion={reduceMotion} />
+        <p className="text-[10px] text-slate-500" aria-live="polite">
+          Data: <span className="font-medium text-slate-700">{dataLabel}</span>
+          {" · "}
+          {editor.graph.nodes.length} nodes / {editor.graph.edges.length} edges
+          {editor.live ? " · live" : " · paused"}
+        </p>
+      </div>
+
+      {editor.notice ? (
+        <Notice notice={editor.notice} onDismiss={editor.dismissNotice} />
+      ) : null}
+
+      <div className="grid gap-2 xl:grid-cols-[260px_minmax(0,1fr)_300px]">
+        <div className="flex min-h-0 flex-col xl:max-h-[calc(100vh-260px)]">
+          <WorkflowPalette catalog={editor.catalog} onAdd={editor.addNode} />
+        </div>
+        <div className="flex min-w-0 flex-col gap-2">
+          <WorkflowCanvas editor={editor} reduceMotion={reduceMotion} />
+          <WorkflowLogs logs={editor.logs} running={editor.running} />
+          <WorkflowTreeFallback editor={editor} catalog={editor.catalog} />
+        </div>
+        <WorkflowInspector editor={editor} />
+      </div>
+    </div>
+  );
+}
+
+export function WorkflowTab({
+  wasm,
+  sampleSeries,
+  dataLabel,
+  active = true,
+  initialGraph,
+  executor: executorOverride,
+  rawInput,
+}: WorkflowTabProps) {
+  const reduceMotion = useReducedMotion();
+  const shortcutScopeRef = useRef<HTMLDivElement>(null);
+  const localExecutor = useMemo(
+    () => createLocalExecutor({ wasm, sampleSeries, rawInput }),
+    [wasm, sampleSeries, rawInput],
+  );
+  const executor = executorOverride ?? localExecutor;
+  const editor = useWorkflowEditor({ executor, initialGraph });
+  useWorkflowShortcuts(editor, active, shortcutScopeRef);
+  // A new dataset or WASM module invalidates every cached node output: a
+  // success from the previous data source must not be reused as fresh.
+  const dataSourceRef = useRef({ wasm, sampleSeries });
+  useEffect(() => {
+    const previous = dataSourceRef.current;
+    if (previous.wasm === wasm && previous.sampleSeries === sampleSeries) {
+      return;
+    }
+    dataSourceRef.current = { wasm, sampleSeries };
+    editor.invalidateAll();
+  }, [editor, sampleSeries, wasm]);
+  const label =
+    dataLabel ??
+    (sampleSeries
+      ? `${sampleSeries.label ?? "series"} (${sampleSeries.values.length} samples)`
+      : "no dataset loaded");
+  return (
+    <ReactFlowProvider>
+      <WorkflowWorkspace
+        editor={editor}
+        reduceMotion={reduceMotion}
+        dataLabel={label}
+        shortcutScopeRef={shortcutScopeRef}
+      />
+    </ReactFlowProvider>
+  );
+}

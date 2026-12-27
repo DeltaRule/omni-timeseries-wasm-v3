@@ -1,0 +1,227 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+
+import type { NodeManifest } from "@/lib/workflow/types";
+import { useWorkflowEditor } from "@/lib/workflow/use-workflow-editor";
+
+import { WorkflowInspector } from "./WorkflowInspector";
+
+afterEach(cleanup);
+
+const CATALOG: NodeManifest[] = [
+  {
+    name: "sorter",
+    category: "Transform",
+    description: "Sort a series",
+    inputs: [],
+    outputs: [],
+    params: [
+      {
+        name: "order",
+        type: "Enum(ascending|descending)",
+        required: false,
+        default: "ascending",
+        description: "Sort direction",
+      },
+    ],
+    source: { kind: "Curated" },
+  },
+  {
+    name: "scaler",
+    category: "Transform",
+    description: "Scale a series",
+    inputs: [],
+    outputs: [],
+    params: [
+      {
+        name: "factor",
+        type: "Number",
+        required: false,
+        default: 1,
+        description: "Scale factor",
+      },
+    ],
+    source: { kind: "Curated" },
+  },
+  {
+    name: "producer",
+    category: "Advanced",
+    description: "Produces a number",
+    inputs: [],
+    outputs: [
+      { name: "output", type: "Number", optional: false, description: "" },
+    ],
+    params: [],
+    source: { kind: "Curated" },
+  },
+  {
+    name: "raw_counter",
+    category: "Advanced",
+    description: "Raw counter",
+    inputs: [
+      {
+        name: "timestamps",
+        type: "TimeSeriesSet",
+        optional: false,
+        description: "",
+      },
+      { name: "start_ms", type: "Number", optional: false, description: "Start" },
+      { name: "strict", type: "Boolean", optional: true, description: "Strict" },
+      { name: "label", type: "String", optional: true, description: "Label" },
+    ],
+    outputs: [
+      { name: "output", type: "Number", optional: false, description: "" },
+    ],
+    params: [],
+    source: { kind: "RawWasm", export: "raw_counter" },
+  },
+  {
+    name: "json_holder",
+    category: "Meta",
+    description: "Holds JSON",
+    inputs: [],
+    outputs: [],
+    params: [
+      {
+        name: "payload",
+        type: "JSON",
+        required: false,
+        description: "JSON payload",
+      },
+    ],
+    source: { kind: "Curated" },
+  },
+];
+
+function Harness() {
+  const editor = useWorkflowEditor({
+    catalog: CATALOG,
+    executor: async () => ({ output: 42 }),
+  });
+  return (
+    <>
+      <button type="button" onClick={() => editor.addNode("sorter")}>
+        add sorter
+      </button>
+      <button type="button" onClick={() => editor.addNode("scaler")}>
+        add scaler
+      </button>
+      <button type="button" onClick={() => editor.addNode("producer")}>
+        add producer
+      </button>
+      <button type="button" onClick={() => editor.addNode("raw_counter")}>
+        add raw_counter
+      </button>
+      <button type="button" onClick={() => editor.addNode("json_holder")}>
+        add json_holder
+      </button>
+      <button type="button" onClick={() => editor.runOnce()}>
+        run workflow
+      </button>
+      <output aria-label="params">
+        {JSON.stringify(editor.graph.nodes[0]?.params ?? null)}
+      </output>
+      <WorkflowInspector editor={editor} />
+    </>
+  );
+}
+
+describe("WorkflowInspector", () => {
+  it("removes an enum override when (default) is selected", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add sorter"));
+    expect(screen.getByLabelText("params").textContent).toBe(
+      '{"order":"ascending"}',
+    );
+    fireEvent.change(screen.getByLabelText(/order/), {
+      target: { value: "" },
+    });
+    expect(screen.getByLabelText("params").textContent).toBe("{}");
+  });
+
+  it("commits a numeric parameter on blur, not on every keystroke", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add scaler"));
+    const input = screen.getByLabelText(/factor/);
+    // Intermediate text never reaches the graph (and never starts a rerun).
+    fireEvent.change(input, { target: { value: "-" } });
+    expect(screen.getByLabelText("params").textContent).toBe('{"factor":1}');
+    fireEvent.change(input, { target: { value: "-5" } });
+    expect(screen.getByLabelText("params").textContent).toBe('{"factor":1}');
+    fireEvent.blur(input);
+    expect(screen.getByLabelText("params").textContent).toBe('{"factor":-5}');
+    // Clearing while editing keeps the last valid value until blur.
+    fireEvent.change(input, { target: { value: "" } });
+    expect(screen.getByLabelText("params").textContent).toBe('{"factor":-5}');
+    fireEvent.blur(input);
+    expect(screen.getByLabelText("params").textContent).toBe("{}");
+  });
+
+  it("commits on Enter", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add scaler"));
+    const input = screen.getByLabelText(/factor/);
+    input.focus();
+    fireEvent.change(input, { target: { value: "7" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByLabelText("params").textContent).toBe('{"factor":7}');
+  });
+
+  it("edits scalar and boolean Advanced inputs directly", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add raw_counter"));
+    // Connect-only ports get no inline editor; scalar/boolean ones do.
+    expect(document.querySelector("#param-timestamps")).toBeNull();
+    expect(document.querySelector("#param-start_ms")).toBeTruthy();
+    expect(document.querySelector("#param-strict")).toBeTruthy();
+    expect(document.querySelector("#param-label")).toBeTruthy();
+
+    const start = screen.getByRole("textbox", { name: /start_ms/ });
+    fireEvent.change(start, { target: { value: "12" } });
+    fireEvent.blur(start);
+    fireEvent.click(screen.getByRole("checkbox", { name: /strict/ }));
+    const label = screen.getByRole("textbox", { name: /label/ });
+    fireEvent.change(label, { target: { value: "abc" } });
+    fireEvent.blur(label);
+
+    expect(screen.getByLabelText("params").textContent).toBe(
+      '{"start_ms":12,"strict":true,"label":"abc"}',
+    );
+  });
+
+  it("rejects non-finite numbers in JSON parameters", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add json_holder"));
+    const field = screen.getByLabelText(/payload/);
+    fireEvent.change(field, { target: { value: '{"value": 1e999}' } });
+    fireEvent.blur(field);
+    expect(screen.getByRole("alert").textContent).toContain("finite");
+    expect(screen.getByLabelText("params").textContent).toBe("{}");
+    fireEvent.change(field, { target: { value: '{"value": 2}' } });
+    fireEvent.blur(field);
+    expect(screen.getByLabelText("params").textContent).toBe(
+      '{"payload":{"value":2}}',
+    );
+  });
+
+  it("surfaces node outputs after a successful run", async () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add producer"));
+    fireEvent.click(screen.getByText("run workflow"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("Output output").textContent).toBe("42"),
+    );
+  });
+
+  it("moves focus to the inspector heading after deleting the selected node", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add sorter"));
+    const deleteButton = screen.getByRole("button", { name: "Delete node-1" });
+    deleteButton.focus();
+    fireEvent.click(deleteButton);
+    expect(document.activeElement).toBe(
+      screen.getByRole("heading", { name: "Inspector" }),
+    );
+  });
+});

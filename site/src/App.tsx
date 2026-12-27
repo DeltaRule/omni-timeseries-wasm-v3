@@ -18,6 +18,7 @@ import { InfoTip } from "@/components/InfoTip";
 import { MultivariateAutoCard } from "@/components/MultivariateAutoCard";
 import { RunTracePanel } from "@/components/RunTracePanel";
 import { ShowcaseCard } from "@/components/ShowcaseCard";
+import { WorkflowTab } from "@/components/workflow/WorkflowTab";
 import {
   HelpProvider,
   type DocsFocusRequest,
@@ -885,6 +886,33 @@ export function LargeFileGuidance({
 // enabled after a failure so it can trigger that retry).
 const loadWasmOnce = createLoadOnce(loadWasm);
 
+/**
+ * Workflow tab panel. Radix `forceMount` keeps the panel rendered while
+ * another tab is active so the canvas keeps its graph, history and runs,
+ * but it deliberately does not hide an inactive forced panel; `hidden` is
+ * therefore driven by the active tab (and removes it from the
+ * accessibility tree while it stays mounted).
+ */
+export function WorkflowTabPanel({
+  active,
+  children,
+}: {
+  active: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <TabsContent
+      value="workflow"
+      forceMount
+      hidden={!active}
+      data-testid="workflow-tab-panel"
+      className="space-y-4 pt-4"
+    >
+      {children}
+    </TabsContent>
+  );
+}
+
 export default function App() {
   const [wasm, setWasm] = useState<TimeSeriesWasm | null>(null);
   const [wasmError, setWasmError] = useState<string | null>(null);
@@ -905,7 +933,7 @@ export default function App() {
   const [mode, setMode] = useState<"auto" | "manual">("auto");
   // Which results tab is open. Controlled so tutorials can open one for you
   // (the tab is only mounted once results exist).
-  const [activeTab, setActiveTab] = useState<"analyse" | "showcase" | "hosting">(
+  const [activeTab, setActiveTab] = useState<"analyse" | "showcase" | "hosting" | "workflow">(
     "analyse",
   );
   // Help centre view and docs focus, shared with every InfoTip through
@@ -1431,6 +1459,24 @@ export default function App() {
   const analysisResult = analysisState.result;
   const clean = analysisResult?.clean ?? null;
   const activeClean = analysisResult?.activeClean ?? null;
+  const workflowSample = useMemo(
+    () =>
+      activeClean
+        ? {
+            label: `${
+              droppedLabel ??
+              datasets.find((dataset) => dataset.id === datasetKey)?.title ??
+              "dataset"
+            } · ${
+              activeClean.columnNames[activeClean.selectedColumnIndex] ??
+              "series"
+            }`,
+            timestamps: activeClean.timestamps,
+            values: activeClean.values,
+          }
+        : null,
+    [activeClean, datasetKey, datasets, droppedLabel],
+  );
   const autoResult = analysisResult?.autoResult ?? null;
   const bundle = analysisResult?.bundle ?? null;
   const multiSelection = analysisResult?.multiSelection ?? null;
@@ -2267,7 +2313,7 @@ export default function App() {
         <Tabs
           value={activeTab}
           onValueChange={(value) =>
-            setActiveTab(value as "analyse" | "showcase" | "hosting")
+            setActiveTab(value as "analyse" | "showcase" | "hosting" | "workflow")
           }
         >
           <TabsList className="h-auto flex-wrap justify-start">
@@ -2275,6 +2321,7 @@ export default function App() {
             <TabsTrigger value="showcase">
               All WASM functions ({showcaseOk} ran)
             </TabsTrigger>
+            <TabsTrigger value="workflow">Workflow</TabsTrigger>
             <TabsTrigger value="hosting">Host this directory</TabsTrigger>
           </TabsList>
 
@@ -3258,6 +3305,17 @@ export default function App() {
               ))}
             </div>
           </TabsContent>
+
+          {/* Keep the workflow mounted while another tab is visible so its
+              graph, undo history and in-flight runs are not discarded. */}
+          <WorkflowTabPanel active={activeTab === "workflow"}>
+            <WorkflowTab
+              wasm={wasm}
+              sampleSeries={workflowSample}
+              dataLabel={workflowSample?.label}
+              active={activeTab === "workflow"}
+            />
+          </WorkflowTabPanel>
 
           <TabsContent value="hosting" className="space-y-4 pt-4">
             {hostingContent}

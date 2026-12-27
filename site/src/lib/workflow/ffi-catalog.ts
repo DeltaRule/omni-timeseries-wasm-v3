@@ -1,0 +1,368 @@
+// Raw WASM export nodes generated from the Rust boundary at build time.
+//
+// `src/ffi.rs` is the single source of truth: this parser mirrors build.rs
+// (parameter names/types/optionality, return type, first doc paragraph) and
+// turns every `#[wasm_bindgen]` export into one palette node. The Rust text
+// is imported with Vite's `?raw`, so a new export appears automatically and
+// can never drift from its signature.
+//
+// Type mapping (identical to build.rs):
+//   &[i64] | Vec<i64> | &[f64] | Vec<f64>  -> TimeSeriesSet
+//   &[u32] | Vec<u32> | &[bool] | Vec<bool> -> Table
+//   &str | String                          -> String
+//   bool                                   -> Boolean
+//   i32 | i64 | u32 | u64 | usize | f64      -> Number
+//   JsValue                                -> JSON
+
+import ffiSource from "../../../../src/ffi.rs?raw";
+import type {
+  NodeManifest,
+  ParamSpec,
+  PortSpec,
+  PortType,
+  RawPortSpec,
+} from "./types";
+
+export interface ParsedFfiPort {
+  name: string;
+  rustType: string;
+  optional: boolean;
+}
+
+export interface ParsedFfiNode {
+  name: string;
+  description: string;
+  inputs: ParsedFfiPort[];
+  returnType: string | null;
+}
+
+/** Normalise a Rust type for comparison (all whitespace is insignificant). */
+function compactType(rustType: string): string {
+  return rustType.replace(/\s+/g, "");
+}
+
+/** Map a concrete Rust type to the shared port type, or null if unknown. */
+export function mapPortType(rustType: string): PortType | null {
+  switch (compactType(rustType)) {
+    case "&[i64]":
+    case "Vec<i64>":
+    case "&[f64]":
+    case "Vec<f64>":
+      return "TimeSeriesSet";
+    case "&[u32]":
+    case "Vec<u32>":
+    case "&[bool]":
+    case "Vec<bool>":
+      return "Table";
+    case "&str":
+    case "String":
+      return "String";
+    case "bool":
+      return "Boolean";
+    case "i32":
+    case "i64":
+    case "u32":
+    case "u64":
+    case "usize":
+    case "f64":
+      return "Number";
+    case "JsValue":
+      return "JSON";
+    default:
+      return null;
+  }
+}
+
+/** Split `Option<T>` into its inner type; other types pass through. */
+export function stripOption(rustType: string): {
+  inner: string;
+  optional: boolean;
+} {
+  const trimmed = rustType.trim();
+  if (trimmed.startsWith("Option<") && trimmed.endsWith(">")) {
+    return { inner: trimmed.slice("Option<".length, -1).trim(), optional: true };
+  }
+  return { inner: trimmed, optional: false };
+}
+
+/** Contents of a balanced delimiter pair starting at `openIndex`. */
+function takeBalanced(
+  text: string,
+  openIndex: number,
+  open: string,
+  close: string,
+): { content: string; rest: string } {
+  let depth = 0;
+  let contentStart = openIndex + 1;
+  for (let index = openIndex; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === open) {
+      depth += 1;
+      if (depth === 1) {
+        contentStart = index + 1;
+      }
+    } else if (char === close) {
+      depth -= 1;
+      if (depth === 0) {
+        return {
+          content: text.slice(contentStart, index),
+          rest: text.slice(index + 1),
+        };
+      }
+    }
+  }
+  throw new Error(`unbalanced ${open}${close} in WASM export signature`);
+}
+
+/** Split a comma-separated type/parameter list at top level only. */
+export function splitTopLevel(text: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === "<" || char === "(" || char === "[") {
+      depth += 1;
+    } else if (char === ">" || char === ")" || char === "]") {
+      depth = Math.max(0, depth - 1);
+    } else if (char === "," && depth === 0) {
+      parts.push(text.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail !== "") {
+    parts.push(tail);
+  }
+  return parts;
+}
+
+/** Return type text between `->` and the function body's `{`. */
+function parseReturn(afterParams: string): string | null {
+  const trimmed = afterParams.trimStart();
+  if (!trimmed.startsWith("->")) {
+    return null;
+  }
+  const rest = trimmed.slice(2).trimStart();
+  let depth = 0;
+  for (let index = 0; index < rest.length; index += 1) {
+    const char = rest[index];
+    if (char === "<" || char === "(" || char === "[") {
+      depth += 1;
+    } else if (char === ">" || char === ")" || char === "]") {
+      depth = Math.max(0, depth - 1);
+    } else if (char === "{" && depth === 0) {
+      return rest.slice(0, index).trim();
+    }
+  }
+  throw new Error("WASM export return type has no function body");
+}
+
+/** Net `[` minus `]`, ignoring punctuation inside string/char literals. */
+function bracketBalance(line: string): number {
+  let balance = 0;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (char === "[") {
+      balance += 1;
+    } else if (char === "]") {
+      balance -= 1;
+    } else if (char === '"') {
+      index += 1;
+      while (index < line.length) {
+        if (line[index] === "\\") {
+          index += 2;
+        } else if (line[index] === '"') {
+          break;
+        } else {
+          index += 1;
+        }
+      }
+    } else if (char === "'") {
+      if (line[index + 1] === "\\") {
+        index += 2;
+        while (index < line.length && line[index] !== "'") {
+          index += 1;
+        }
+      } else if (line[index + 2] === "'") {
+        index += 2;
+      }
+    }
+  }
+  return balance;
+}
+
+/** First doc paragraph immediately above an attribute, as build.rs does. */
+export function docSummary(source: string, attrStart: number): string {
+  const docs: string[] = [];
+  const lines = source.slice(0, attrStart).split("\n").reverse();
+  let skipAttributes = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const trimmed = lines[index].trim();
+    if (trimmed === "") {
+      continue;
+    }
+    if (trimmed.startsWith("///")) {
+      docs.push(trimmed.slice(3).trim());
+      continue;
+    }
+    if (skipAttributes > 0) {
+      skipAttributes += bracketBalance(trimmed);
+      continue;
+    }
+    if (trimmed.startsWith("#[") || trimmed.startsWith("#![")) {
+      skipAttributes = bracketBalance(trimmed);
+      continue;
+    }
+    const balance = bracketBalance(trimmed);
+    if (balance < 0) {
+      // Closing line of a multi-line attribute: consume the block.
+      let remaining = balance;
+      const block: string[] = [trimmed];
+      while (remaining < 0 && index + 1 < lines.length) {
+        index += 1;
+        block.push(lines[index].trim());
+        remaining += bracketBalance(lines[index].trim());
+      }
+      if (block[block.length - 1].startsWith("#[")) {
+        continue;
+      }
+    }
+    break;
+  }
+  docs.reverse();
+  const summary: string[] = [];
+  for (const doc of docs) {
+    if (doc === "") {
+      break;
+    }
+    summary.push(doc);
+  }
+  return summary.join(" ");
+}
+
+function parseParam(param: string): ParsedFfiPort {
+  const separator = param.indexOf(":");
+  if (separator < 0) {
+    throw new Error(`WASM parameter ${param} has no type`);
+  }
+  const name = param
+    .slice(0, separator)
+    .trim()
+    .replace(/^mut\s+/, "")
+    .trim();
+  const { inner, optional } = stripOption(param.slice(separator + 1).trim());
+  return { name, rustType: inner, optional };
+}
+
+/** Parse every `#[wasm_bindgen] pub fn` export out of ffi.rs text. */
+export function parseFfiNodes(source: string): ParsedFfiNode[] {
+  const nodes: ParsedFfiNode[] = [];
+  let searchFrom = 0;
+  while (searchFrom < source.length) {
+    const relative = source.indexOf("#[wasm_bindgen]", searchFrom);
+    if (relative < 0) {
+      break;
+    }
+    const attrStart = relative;
+    const lineStart = source.lastIndexOf("\n", attrStart) + 1;
+    const lineEnd = source.indexOf("\n", attrStart);
+    const end = lineEnd < 0 ? source.length : lineEnd;
+    const line = source.slice(lineStart, end).trim();
+    searchFrom = end;
+    if (line !== "#[wasm_bindgen]") {
+      // A mention inside a doc comment, not an attribute.
+      continue;
+    }
+    const fnOffset = source.indexOf("pub fn ", end);
+    if (fnOffset < 0) {
+      break;
+    }
+    const afterFn = source.slice(fnOffset + "pub fn ".length);
+    const paren = afterFn.indexOf("(");
+    if (paren < 0) {
+      continue;
+    }
+    const name = afterFn.slice(0, paren).trim();
+    const { content, rest } = takeBalanced(afterFn, paren, "(", ")");
+    const returnType = parseReturn(rest);
+    const description = docSummary(source, lineStart);
+    const inputs = splitTopLevel(content).map(parseParam);
+    nodes.push({ name, description, inputs, returnType });
+    searchFrom = fnOffset + "pub fn ".length + paren + content.length + 2;
+  }
+  return nodes;
+}
+
+function portTypeOrJson(rustType: string): PortType {
+  return mapPortType(rustType) ?? "JSON";
+}
+
+function toPortSpec(port: ParsedFfiPort): PortSpec {
+  return {
+    name: port.name,
+    type: portTypeOrJson(port.rustType),
+    optional: port.optional,
+    description: `Rust parameter \`${port.name}: ${port.rustType}\``,
+  };
+}
+
+/** The declared output port type of a Rust return type (unit -> none). */
+export function returnPortType(returnType: string | null): PortType | null {
+  if (returnType === null || returnType.trim() === "" || returnType.trim() === "()") {
+    return null;
+  }
+  let inner = returnType.trim();
+  if (inner.startsWith("Result<") && inner.endsWith(">")) {
+    const parts = splitTopLevel(inner.slice("Result<".length, -1));
+    inner = parts[0] ?? "()";
+  }
+  if (inner.trim() === "()") {
+    return null;
+  }
+  return portTypeOrJson(inner.trim());
+}
+
+/** Convert one parsed FFI export into a palette manifest. */
+export function rawManifestFromFfi(node: ParsedFfiNode): NodeManifest {
+  const outputType = returnPortType(node.returnType);
+  const params: RawPortSpec[] = node.inputs.map((input) => ({
+    name: input.name,
+    rustType: input.rustType,
+    optional: input.optional,
+  }));
+  return {
+    name: node.name,
+    category: "Advanced",
+    description:
+      node.description ||
+      `Raw WASM export \`${node.name}\` (signature generated from src/ffi.rs).`,
+    inputs: node.inputs.map(toPortSpec),
+    outputs:
+      outputType === null
+        ? []
+        : [
+            {
+              name: "output",
+              type: outputType,
+              optional: false,
+              description: `Rust return \`${
+                node.returnType ?? outputType
+              }\``,
+            },
+          ],
+    params: [] as ParamSpec[],
+    source: { kind: "RawWasm", export: node.name },
+    raw: {
+      params,
+      returnType: node.returnType,
+    },
+  };
+}
+
+/** Every raw WASM node, generated from the imported ffi.rs text. */
+export function rawWasmManifests(source: string = ffiSource): NodeManifest[] {
+  return parseFfiNodes(source).map(rawManifestFromFfi);
+}
+
+export { ffiSource };

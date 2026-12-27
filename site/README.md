@@ -58,7 +58,9 @@ from an older lockfile can never satisfy a build), `npm run lint`
 (`node --check` over the plain-JS build assets), the real-WASM smoke
 suite (`src/lib/real-wasm.test.ts`: pipeline + showcase against the
 just built package over every bundled fixture), the site unit tests
-(`npm test`, Vitest), the TypeScript type-check, the Vite production
+(`npm test`, Vitest), the browser E2E suite (`npm run test:e2e`,
+Playwright against the dev-only `workflow-e2e.html` harness), the
+TypeScript type-check, the Vite production
 build into `site/dist/`, and finally `node
 site/scripts/check-dist-pwa.mjs site/dist` (the offline/PWA end-to-end
 check: every shipped asset is precached and really served with the
@@ -70,6 +72,7 @@ package the page loads from `public/wasm/`):
 ```sh
 npm --prefix site run dev        # prepare-data + icons hooks run first, then Vite dev server
 npm --prefix site test           # Vitest unit tests (CSV parser, pipeline, showcase, runtime)
+npm --prefix site run test:e2e   # Playwright E2E (Workflow tab; run `npx playwright install chromium` once)
 npm --prefix site run typecheck  # tsc --noEmit
 npm --prefix site run lint       # node --check over the plain-JS build assets
 npm --prefix site run check:pwa  # offline/PWA check of an existing site/dist/
@@ -330,6 +333,6 @@ Three local hooks in the root `.pre-commit-config.yaml` (stage
   key switched to the wrong export fails.
 - `site-build` — `sh site/build.sh`: auto-builds the GitHub
   Pages-ready `site/dist/` (WASM package, dataset preparation,
-  coverage checks, Vitest suite, type-check, Vite build) whenever the
-  site or the WASM surface changes. Every build reinstalls the pinned
+  coverage checks, Vitest suite, Playwright E2E suite, type-check,
+  Vite build) whenever the site or the WASM surface changes. Every build reinstalls the pinned
   npm dependencies with `npm ci` from the lockfile.
