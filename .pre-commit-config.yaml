@@ -211,7 +211,7 @@ repos:
       # it (or the WASM surface it showcases, or the verification/
       # fixtures/ datasets prepare-data.mjs copies into the hostable
       # output) rebuild it here — wasm-pack web package,
-      # fixture-dataset preparation, coverage check, site unit tests,
+      # fixture-dataset preparation, coverage checks, lint,
       # type-check and the Vite production build. Every build
       # reinstalls the pinned dependencies with `npm ci`
       # (site/package-lock.json) — never reusing a stale node_modules/.

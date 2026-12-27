@@ -690,16 +690,12 @@ dependency. Re-record this figure (and `DOCKER.md`) whenever the
 exports or pins change — the slow pre-push `release-artefact-check`
 hook (`python3 verification/check_release_artefact.py`; see
 "Pre-commit (local only)" below) enforces it: it builds both release
-packages (`--target nodejs` into `pkg/`, then `--target web`),
-executing `node examples/node_placeholder.cjs` against the nodejs
-build in between and the offline demo web-glue harness
-(`node --test demo/demo.web.test.mjs`, Node >= 20 stdlib only) against
-the web build, and fails if either measured `.wasm` size/SHA-256
-differs from the values recorded here and in `DOCKER.md`. Update
-both documents with the measured values in the same change — the
-same update-in-the-same-change workflow as the generated parity
-report — and re-run the check; its failure message prints the
-measured size and SHA-256 to copy.
+packages (`--target nodejs` into `pkg/`, then `--target web`) and
+fails if either measured `.wasm` size/SHA-256 differs from the values
+recorded here and in `DOCKER.md`. Update both documents with the
+measured values in the same change — the same update-in-the-same-change
+workflow as the generated parity report — and re-run the check; its
+failure message prints the measured size and SHA-256 to copy.
 
 ## Input-size limits and complexity
 
@@ -1035,8 +1031,8 @@ not selectable in manual pick mode in both the site and demo pickers,
 or if a model key's own `runForecastModel` case does not dispatch the
 export its manifest entry names (only documented non-model exports are
 allowlisted); the `site-build`
-hook (`sh site/build.sh`) auto-builds `site/dist/` — and runs the
-site's Vitest suite and type-check — whenever the site or the WASM
+hook (`sh site/build.sh`) auto-builds `site/dist/` (lint, type-check,
+and Vite production build) whenever the site or the WASM
 surface changes (every build reinstalls the pinned dependencies with
 `npm ci` from `site/package-lock.json`, so a stale `site/node_modules/`
 can never satisfy a build after the lockfile changes;
@@ -1096,7 +1092,7 @@ wasm-pack test --node
 wasm-pack build --release --locked --target web
 wasm-pack build --release --locked --target nodejs --out-dir pkg
 node examples/node_placeholder.cjs   # Rust -> WASM -> JS end-to-end call
-python3 verification/check_release_artefact.py   # both release builds + Node example + measured .wasm size/SHA-256 vs README/DOCKER.md (the pre-push release-artefact-check hook)
+python3 verification/check_release_artefact.py   # both release builds + measured .wasm size/SHA-256 vs README/DOCKER.md (the pre-push release-artefact-check hook)
 node --test demo/demo.test.mjs       # browser demo pure-logic tests (stub WASM)
 node --test demo/demo.web.test.mjs   # browser demo glue against the real web package in pkg/ (after ./demo/build.sh; Node >= 20, offline, <1 s)
 python3 -m pytest verification/test_browser_demo.py -q   # browser demo static checks

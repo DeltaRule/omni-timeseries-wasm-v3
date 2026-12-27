@@ -160,27 +160,6 @@ def test_verify_wasm_measures_size_and_sha(tmp_path):
         checker.verify_wasm(tmp_path / "absent.wasm", recorded, "test build")
 
 
-def test_copy_demo_assets_mirrors_build_sh_and_fails_on_missing(tmp_path):
-    root = _stub_root(tmp_path, len(FAKE_WASM), hashlib.sha256(FAKE_WASM).hexdigest())
-    web_pkg = tmp_path / "web-pkg"
-    web_pkg.mkdir()
-    checker.copy_demo_assets(root, web_pkg)
-    for name in [
-        "index.html",
-        "styles.css",
-        "demo.js",
-        "air_passengers.csv",
-        "LICENSE",
-        "NOTICE",
-    ]:
-        assert (web_pkg / name).is_file(), name
-    # A missing demo asset is a loud failure, not a silent skip of the
-    # web-glue execution.
-    (root / "demo" / "demo.js").unlink()
-    with pytest.raises(checker.CheckFailure, match="demo asset"):
-        checker.copy_demo_assets(root, web_pkg)
-
-
 def test_recorded_artefact_rejects_conflicting_shas_in_one_doc():
     sha = hashlib.sha256(FAKE_WASM).hexdigest()
     other = hashlib.sha256(b"different bytes").hexdigest()

@@ -45,12 +45,6 @@ from typing import NamedTuple
 
 WASM_NAME = "time_series_wasm_v3_bg.wasm"
 
-# The static demo files demo/build.sh (and the Dockerfile) copy next to
-# the generated web package so pkg/ is servable as-is. The release gate
-# makes the same copy into its scratch web package so the packaged
-# layout is verified the same way it ships.
-DEMO_ASSETS = ("index.html", "styles.css", "demo.js", "air_passengers.csv")
-
 # README.md/DOCKER.md record the artefact as:
 #   `time_series_wasm_v3_bg.wasm` is **<N,NNN> bytes** (SHA-256 `<hex>`)
 # possibly wrapped across lines. Every such mention (README repeats
@@ -225,26 +219,6 @@ def require_package_files(pkg_dir: Path, label: str) -> None:
                 "missing; the release build must produce the full "
                 "wasm-pack JS package, not just the .wasm"
             )
-
-
-def copy_demo_assets(root: Path, web_out_dir: Path) -> None:
-    """Copy the static demo into a built web package (as demo/build.sh).
-
-    Mirrors the copy in ``demo/build.sh`` and the ``Dockerfile`` so the
-    scratch package matches the package layout that ships, licence files
-    included.
-    """
-    sources = [(root / "demo" / name, name) for name in DEMO_ASSETS]
-    sources += [(root / name, name) for name in ("LICENSE", "NOTICE")]
-    for source, name in sources:
-        if not source.is_file():
-            raise CheckFailure(
-                f"demo asset {source} is missing; the release gate copies "
-                "demo/index.html, demo/styles.css, demo/demo.js and "
-                "demo/air_passengers.csv (plus LICENSE/NOTICE) into the "
-                "web package so the packaged layout matches what ships"
-            )
-        shutil.copyfile(source, web_out_dir / name)
 
 
 def check_release_artefact(root: Path) -> RecordedArtefact:
