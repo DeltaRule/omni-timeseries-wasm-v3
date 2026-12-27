@@ -902,9 +902,10 @@ so it is tested without a browser by `node --test demo/demo.test.mjs`
 (stub WASM, deterministic) and statically by
 `python3 -m pytest verification/test_browser_demo.py -q` (file/ID/export
 wiring, dataset-vs-fixture identity, build-script and Docker packaging,
-README commands). The fast pre-commit `node-check-demo-test` hook runs
-the same pure-logic suite (after syntax-checking the changed JS files)
-whenever JS files change; see "Pre-commit (local only)" below.
+README commands). The fast pre-commit `node-check-js-syntax` hook
+syntax-checks changed JS/CJS/MJS files on commit (`node --check`
+only; no automated test commands). Run the demo test suites
+manually; see "Pre-commit (local only)" below.
 
 The browser glue at the bottom of `demo.js` (`fetchChecked`,
 `initBrowser`, wasm init from fetched bytes, SubtleCrypto SHA-256 with
@@ -924,12 +925,12 @@ artefact size/SHA-256 recomputed from the fetched bytes, the chart,
 the caught invalid-input rows from the real WASM boundary, the
 submit/click handlers (including a caught failing run and recovery),
 the SubtleCrypto-unavailable fallback, and the startup error when the
-`.wasm` fetch fails. Run it after `./demo/build.sh`; the pre-push
-`release-artefact-check` hook
-(`python3 verification/check_release_artefact.py`) also builds a
-scratch web package, copies the demo assets into it, and runs the
-same harness against that build, so web-loader/glue regressions fail
-the local gate. This replaces the manual real-browser check for
+`.wasm` fetch fails. Run it manually after `./demo/build.sh`. The
+pre-push `release-artefact-check` hook
+(`python3 verification/check_release_artefact.py`) builds the
+release nodejs/web packages and verifies the measured `.wasm`
+size/SHA-256 against the recorded values (no automated test
+commands). The manual harness replaces a real-browser check for
 artefact loading and rendered-table/handler behaviour; the Node DOM
 is not a browser engine, so layout/painting remain out of scope for
 the automated check (open the served page above to eyeball those).
