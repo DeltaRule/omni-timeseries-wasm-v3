@@ -19,6 +19,7 @@ import { WorkflowLogs } from "./WorkflowLogs";
 import { WorkflowPalette } from "./WorkflowPalette";
 import { WorkflowToolbar } from "./WorkflowToolbar";
 import { WorkflowTreeFallback } from "./WorkflowTreeFallback";
+import { WorkflowSettings } from "./WorkflowSettings";
 import { useWorkflowShortcuts } from "./useWorkflowShortcuts";
 
 export interface WorkflowTabProps {
@@ -26,6 +27,8 @@ export interface WorkflowTabProps {
   sampleSeries: SampleSeries | null;
   /** Shown next to the toolbar so users know which data feeds the graph. */
   dataLabel?: string;
+  /** Workflow name used for output download filenames. */
+  workflowName?: string;
   /** When false, global keyboard shortcuts are disabled (e.g. tab hidden). */
   active?: boolean;
   /** Optional graph to open with (persistence/tests); empty by default. */
@@ -86,11 +89,13 @@ function WorkflowWorkspace({
   editor,
   reduceMotion,
   dataLabel,
+  workflowName,
   shortcutScopeRef,
 }: {
   editor: ReturnType<typeof useWorkflowEditor>;
   reduceMotion: boolean;
   dataLabel: string;
+  workflowName: string;
   shortcutScopeRef: RefObject<HTMLDivElement | null>;
 }) {
   return (
@@ -110,15 +115,16 @@ function WorkflowWorkspace({
       ) : null}
 
       <div className="grid gap-2 xl:grid-cols-[260px_minmax(0,1fr)_300px]">
-        <div className="flex min-h-0 flex-col xl:max-h-[calc(100vh-260px)]">
+        <div className="flex min-h-0 flex-col gap-2 xl:max-h-[calc(100vh-260px)]">
           <WorkflowPalette catalog={editor.catalog} onAdd={editor.addNode} />
+          <WorkflowSettings />
         </div>
         <div className="flex min-w-0 flex-col gap-2">
           <WorkflowCanvas editor={editor} reduceMotion={reduceMotion} />
           <WorkflowLogs logs={editor.logs} running={editor.running} />
           <WorkflowTreeFallback editor={editor} catalog={editor.catalog} />
         </div>
-        <WorkflowInspector editor={editor} />
+        <WorkflowInspector editor={editor} workflowName={workflowName} />
       </div>
     </div>
   );
@@ -128,6 +134,7 @@ export function WorkflowTab({
   wasm,
   sampleSeries,
   dataLabel,
+  workflowName,
   active = true,
   initialGraph,
   executor: executorOverride,
@@ -158,12 +165,14 @@ export function WorkflowTab({
     (sampleSeries
       ? `${sampleSeries.label ?? "series"} (${sampleSeries.values.length} samples)`
       : "no dataset loaded");
+  const resolvedWorkflowName = workflowName ?? sampleSeries?.label ?? "workflow";
   return (
     <ReactFlowProvider>
       <WorkflowWorkspace
         editor={editor}
         reduceMotion={reduceMotion}
         dataLabel={label}
+        workflowName={resolvedWorkflowName}
         shortcutScopeRef={shortcutScopeRef}
       />
     </ReactFlowProvider>

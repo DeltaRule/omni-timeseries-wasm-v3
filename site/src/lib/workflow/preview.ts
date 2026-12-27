@@ -98,7 +98,16 @@ function tableColumnsFromPayload(payload: unknown): PreviewTable | null {
     }
     if (Array.isArray(record.rows)) {
       const rows = record.rows.filter((r) => r && typeof r === "object" && !Array.isArray(r)) as Array<Record<string, unknown>>;
-      const keys = rows.length > 0 && rows[0] && typeof rows[0] === "object" ? Object.keys(rows[0]) : [];
+      const keys: string[] = [];
+      const seen = new Set<string>();
+      for (const row of rows) {
+        for (const k of Object.keys(row)) {
+          if (!seen.has(k)) {
+            seen.add(k);
+            keys.push(k);
+          }
+        }
+      }
       return { columns: keys.map((k) => ({ key: k, label: k })), rows };
     }
   } catch {
@@ -171,13 +180,22 @@ function payloadToTableImpl(payload: unknown, maxPoints?: number): PreviewTable 
 
   // Array of records (or primitives)
   if (Array.isArray(payload)) {
-    const first = payload.length > 0 ? payload[0] : undefined;
-    const isRecordArray =
-      first !== null && typeof first === "object" && !Array.isArray(first);
+    const recordRows = payload.filter(
+      (r): r is Record<string, unknown> => r !== null && typeof r === "object" && !Array.isArray(r),
+    );
+    const isRecordArray = recordRows.length > 0 && recordRows.length === payload.length;
     if (isRecordArray) {
-      const rows = payload as Array<Record<string, unknown>>;
-      const keys = Object.keys(first as Record<string, unknown>);
-      const sliced = typeof maxPoints === "number" ? rows.slice(0, maxPoints) : rows;
+      const keys: string[] = [];
+      const seen = new Set<string>();
+      for (const row of recordRows) {
+        for (const k of Object.keys(row)) {
+          if (!seen.has(k)) {
+            seen.add(k);
+            keys.push(k);
+          }
+        }
+      }
+      const sliced = typeof maxPoints === "number" ? recordRows.slice(0, maxPoints) : recordRows;
       return { columns: keys.map((k) => ({ key: k, label: k })), rows: sliced };
     }
     const rows = payload.map((v) => ({ value: v }));

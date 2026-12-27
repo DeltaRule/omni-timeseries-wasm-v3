@@ -272,4 +272,37 @@ describe("WorkflowInspector", () => {
         ?.outputVisibility?.output,
     ).toBe(true);
   });
+
+  it("shows FORM_VALIDATION_FAILED for required and invalid scalar input", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add raw_counter"));
+
+    const start = screen.getByRole("textbox", { name: /start_ms/ });
+    // required field: empty blur should fail validation
+    fireEvent.change(start, { target: { value: "" } });
+    fireEvent.blur(start);
+    expect(screen.getByText(/FORM_VALIDATION_FAILED: required/)).toBeTruthy();
+
+    // invalid number should fail validation
+    fireEvent.change(start, { target: { value: "abc" } });
+    fireEvent.blur(start);
+    expect(screen.getByText(/FORM_VALIDATION_FAILED: invalid value/)).toBeTruthy();
+  });
+
+  it("supports Advanced JSON round-trip editing", async () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add scaler"));
+
+    fireEvent.click(screen.getByRole("tab", { name: "Advanced JSON" }));
+    const advanced = screen.getByLabelText("Advanced JSON") as HTMLTextAreaElement;
+    fireEvent.change(advanced, { target: { value: '{\n  "factor": 3\n}' } });
+    fireEvent.blur(advanced);
+
+    expect(screen.getByLabelText("params").textContent).toBe('{"factor":3}');
+
+    fireEvent.click(screen.getByRole("tab", { name: "Form" }));
+    await waitFor(() =>
+      expect((screen.getByLabelText(/factor/) as HTMLInputElement).value).toBe("3"),
+    );
+  });
 });

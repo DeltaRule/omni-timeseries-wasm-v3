@@ -475,7 +475,13 @@ function ParamTabs({
   );
 }
 
-export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
+export function WorkflowInspector({
+  editor,
+  workflowName = "workflow",
+}: {
+  editor: WorkflowEditor;
+  workflowName?: string;
+}) {
   const {
     graph,
     manifests,
@@ -852,7 +858,7 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
       <WorkflowOutputPreview
         outputs={nodeOutput ?? {}}
         ports={outputPortNames}
-        workflowName="workflow"
+        workflowName={workflowName}
         nodeId={node.id}
         node={node}
         state={state === "running" ? "running" : state === "error" ? "error" : state === "stale" ? "stale" : undefined}

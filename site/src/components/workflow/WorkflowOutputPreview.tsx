@@ -202,7 +202,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
   const running = state === "running";
   const stale = staleProp || state === "stale";
   const hasError = state === "error" || !!error;
-  const isEmpty = !running && !hasError && !stale && table.rows.length === 0;
+  const showNoRows = !hasError && !running && table.rows.length === 0;
 
   const [legendVisible, setLegendVisible] = useState(true);
 
@@ -237,12 +237,12 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
       return;
     }
     try {
-      const bundle: Record<string, unknown> = {};
-      for (const port of ports) {
-        bundle[port] = resolvedOutputs[port];
+      const targets = ports.length > 0 ? ports : Object.keys(resolvedOutputs);
+      for (const port of targets) {
+        const text = serializePayload(resolvedOutputs[port], "json");
+        const filename = `${workflowName}__${resolvedNodeId}__${port}.json`;
+        downloadText(filename, text, "application/json");
       }
-      const text = JSON.stringify(bundle, (_key, val) => (typeof val === "bigint" ? val.toString() : val), 2);
-      downloadText(`${workflowName}__${resolvedNodeId}__all.json`, text, "application/json");
     } catch {
       if (typeof window !== "undefined") window.alert("DOWNLOAD_FAILED");
     }
@@ -284,7 +284,11 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
           {errorMessage(error) || "Preview failed"}
         </div>
       ) : null}
-      {!hasError && currentPayload === undefined && (ports.length > 0) && !ports.includes(selectedPort) ? (
+      {!hasError &&
+      currentPayload === undefined &&
+      (selectedPortProp !== undefined
+        ? !Object.prototype.hasOwnProperty.call(resolvedOutputs, selectedPort)
+        : ports.length > 0 && !ports.includes(selectedPort)) ? (
         <div className="rounded border border-red-200 bg-red-50 px-1.5 py-1 text-[10px] text-red-800" role="alert">
           PORT_NOT_FOUND: {selectedPort}
         </div>
@@ -324,7 +328,9 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
       </div>
 
       <div role="tabpanel" id={`preview-panel-${tab}`} aria-label={`${tab} preview`} className="rounded border border-slate-200 bg-white p-2">
-        {isEmpty ? (
+        {hasError ? (
+          <p className="text-[10px] text-slate-500">No preview available.</p>
+        ) : showNoRows ? (
           <p className="text-[10px] text-slate-500">No rows</p>
         ) : tab === "JSON" ? (
           <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[9px] text-slate-700">
@@ -381,7 +387,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
           ) : (
             <p className="text-[10px] text-slate-500">Graph not supported for this output</p>
           )
-        ) : stale && table.rows.length === 0 ? null : (
+        ) : (
           <VirtualTable table={table} />
         )}
       </div>
@@ -396,7 +402,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
         <button type="button" onClick={() => handleDownload("json")} className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-medium">
           <Download className="h-3 w-3" aria-hidden /> Download JSON
         </button>
-        {downloadAll && ports.length > 1 ? (
+        {downloadAll && ports.length > 0 ? (
           <button type="button" onClick={handleDownloadAll} className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-medium">
             <Download className="h-3 w-3" aria-hidden /> Download all
           </button>

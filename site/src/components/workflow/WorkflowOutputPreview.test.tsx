@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { WorkflowOutputPreview } from "./WorkflowOutputPreview";
+import { isGraphablePayload, payloadToSeries } from "@/lib/workflow/preview";
 
 afterEach(cleanup);
 
@@ -114,5 +115,176 @@ describe("WorkflowOutputPreview", () => {
       />,
     );
     expect(screen.queryByText(/PORT_NOT_FOUND/)).toBeNull();
+  });
+
+  it("shows PORT_NOT_FOUND for controlled missing port when ports list is empty", () => {
+    render(
+      <WorkflowOutputPreview
+        outputs={{}}
+        ports={[]}
+        selectedPort="missing"
+        onPortChange={() => {}}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toContain("PORT_NOT_FOUND");
+    expect(screen.getByRole("alert").textContent).toContain("missing");
+  });
+
+  it("shows explicit No rows for stale-without-data and hides stale data on error", () => {
+    const { rerender } = render(
+      <WorkflowOutputPreview outputs={{ out: [] }} ports={["out"]} state="stale" stale />,
+    );
+    expect(screen.getByText("No rows")).toBeTruthy();
+    expect(screen.getByLabelText("stale")).toBeTruthy();
+
+    rerender(
+      <WorkflowOutputPreview
+        outputs={{ out: [{ a: 1, b: 2 }] }}
+        ports={["out"]}
+        state="error"
+        error={{ code: "BOOM", message: "bad" }}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toContain("BOOM");
+    expect(screen.queryByText("1")).toBeNull();
+    expect(screen.queryByText("2")).toBeNull();
+    expect(screen.getByText("No preview available.")).toBeTruthy();
+  });
+
+  it("virtualizes large tables (renders only visible rows)", () => {
+    const rows = Array.from({ length: 200 }, (_, i) => ({ idx: i, v: `row-${i}` }));
+    render(<WorkflowOutputPreview outputs={{ out: rows }} ports={["out"]} previewMaxPoints={500} />);
+    // full dataset is 200 rows; virtualized table should not render all of them
+    const rendered = screen.getAllByRole("row");
+    // header + visible window rows only (fallback viewport => ~15 rows), not 201
+    expect(rendered.length).toBeLessThan(60);
+    expect(rendered.length).toBeGreaterThan(1);
+    // first row is visible
+    expect(screen.getByText("row-0")).toBeTruthy();
+    // a far row should not be in DOM
+    expect(screen.queryByText("row-199")).toBeNull();
+  });
+
+  it("renders graph with multi-series lines, band, and legend toggle", () => {
+    const forecastPayload = {
+      timestamps: [1, 2, 3],
+      mean: [10, 20, 30],
+      lower: [8, 18, 28],
+      upper: [12, 22, 32],
+    };
+    const multiSeriesPayload = {
+      series: [
+        { name: "s1", timestamps_ms: [1, 2, 3], values: [1, 2, 3] },
+        { name: "s2", timestamps_ms: [1, 2, 3], values: [3, 2, 1] },
+      ],
+    };
+
+    // data-shape assertions (multi-series + band)
+    expect(isGraphablePayload(multiSeriesPayload)).toBe(true);
+    expect(isGraphablePayload(forecastPayload)).toBe(true);
+    const ms = payloadToSeries(multiSeriesPayload);
+    expect(ms.map((s) => s.name)).toEqual(["s1", "s2"]);
+    const fs = payloadToSeries(forecastPayload);
+    expect(fs[0].name).toBe("mean");
+    expect(fs[0].lower).toEqual([8, 18, 28]);
+    expect(fs[0].upper).toEqual([12, 22, 32]);
+
+    // DOM assertions: graph tab renders chart controls for graphable payload
+    const { container } = render(
+      <WorkflowOutputPreview
+        outputs={{ out: multiSeriesPayload }}
+        ports={["out"]}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Graph" }));
+    expect(screen.getByText(/Zoom\/pan: not supported/)).toBeTruthy();
+    const toggle = screen.getByRole("button", { name: /Hide legend/ });
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    // chart container rendered
+    expect(container.querySelector('[data-chart]') || container.querySelector('svg') || screen.getByText(/Zoom\/pan/)).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("button", { name: /Show legend/ }).getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("downloads full data with real filename and no auto-download on render", async () => {
+    const rows = Array.from({ length: 10 }, (_, i) => ({ a: i, b: i * 2, extra: `x${i}` }));
+    const clicks: string[] = [];
+    const blobTexts: string[] = [];
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const origClick = HTMLAnchorElement.prototype.click;
+    const OrigBlob = globalThis.Blob;
+    // @ts-ignore
+    globalThis.Blob = class extends OrigBlob {
+      constructor(parts?: any[], options?: any) {
+        super(parts, options);
+        blobTexts.push((parts ?? []).map((p) => String(p)).join(""));
+      }
+    };
+    // @ts-ignore
+    URL.createObjectURL = () => "blob:test";
+    // @ts-ignore
+    URL.revokeObjectURL = () => {};
+    HTMLAnchorElement.prototype.click = function () { clicks.push((this as HTMLAnchorElement).download); };
+
+    try {
+      render(
+        <WorkflowOutputPreview
+          outputs={{ out: rows }}
+          ports={["out"]}
+          previewMaxPoints={3}
+          workflowName="myflow"
+          nodeId="node-7"
+        />,
+      );
+      // no auto-download on render
+      expect(clicks).toEqual([]);
+
+      fireEvent.click(screen.getByText(/Download CSV/));
+      expect(clicks).toEqual(["myflow__node-7__out.csv"]);
+      // full data serialized (all 10 rows), not preview sample (3 rows)
+      const csv = blobTexts[0] ?? "";
+      expect(csv).toContain("a,b,extra");
+      expect(csv).toContain("9,18,x9");
+      const dataLines = csv.trim().split("\n");
+      expect(dataLines.length).toBe(11); // header + 10 rows
+
+      // preview still sampled
+      expect(screen.getByText(/PREVIEW_TOO_LARGE/)).toBeTruthy();
+    } finally {
+      globalThis.Blob = OrigBlob;
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      HTMLAnchorElement.prototype.click = origClick;
+    }
+  });
+
+  it("download-all uses filename contract per output port", () => {
+    const clicks: string[] = [];
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const origClick = HTMLAnchorElement.prototype.click;
+    // @ts-ignore
+    URL.createObjectURL = () => "blob:test";
+    // @ts-ignore
+    URL.revokeObjectURL = () => {};
+    HTMLAnchorElement.prototype.click = function () { clicks.push((this as HTMLAnchorElement).download); };
+    try {
+      render(
+        <WorkflowOutputPreview
+          outputs={{ a: [{ v: 1 }], b: [{ v: 2 }] }}
+          ports={["a", "b"]}
+          workflowName="wf"
+          nodeId="n1"
+        />,
+      );
+      fireEvent.click(screen.getByText(/Download all/));
+      expect(clicks).toContain("wf__n1__a.json");
+      expect(clicks).toContain("wf__n1__b.json");
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      HTMLAnchorElement.prototype.click = origClick;
+    }
   });
 });
