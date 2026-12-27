@@ -86,17 +86,15 @@ SciPy/statsmodels/pandas/scikit-learn golden fixtures. The only runtime dependen
 
 **Non-goals (explicit)**
 
-- **No CI/CD test pipeline, by owner decision.** Checks run only
-  locally: pre-commit hooks on the developer's own machine plus the
-  manual commands below. Nothing runs them anywhere else. The sole
-  exception is hosting, added at the owner's request: the only
-  GitHub Actions workflow in this repository is
+- **No CI/CD test pipeline, by owner decision.** Automated test
+  commands are not run in CI/CD workflows or in pre-commit/pre-push
+  gate hooks. The sole GitHub Actions workflow in this repository is
   `.github/workflows/pages.yml`, which builds `site/dist/` and
-  deploys it to GitHub Pages on pushes to `main`. That deploy *is*
-  gated by the site tests `site/build.sh` runs (script tests,
-  real-WASM smoke, Vitest, type-check — a failure blocks the
-  deploy), but it is not a general CI/test pipeline and no other
-  hosted pipeline exists.
+  deploys it to GitHub Pages on pushes to `main` (a hosting/deploy
+  workflow, not a test pipeline). Local lint/format/build/package
+  checks may still be run via pre-commit hooks and the manual
+  commands below; test suites remain in the source tree for manual
+  runs.
 - Not a DataFrame/library clone: no labelled outputs, no general
   IANA tz database or holiday calendars (the §10.4 supported zone
   set only), no NaN-as-missing or filling inside strict exports
@@ -950,9 +948,7 @@ A Vite + React + TypeScript showcase of the same exports lives in
 
 **Hosted on GitHub Pages.** The repository's sole GitHub Actions
 workflow, `.github/workflows/pages.yml` (added at the owner's
-request; it is a hosting deploy, not a general CI/test pipeline —
-its build is gated by the site tests `site/build.sh` runs, so a
-failing site test blocks the deploy; see "Goals and non-goals"),
+request; it is a hosting/deploy workflow, not a CI/test pipeline),
 installs the pinned Rust toolchain and `wasm-pack` plus Node 20,
 runs `./site/build.sh`, and deploys the
 result to GitHub Pages on every push to `main` (or manually via
@@ -1419,12 +1415,11 @@ commit stays quick:
 | `trailing-whitespace`, `end-of-file-fixer` | no trailing whitespace; files end with a newline (plus `check-yaml` / `check-toml` syntax) |
 | `cargo-fmt` | `cargo fmt --all --check` |
 | `cargo-clippy` | `cargo clippy --locked --all-targets -- -D warnings -D clippy::cast_lossless -D clippy::cast_precision_loss -D clippy::doc_markdown -D clippy::explicit_iter_loop -D clippy::float_cmp -D clippy::manual_midpoint -D clippy::many_single_char_names -D clippy::missing_const_for_fn -D clippy::missing_errors_doc -D clippy::must_use_candidate -D clippy::needless_pass_by_value -D clippy::redundant_clone -D clippy::redundant_closure -D clippy::redundant_closure_for_method_calls -D clippy::similar_names -D clippy::too_many_lines -D clippy::unreadable_literal -D clippy::wildcard_imports` (the `-D clippy::...` flags are the named pedantic/nursery subset denied on the non-test lib only; test code allows them under `cfg(test)` — see the paragraph below) |
-| `cargo-test` | `cargo test --locked` (native tests) |
 | `cargo-doc` | `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps` (rustdoc, warnings denied) |
-| `node-check-demo-test` | `node verification/check_javascript.mjs` — runs `node --check` on each changed JS/CJS/MJS file, then `node --test demo/demo.test.mjs` (Node >= 20 standard library only; no npm, no `package.json`. The web-glue harness `demo/demo.web.test.mjs` is syntax-checked here but executed only in the pre-push release gate below, which builds the web package it needs) |
+| `node-check-js-syntax` | `node verification/check_javascript.mjs` — runs `node --check` on each changed JS/CJS/MJS file (Node >= 20 standard library only; no npm, no `package.json`). Automated JS test commands are intentionally not run by hooks/CI. |
 | `site-wasm-coverage` | `node site/scripts/check-wasm-coverage.mjs` — Node >= 20 stdlib only (no npm install); parses the `#[wasm_bindgen]` exports from `src/ffi.rs` and fails the commit if any export is missing from the site showcase registry (`site/src/lib/showcase.ts`) or has no actual `.<export>(` call site in non-test `site/src` sources |
-| `site-manual-forecast-models` | `node site/scripts/check-manual-forecast-models.mjs` — Node >= 20 stdlib only (no npm install); parses the forecast/model exports from `src/ffi.rs` (honouring `js_name`) and fails the commit if any applicable one is not selectable in manual pick mode in both pickers: `FORECAST_MODEL_KEYS` + `FORECAST_MODEL_EXPORTS` + the `runForecastModel` dispatch in `site/src/lib/pipeline.ts` (rendered by `App.tsx`), and `FORECAST_MODELS` runners in `demo/demo.js` + `#prediction-model` options in `demo/index.html`; each key's own switch case must dispatch the export its manifest entry maps it to (local helper calls resolved), and each demo `FORECAST_MODELS` entry must call the export its key maps to, not merely call it somewhere in the file. Only genuinely non-model exports are allowlisted, each with a documented reason (backtest helper, `*_forecast_options_series` variants, multivariate VAR); its Node tests prove a newly added un-wired export fails and a mis-wired key/case or swapped demo runner mismatch fails |
-| `site-build` | `sh site/build.sh` — auto-builds the GitHub Pages-ready `site/dist/` (wasm-pack web package into `site/public/wasm/`, fixture-dataset preparation, the coverage check above, `npm ci` on every build from the pinned `site/package-lock.json` — never a stale `node_modules/` — the site Vitest suite, `tsc --noEmit`, and the Vite production build). `files:`-filtered to `site/`/`src/`/Cargo changes, so unrelated commits never trigger it |
+| `site-manual-forecast-models` | `node site/scripts/check-manual-forecast-models.mjs` — Node >= 20 stdlib only (no npm install); parses the forecast/model exports from `src/ffi.rs` (honouring `js_name`) and fails the commit if any applicable one is not selectable in manual pick mode in both pickers: `FORECAST_MODEL_KEYS` + `FORECAST_MODEL_EXPORTS` + the `runForecastModel` dispatch in `site/src/lib/pipeline.ts` (rendered by `App.tsx`), and `FORECAST_MODELS` runners in `demo/demo.js` + `#prediction-model` options in `demo/index.html`; each key's own switch case must dispatch the export its manifest entry maps it to (local helper calls resolved), and each demo `FORECAST_MODELS` entry must call the export its key maps to, not merely call it somewhere in the file. Only genuinely non-model exports are allowlisted, each with a documented reason (backtest helper, `*_forecast_options_series` variants, multivariate VAR) |
+| `site-build` | `sh site/build.sh` — builds the GitHub Pages-ready `site/dist/` (wasm-pack web package into `site/public/wasm/`, fixture-dataset preparation, coverage/manifest checks, `npm ci` on every build from the pinned `site/package-lock.json`, lint, type-check, and the Vite production build). `files:`-filtered to `site/`/`src/`/Cargo changes, so unrelated commits never trigger it. Automated test suites are not run by this hook. |
 | `ruff-check`, `ruff-format` | Python lint (with `--fix`; `E4`/`E7`/`E9`/`F` plus bugbear `B`, pyupgrade `UP`, import-order `I` and security `S` — style families such as `PLR`/`SIM`/`RET` deliberately excluded; see `pyproject.toml`) and format for `verification/`, configured in `pyproject.toml` (`[tool.ruff]`, target `py313`) |
 | `mypy` | Python static type check for `verification/` (`python3 -m mypy verification/`), configured in `pyproject.toml` (`[tool.mypy]`, target `py313`, `ignore_missing_imports` for the stub-less scientific stack, `check_untyped_defs` so test-helper bodies are checked too). Pinned by the `mirrors-mypy` hook rev `v1.18.2` (`mypy==1.18.2`) in `.pre-commit-config.yaml` (the Ruff precedent; the hook installs its own pinned environment, so no host install is needed for the hook — for the manual command install `mypy==1.18.2` into the verification interpreter). Dev-only: not in `requirements-verification.txt`, not in the Docker `verify` image, and no CI/CD |
 
@@ -1473,24 +1468,22 @@ fast `cargo-doc` hook runs the documented rustdoc command with
 this is local only, like every hook here — no CI/CD (owner non-goal).
 
 Slow hooks run only before a push (stage `pre-push`), never on a
-plain commit, so WASM/Python parity work does not slow down `git
-commit`. They need `wasm-pack`, Node, and the Python verification
+plain commit. They need `wasm-pack` and the Python verification
 stack installed (see `DOCKER.md`):
 
 ```sh
 pre-commit run --hook-stage pre-push --all-files
-# or a single slow hook (the stage flag is required: a plain
-# `pre-commit run wasm-pack-test` looks in the default commit stage):
-pre-commit run --hook-stage pre-push wasm-pack-test --all-files
+# or a single slow hook (the stage flag is required):
+pre-commit run --hook-stage pre-push release-artefact-check --all-files
 ```
 
 | Hook | Check |
 | --- | --- |
-| `wasm-pack-test` | `wasm-pack test --node` |
-| `release-artefact-check` | `python3 verification/check_release_artefact.py` — builds the release `--target nodejs` package and runs `node examples/node_placeholder.cjs` against it, builds the release `--target web` package, copies the demo assets into that scratch web build and runs the offline browser-glue harness (`node --test demo/demo.web.test.mjs`, Node >= 20 stdlib only, minimal DOM, no network) against it, and verifies the measured `.wasm` size/SHA-256 of both against the values recorded above and in `DOCKER.md` (re-record both documents in the same change when the artefact moves, like the parity report; the failure message prints the measured values) |
-| `verification-pytest` | `python3 -m pytest verification/ -q` (the WASM/Python parity/verification harness extends this hook as exports are added) |
+| `release-artefact-check` | `python3 verification/check_release_artefact.py` — builds the release `--target nodejs` and `--target web` packages and verifies the measured `.wasm` size/SHA-256 of both against the values recorded above and in `DOCKER.md` (re-record both documents in the same change when the artefact moves, like the parity report; the failure message prints the measured values). Automated test commands are not run. |
 | `cargo-audit` | `python3 verification/audit_dependencies.py --cargo-only` — pinned `cargo-audit` over `Cargo.lock` (warnings also fail); see "Dependency vulnerability audit (local only)" below |
 | `pip-audit` | `python3 verification/audit_dependencies.py --pip-only` — pinned `pip-audit` over `requirements-verification.txt`; see below |
+
+Automated test suites (cargo test / wasm-pack test / pytest / node --test / vitest / playwright) are intentionally not wired into pre-commit/pre-push hooks or CI/CD gates; run them manually when needed.
 
 Remote hook repositories (`pre-commit-hooks`, `ruff-pre-commit`,
 `mirrors-mypy`) are

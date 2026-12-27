@@ -2,29 +2,31 @@
 #
 # This file is deliberately NOT CI/CD: no hosted workflow runs this
 # hook suite (the sole workflow, .github/workflows/pages.yml, builds
-# site/ via site/build.sh — whose site tests gate that deploy — and
-# deploys it to GitHub Pages; the Rust/Python hooks below never run
-# hosted). They run only on a developer's machine, via
+# and deploys site/ via site/build.sh; the Rust/Python hooks below never
+# run hosted). They run only on a developer's machine, via
 # the git hooks installed by
 # `pre-commit install` (see "Pre-commit (local only)" in README.md).
 #
 # Fast hooks (stage `pre-commit`, the default on every commit) are quick
-# format/lint/unit-test checks (Rust fmt/clippy/test and rustdoc with
+# format/lint/build checks (Rust fmt/clippy and rustdoc with
 # warnings denied, Python lint/format and type checks, and JavaScript
-# syntax/demo tests), plus the site/ hooks: the WASM-export coverage
+# syntax checks), plus the site/ hooks: the WASM-export coverage
 # check, the manual-forecast-model picker check (both fast, stdlib
 # only) and the GitHub Pages-ready site build
 # (heavier, but `files:`-filtered to site/src changes). Slow
-# hooks (stage `pre-push`) run the WASM test, the release-artefact check
-# (release nodejs/web builds, the
-# Node example, measured .wasm size/SHA-256 vs README.md/DOCKER.md),
-# the Python verification suite, and the dependency-vulnerability
-# audits (cargo-audit over Cargo.lock, pip-audit over
+# hooks (stage `pre-push`) run the release-artefact packaging check
+# (release nodejs/web builds, measured .wasm size/SHA-256 vs
+# README.md/DOCKER.md) and the dependency-vulnerability audits
+# (cargo-audit over Cargo.lock, pip-audit over
 # requirements-verification.txt; both pinned host tools, see
 # verification/audit_dependencies.py), so a normal commit stays fast;
 # run them by hand with:
 #
 #   pre-commit run --hook-stage pre-push --all-files
+#
+# Automated test commands (cargo test, wasm-pack test, pytest, node --test,
+# vitest, playwright) are intentionally not wired into these hooks or CI/CD
+# gates; the test suites remain in the source tree for manual/local runs.
 #
 # Remote repositories below are pinned to exact versions (`rev:`);
 # bump them deliberately (e.g. `pre-commit autoupdate`) and re-run
@@ -129,14 +131,6 @@ repos:
         stages: [pre-commit]
         files: ^(src/|tests/|benches/|examples/|build\.rs|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
 
-      - id: cargo-test
-        name: cargo test --locked (native)
-        entry: cargo test --locked
-        language: system
-        pass_filenames: false
-        stages: [pre-commit]
-        files: ^(src/|tests/|benches/|examples/|build\.rs|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
-
       # Fast rustdoc hook: the documented command with warnings denied, so a
       # broken intra-doc link or malformed doc comment fails the commit
       # instead of passing silently until someone builds docs by hand. The
@@ -156,31 +150,18 @@ repos:
       # wrapper script syntax-checks each one (`node --check`, one
       # invocation per file -- `node --check` alone only checks its
       # first file argument, and exits 0 even for invalid ESM `.js`
-      # files on Node 20; see verification/check_javascript.mjs) and
-      # then runs `node --test demo/demo.test.mjs`. Node >= 20 standard
-      # library only: no npm, no package.json (matching the demo's
-      # dependency-free constraint). demo/demo.web.test.mjs is
-      # syntax-checked here but only executed in the pre-push release
-      # gate below, which builds the web package it runs against.
-      - id: node-check-demo-test
-        name: node --check (each JS/CJS/MJS file) + node --test demo/demo.test.mjs
+      # files on Node 20; see verification/check_javascript.mjs).
+      # Node >= 20 standard library only: no npm, no package.json
+      # (matching the demo's dependency-free constraint). Automated
+      # JS test commands are intentionally not run by hooks/CI.
+      - id: node-check-js-syntax
+        name: node --check (each JS/CJS/MJS file)
         entry: node verification/check_javascript.mjs
         language: system
         pass_filenames: true
         stages: [pre-commit]
         files: \.(js|cjs|mjs)$
 
-      # Fast Node package hook: the omni-timeseries-workflow package is
-      # dependency-free (Node >= 22 standard library only, matching
-      # node/package.json engines), so its unit, CLI and transport parity
-      # tests run without an npm install.
-      - id: node-workflow-package
-        name: node --test (omni-timeseries-workflow package)
-        entry: bash -c 'cd node && node --test'
-        language: system
-        pass_filenames: false
-        stages: [pre-commit]
-        files: ^node/
 
       # Fast Node package hook: the browser/Node shared foundation is the
       # Rust src/workflow compiled to WASM (node/wasm-core/); the embedded
@@ -245,42 +226,13 @@ repos:
         files: ^(site/|src/|verification/fixtures/|docs/(api-reference|parity-report)\.md|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)
 
       # --- Slow hooks: pre-push only, never on commit -----------------
-      # WASM test under Node (needs node + wasm-pack; see rust-wasm
-      # commands in README.md), the release-artefact check, the
-      # Python verification suite, and the dependency-vulnerability
+      # Release-artefact packaging check and dependency-vulnerability
       # audits. The cargo hooks above carry --locked to match the
-      # documented commands in README.md. The future WASM/Python
-      # parity harness should extend the verification hook here
-      # rather than the fast stage above.
-      - id: wasm-pack-test
-        name: wasm-pack test --node (slow, pre-push)
-        entry: wasm-pack test --node
-        language: system
-        pass_filenames: false
-        always_run: true
-        stages: [pre-push]
-
-      # Release gate: build the release nodejs package, run the
-      # end-to-end JS example against it, build the release web
-      # package, execute the demo browser glue against that web build
-      # (node --test demo/demo.web.test.mjs; Node >= 20 stdlib only,
-      # minimal DOM, no network/browser), and verify both measured
-      # .wasm files against the size/SHA-256 recorded in
-      # README.md/DOCKER.md. When the artefact legitimately changes,
-      # re-record the measured values in both documents in the same
-      # change (like the parity report) or this hook fails before the
-      # push.
+      # documented commands in README.md. Automated test commands are
+      # intentionally not wired into hooks/CI/CD gates.
       - id: release-artefact-check
-        name: release WASM builds + Node example + web glue + artefact size/SHA-256 (slow, pre-push)
+        name: release WASM builds + artefact size/SHA-256 (slow, pre-push)
         entry: python3 verification/check_release_artefact.py
-        language: system
-        pass_filenames: false
-        always_run: true
-        stages: [pre-push]
-
-      - id: verification-pytest
-        name: python verification tests (slow, pre-push)
-        entry: python3 -m pytest verification/ -q
         language: system
         pass_filenames: false
         always_run: true

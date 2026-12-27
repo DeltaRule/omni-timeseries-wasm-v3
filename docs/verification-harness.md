@@ -135,7 +135,7 @@ audit_dependencies.py` — the local-only project's slow-hook answer
 to the automated-testing skill's "wire the suite into the existing
 command so regressions fail before merge", adapted to the explicit
 no-CI/CD non-goal (the sole GitHub Actions workflow is the
-site-test-gated Pages deploy, which never runs this audit; the audit
+Pages deploy, which never runs this audit; the audit
 is a `pre-push` hook plus the documented manual command) —
 closes that gap:
 
