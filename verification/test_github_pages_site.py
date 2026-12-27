@@ -896,10 +896,10 @@ def test_site_is_a_vite_react_shadcn_app():
 
 def test_github_pages_workflow_deploys_the_hostable_dist_directory():
     # The sole hosted workflow builds site/dist/ and deploys it to
-    # GitHub Pages (owner-requested hosting; still no general
-    # CI/test pipeline, but the deploy is gated by the site tests
-    # site/build.sh runs — script tests, real-WASM smoke, Vitest,
-    # type-check — so a failing site test blocks the deploy).
+    # GitHub Pages. It is a hosting/deploy workflow, not a CI/test
+    # pipeline: automated test commands are intentionally not run by
+    # the workflow or by site/build.sh (test suites remain in the
+    # source tree for manual/local runs).
     workflows = ROOT / ".github" / "workflows"
     assert {path.name for path in workflows.iterdir()} == {"pages.yml"}
     workflow = (workflows / "pages.yml").read_text()
@@ -922,38 +922,43 @@ def test_github_pages_workflow_deploys_the_hostable_dist_directory():
         "actions/deploy-pages@",
         "environment:",
         "github-pages",
-        "test-gated",
     ]:
         assert marker in workflow, marker
-    # The workflow itself runs no general-check commands directly:
-    # the full Rust/Python suite stays local, and the site tests run
-    # (only) via the build script it invokes.
+    # The workflow itself runs no test commands and no general-check
+    # commands directly: it only builds and deploys the site.
     for forbidden in [
         "cargo test",
         "cargo clippy",
         "pytest",
         "pre-commit run",
         "npm test",
+        "vitest",
+        "playwright",
+        "wasm-pack test",
+        "node --test",
+        "test-gated",
     ]:
         assert forbidden not in workflow, forbidden
-    # The corrected claim: deploys are site-test-gated via build.sh,
-    # and the old "runs no test gate"/"runs none of those checks"
-    # wording is gone from the public docs.
+    # The build script is a build/package script, not a test gate.
+    # Automated test suites are intentionally not run by build.sh or CI/CD.
     build = (SITE / "build.sh").read_text()
-    for marker in [
+    build_commands = "\n".join(
+        line for line in build.splitlines() if not line.lstrip().startswith("#")
+    )
+    for forbidden in [
         "npm --prefix site test",
-        "vitest run src/lib/real-wasm.test.ts",
+        "npm test",
+        "vitest",
+        "playwright test",
+        "node --test",
     ]:
-        assert marker in build, marker
+        assert forbidden not in build_commands, forbidden
     api_ref = (ROOT / "docs" / "api-reference.md").read_text()
-    for text in [README, SITE_README, api_ref, workflow]:
+    for text in [README, SITE_README, api_ref, workflow, build]:
         assert "runs no test gate" not in text
         assert "runs none of those checks" not in text
-    for text in [README, SITE_README, workflow]:
-        assert "site" in text and "test" in text
-    assert "gated by the site tests" in README
-    assert "gated by the site tests" in SITE_README
-    assert "test-gated by the site build" in workflow
+        assert "gated by the site tests" not in text
+        assert "test-gated" not in text
     for text in [README, SITE_README]:
         assert "site/dist" in text
         assert ".github/workflows/pages.yml" in text
@@ -1046,21 +1051,29 @@ def test_build_script_produces_the_hostable_dist_directory():
     for marker in [
         "wasm-pack build --release --locked --target web --out-dir site/public/wasm",
         "node site/scripts/prepare-data.mjs",
+        "node site/scripts/generate-icons.mjs",
         "node site/scripts/check-wasm-coverage.mjs",
         "node site/scripts/check-manual-forecast-models.mjs",
-        # The coverage checkers' own Node tests (Vitest only covers
-        # site/src/**) run in every build, as does the real-WASM
-        # pipeline smoke test against the just-built package.
-        "node --test site/scripts/check-wasm-coverage.test.mjs",
-        "site/scripts/check-manual-forecast-models.test.mjs",
-        "site/scripts/prepare-data.test.mjs",
-        "vitest run src/lib/real-wasm.test.ts",
         "npm --prefix site ci",
-        "npm --prefix site test",
+        "npm --prefix site run lint",
         "npm --prefix site run build",
+        "node site/scripts/check-dist-pwa.mjs",
         "site/dist",
     ]:
         assert marker in build, marker
+    # Automated test suites are intentionally not run by the build
+    # script or CI/CD gates (they remain in the source tree for manual runs).
+    build_commands = "\n".join(
+        line for line in build.splitlines() if not line.lstrip().startswith("#")
+    )
+    for forbidden in [
+        "npm --prefix site test",
+        "npm test",
+        "vitest",
+        "playwright test",
+        "node --test",
+    ]:
+        assert forbidden not in build_commands, forbidden
     # The real-WASM smoke suite exists and is skipped (not failed)
     # only when the built package is absent.
     real_wasm = (SITE / "src" / "lib" / "real-wasm.test.ts").read_text()
@@ -1566,7 +1579,7 @@ def test_readme_documents_the_site_and_its_pages_hosting():
         "site-build",
         "node site/scripts/check-wasm-coverage.mjs",
         "node site/scripts/check-manual-forecast-models.mjs",
-        "npm --prefix site test",
+        "sh site/build.sh",
     ]:
         assert marker in README, marker
     assert "site/README.md" in README

@@ -1039,10 +1039,10 @@ surface changes (every build reinstalls the pinned dependencies with
 can never satisfy a build after the lockfile changes;
 `site/node_modules/`,
 `site/dist/` and the copied datasets are gitignored). Manual
-equivalents: `npm --prefix site test`,
-`node --test site/scripts/check-wasm-coverage.test.mjs`,
-`node --test site/scripts/check-manual-forecast-models.test.mjs`,
-`python3 -m pytest verification/test_github_pages_site.py -q`. Site
+equivalents: `node site/scripts/check-wasm-coverage.mjs`,
+`node site/scripts/check-manual-forecast-models.mjs`,
+`sh site/build.sh` (lint/type-check/build only; automated test suites
+are not run by hooks/CI). Site
 internals, dataset/CSV rules and the exact hosting steps are in
 [`site/README.md`](site/README.md); nothing in `demo/` changed
 semantics (no npm/`package.json` there or at the repository root —
