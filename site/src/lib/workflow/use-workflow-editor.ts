@@ -419,9 +419,10 @@ export function useWorkflowEditor(
             : node,
         ),
       };
-      commit(reconcileEdges(next, manifests));
+      // UI-only state (such as output visibility) must not pollute the undo stack.
+      applyGraph(reconcileEdges(next, manifests));
     },
-    [commit, manifests],
+    [applyGraph, manifests],
   );
 
   const undo = useCallback(() => {

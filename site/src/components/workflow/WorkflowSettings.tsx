@@ -137,6 +137,15 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
     return { ...base, ...(initialSettings ?? {}), ...(settings ?? {}), ...(value ?? {}) };
   });
 
+  const initialSettingsRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!initialSettings) return;
+    const sig = JSON.stringify(initialSettings);
+    if (sig === initialSettingsRef.current) return;
+    initialSettingsRef.current = sig;
+    setState((prev) => ({ ...prev, ...initialSettings }));
+  }, [initialSettings]);
+
   useEffect(() => {
     if (settings || value) {
       setState((prev) => ({ ...prev, ...(settings ?? {}), ...(value ?? {}) }));
@@ -145,16 +154,8 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
 
   const update = (patch: Partial<WorkflowSettingsValue>) => {
     const next = { ...state, ...patch };
-    // basic validation
-    let err: string | null = null;
-    if (!next.timezone || next.timezone.trim() === "") err = "SETTINGS_INVALID: timezone must not be empty";
-    else if (!Number.isFinite(next.seed)) err = "SETTINGS_INVALID: seed must be a number";
-    else if (!Number.isInteger(next.maxWorkers) || next.maxWorkers < 1) err = "SETTINGS_INVALID: maxWorkers must be at least 1";
-    else if (!Number.isInteger(next.debounceMs) || next.debounceMs < 0) err = "SETTINGS_INVALID: debounceMs must be non-negative";
-    else if (!Number.isInteger(next.previewMaxPoints) || next.previewMaxPoints < 1) err = "SETTINGS_INVALID: previewMaxPoints must be at least 1";
-    else if (next.workBudget !== null && (!Number.isInteger(next.workBudget) || next.workBudget <= 0)) err = "SETTINGS_INVALID: workBudget must be positive or null";
-    if (err) {
-      setError(err);
+    if (!isEngineSettings(next)) {
+      setError("SETTINGS_INVALID: invalid settings");
       return;
     }
     setError(null);
@@ -162,19 +163,25 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
     try {
       localStorage.setItem(key, JSON.stringify(next));
     } catch {
-      /* ignore */
+      setError("SETTINGS_INVALID: storage write failed");
     }
     onChange?.(next);
     onSave?.(next);
   };
 
   const handleClear = () => {
+    let failed = false;
     try {
       localStorage.clear();
     } catch {
-      /* ignore */
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        failed = true;
+      }
     }
-    setError(null);
+    if (failed) setError("SETTINGS_INVALID: storage clear failed");
+    else setError(null);
     setState({ ...DEFAULT_WORKFLOW_SETTINGS });
     onClearData?.();
     clearLocalData?.();

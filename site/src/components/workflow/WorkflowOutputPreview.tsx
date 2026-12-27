@@ -84,9 +84,9 @@ function VirtualTable({ table }: VirtualTableProps) {
     >
       <table className="w-full text-[10px]" aria-rowcount={table.rows.length}>
         <thead>
-          <tr>
+          <tr aria-rowindex={1}>
             {table.columns.map((c) => (
-              <th key={c.key} className="border-b px-1 py-0.5 text-left font-semibold" scope="col">
+              <th key={c.key} id={`col-${c.key}`} className="border-b px-1 py-0.5 text-left font-semibold" scope="col">
                 {c.label}
               </th>
             ))}
@@ -99,9 +99,9 @@ function VirtualTable({ table }: VirtualTableProps) {
             </tr>
           ) : null}
           {table.rows.slice(startIndex, endIndex).map((row, i) => (
-            <tr key={startIndex + i} style={{ height: rowHeight }}>
+            <tr key={startIndex + i} style={{ height: rowHeight }} aria-rowindex={startIndex + i + 2}>
               {table.columns.map((c) => (
-                <td key={c.key} className="border-b px-1 py-0.5 font-mono">
+                <td key={c.key} headers={`col-${c.key}`} className="border-b px-1 py-0.5 font-mono">
                   {row[c.key] === null || row[c.key] === undefined ? "" : String(row[c.key])}
                 </td>
               ))}
@@ -167,7 +167,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     return {};
   }, [outputs, output, payload, value, data, portsProp]);
 
-  const ports = portsProp ?? Object.keys(resolvedOutputs);
+  const ports = (portsProp && portsProp.length > 0) ? portsProp : Object.keys(resolvedOutputs);
   const [internalPort, setInternalPort] = useState<string>(ports[0] ?? "output");
   const selectedPort = selectedPortProp ?? internalPort;
   useEffect(() => {
@@ -193,14 +193,14 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
   const running = state === "running";
   const stale = staleProp || state === "stale";
   const hasError = state === "error" || !!error;
-  const isEmpty = !running && !hasError && table.rows.length === 0;
+  const isEmpty = !running && !hasError && !stale && table.rows.length === 0;
 
   const [legendVisible, setLegendVisible] = useState(true);
 
-  const handleDownload = (format: "csv" | "tsv" | "json") => {
+  const handleDownload = async (format: "csv" | "tsv" | "json") => {
     if (onDownload) {
       try {
-        onDownload(format, selectedPort);
+        await onDownload(format, selectedPort);
       } catch {
         if (typeof window !== "undefined") window.alert("DOWNLOAD_FAILED");
       }
@@ -218,10 +218,10 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     }
   };
 
-  const handleDownloadAll = () => {
+  const handleDownloadAll = async () => {
     if (onDownloadAll) {
       try {
-        onDownloadAll();
+        await onDownloadAll();
       } catch {
         if (typeof window !== "undefined") window.alert("DOWNLOAD_FAILED");
       }
@@ -364,7 +364,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
           ) : (
             <p className="text-[10px] text-slate-500">Graph not supported for this output</p>
           )
-        ) : (
+        ) : stale && table.rows.length === 0 ? null : (
           <VirtualTable table={table} />
         )}
       </div>
