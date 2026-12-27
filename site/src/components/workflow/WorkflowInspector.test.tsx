@@ -305,4 +305,83 @@ describe("WorkflowInspector", () => {
       expect((screen.getByLabelText(/factor/) as HTMLInputElement).value).toBe("3"),
     );
   });
+
+  it("shows node duration/timings after a run", async () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add producer"));
+    fireEvent.click(screen.getByText("run workflow"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("Output output").textContent).toBe("42"),
+    );
+    // Duration label is always shown; after a run it should render a timing value.
+    expect(screen.getByText("Duration")).toBeTruthy();
+    // formatDuration renders values like "0 ms" / "12 ms" / "1.2 s" / "—"
+    const durationDt = screen.getByText("Duration").closest("dl") ?? document.body;
+    expect(durationDt.textContent).toMatch(/(\d+\s*ms|\d+(?:\.\d+)?\s*s|—)/);
+  });
+
+  it("hides hidden output ports from preview/output rendering", async () => {
+    const executor = async () => ({ output: 42, debug: 7 });
+    function UiHarness() {
+      const editor = useWorkflowEditor({
+        catalog: CATALOG,
+        executor,
+      });
+      return (
+        <>
+          <button type="button" onClick={() => editor.addNode("producer")}>add producer</button>
+          <button type="button" onClick={() => editor.runOnce()}>run workflow</button>
+          <WorkflowInspector editor={editor} />
+        </>
+      );
+    }
+    render(<UiHarness />);
+    fireEvent.click(screen.getByText("add producer"));
+    fireEvent.click(screen.getByText("run workflow"));
+    await waitFor(() => expect(screen.getByLabelText("Output output").textContent).toBe("42"));
+
+    // Both ports are visible initially.
+    expect(screen.getByRole("option", { name: "output" })).toBeTruthy();
+
+    // Hide the output port.
+    const toggle = screen.getByRole("checkbox", { name: "output visibility output" });
+    fireEvent.click(toggle);
+
+    // Hidden port should no longer be selectable in preview / rendered in outputs.
+    expect(screen.queryByRole("option", { name: "output" })).toBeNull();
+    expect(screen.queryByLabelText("Output output")).toBeNull();
+  });
+
+  it("applies settings.previewMaxPoints to output preview sampling", async () => {
+    const ROWS_CATALOG: NodeManifest[] = [
+      {
+        name: "rows",
+        category: "Input",
+        description: "Rows",
+        inputs: [],
+        outputs: [{ name: "output", type: "JSON", optional: false, description: "" }],
+        params: [],
+        source: { kind: "Curated" },
+      },
+    ];
+    const executor = async () => ({ output: Array.from({ length: 10 }, (_, i) => ({ i })) });
+    function SettingsHarness() {
+      const editor = useWorkflowEditor({
+        catalog: ROWS_CATALOG,
+        executor,
+      });
+      return (
+        <>
+          <button type="button" onClick={() => editor.addNode("rows")}>add rows</button>
+          <button type="button" onClick={() => editor.runOnce()}>run workflow</button>
+          <WorkflowInspector editor={editor} settings={{ previewMaxPoints: 2 }} />
+        </>
+      );
+    }
+    render(<SettingsHarness />);
+    fireEvent.click(screen.getByText("add rows"));
+    fireEvent.click(screen.getByText("run workflow"));
+    await waitFor(() => expect(screen.getByText(/PREVIEW_TOO_LARGE/)).toBeTruthy());
+    expect(screen.getByText(/showing 2 of 10 rows/)).toBeTruthy();
+  });
 });

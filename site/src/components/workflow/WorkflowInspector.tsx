@@ -478,9 +478,11 @@ function ParamTabs({
 export function WorkflowInspector({
   editor,
   workflowName = "workflow",
+  settings,
 }: {
   editor: WorkflowEditor;
   workflowName?: string;
+  settings?: { previewMaxPoints?: number; defaultOutputFormat?: "csv" | "tsv" | "json" };
 }) {
   const {
     graph,
@@ -517,7 +519,7 @@ export function WorkflowInspector({
   const primaryNodeOutput = primaryNode ? outputs[primaryNode.id] : undefined;
   const primaryOutputEntries = useMemo<{ name: string; type: string | null }[]>(() => {
     if (!primaryNode) return [];
-    return [
+    const entries = [
       ...(primaryManifest?.outputs ?? []).map((port) => ({
         name: port.name,
         type: port.type as string,
@@ -526,6 +528,9 @@ export function WorkflowInspector({
         .filter((name) => !(primaryManifest?.outputs ?? []).some((port) => port.name === name))
         .map((name) => ({ name, type: null })),
     ];
+    const visibility = primaryNode.ui?.outputVisibility;
+    if (!visibility) return entries;
+    return entries.filter((e) => visibility[e.name] !== false);
   }, [primaryManifest, primaryNode, primaryNodeOutput]);
   const primaryOutputPortNames = useMemo(
     () => primaryOutputEntries.map((e) => e.name),
@@ -865,6 +870,8 @@ export function WorkflowInspector({
         stale={state === "stale" || (state === "running" && !!nodeOutput && Object.keys(nodeOutput).length > 0)}
         error={runtime?.error}
         onCancel={() => editor.cancelNode(node.id)}
+        previewMaxPoints={settings?.previewMaxPoints}
+        defaultOutputFormat={settings?.defaultOutputFormat}
       />
 
       <section aria-label="Connections" className="space-y-1">

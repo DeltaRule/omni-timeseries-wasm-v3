@@ -37,8 +37,9 @@ export interface WorkflowOutputPreviewProps {
   error?: unknown;
   onCancel?: () => void;
   onDownload?: (format: "csv" | "tsv" | "json", port: string) => void;
-  onDownloadAll?: () => void;
+  onDownloadAll?: (format: "csv" | "tsv" | "json") => void;
   downloadAll?: boolean;
+  defaultOutputFormat?: "csv" | "tsv" | "json";
 }
 
 const TABS = ["CSV", "TSV", "JSON", "Graph"] as const;
@@ -148,6 +149,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     onDownload,
     onDownloadAll,
     downloadAll = true,
+    defaultOutputFormat,
   } = props;
 
   const limit = maxPoints ?? previewMaxPoints ?? 2000;
@@ -198,7 +200,8 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
   const graphable = isGraphablePayload(currentPayload);
   const series = useMemo(() => payloadToSeries(currentPayload), [currentPayload]);
 
-  const [tab, setTab] = useState<Tab>("CSV");
+  const initialTab = (defaultOutputFormat?.toUpperCase() as Tab | undefined);
+  const [tab, setTab] = useState<Tab>(initialTab && TABS.includes(initialTab) ? initialTab : "CSV");
   const running = state === "running";
   const stale = staleProp || state === "stale";
   const hasError = state === "error" || !!error;
@@ -227,10 +230,10 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     }
   };
 
-  const handleDownloadAll = async () => {
+  const handleDownloadAll = async (format: "csv" | "tsv" | "json") => {
     if (onDownloadAll) {
       try {
-        await onDownloadAll();
+        await onDownloadAll(format);
       } catch {
         if (typeof window !== "undefined") window.alert("DOWNLOAD_FAILED");
       }
@@ -239,9 +242,10 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     try {
       const targets = ports.length > 0 ? ports : Object.keys(resolvedOutputs);
       for (const port of targets) {
-        const text = serializePayload(resolvedOutputs[port], "json");
-        const filename = `${workflowName}__${resolvedNodeId}__${port}.json`;
-        downloadText(filename, text, "application/json");
+        const text = serializePayload(resolvedOutputs[port], format);
+        const filename = `${workflowName}__${resolvedNodeId}__${port}.${format}`;
+        const mime = format === "json" ? "application/json" : "text/plain";
+        downloadText(filename, text, mime);
       }
     } catch {
       if (typeof window !== "undefined") window.alert("DOWNLOAD_FAILED");
@@ -403,9 +407,17 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
           <Download className="h-3 w-3" aria-hidden /> Download JSON
         </button>
         {downloadAll && ports.length > 0 ? (
-          <button type="button" onClick={handleDownloadAll} className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-medium">
-            <Download className="h-3 w-3" aria-hidden /> Download all
-          </button>
+          <>
+            <button type="button" onClick={() => handleDownloadAll("csv")} className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-medium">
+              <Download className="h-3 w-3" aria-hidden /> Download all CSV
+            </button>
+            <button type="button" onClick={() => handleDownloadAll("tsv")} className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-medium">
+              <Download className="h-3 w-3" aria-hidden /> Download all TSV
+            </button>
+            <button type="button" onClick={() => handleDownloadAll("json")} className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-medium">
+              <Download className="h-3 w-3" aria-hidden /> Download all JSON
+            </button>
+          </>
         ) : null}
       </div>
     </section>

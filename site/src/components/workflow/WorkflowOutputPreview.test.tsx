@@ -56,6 +56,24 @@ describe("WorkflowOutputPreview", () => {
     expect((window as any).__last).toBe("csv:out");
   });
 
+  it("downloads all outputs per format", () => {
+    const calls: string[] = [];
+    const onDownloadAll = (format: string) => {
+      calls.push(format);
+    };
+    render(
+      <WorkflowOutputPreview
+        outputs={{ a: [{ v: 1 }], b: [{ v: 2 }] }}
+        ports={["a", "b"]}
+        onDownloadAll={onDownloadAll}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Download all CSV/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Download all TSV/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Download all JSON/ }));
+    expect(calls).toEqual(["csv", "tsv", "json"]);
+  });
+
   it("does not treat empty forecast bands as present", () => {
     const payload = {
       timestamps: [1, 2, 3],
@@ -259,7 +277,7 @@ describe("WorkflowOutputPreview", () => {
     }
   });
 
-  it("download-all uses filename contract per output port", () => {
+  it("download-all uses filename contract per output port and supports all formats", () => {
     const clicks: string[] = [];
     const origCreate = URL.createObjectURL;
     const origRevoke = URL.revokeObjectURL;
@@ -278,9 +296,17 @@ describe("WorkflowOutputPreview", () => {
           nodeId="n1"
         />,
       );
-      fireEvent.click(screen.getByText(/Download all/));
+      fireEvent.click(screen.getByRole("button", { name: /Download all JSON/ }));
       expect(clicks).toContain("wf__n1__a.json");
       expect(clicks).toContain("wf__n1__b.json");
+
+      fireEvent.click(screen.getByRole("button", { name: /Download all CSV/ }));
+      expect(clicks).toContain("wf__n1__a.csv");
+      expect(clicks).toContain("wf__n1__b.csv");
+
+      fireEvent.click(screen.getByRole("button", { name: /Download all TSV/ }));
+      expect(clicks).toContain("wf__n1__a.tsv");
+      expect(clicks).toContain("wf__n1__b.tsv");
     } finally {
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;
