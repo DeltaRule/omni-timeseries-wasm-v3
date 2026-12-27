@@ -39,12 +39,13 @@ Build, export, and test Rust code compiled to WebAssembly with
 - **cdylib+rlib** — `[lib] crate-type = ["cdylib", "rlib"]` in
   `Cargo.toml`: `wasm-pack` builds the `cdylib` for WebAssembly while
   native unit tests keep working through the `rlib` type.
-- **`wasm-pack test --node`** — run the logic under Node
-  (`wasm-pack test --node`), plus the native equivalents
-  (`cargo test --locked`); the browser glue is exercised against the
-  real `--target web` package offline by `demo/demo.web.test.mjs`
-  (Node >= 20 stdlib only, minimal DOM — see `demo/web-glue-harness.mjs`),
-  wired into the pre-push `release-artefact-check` hook.
+- **Manual WASM/browser checks** — run the logic under Node
+  manually with `wasm-pack test --node` (plus the native equivalents
+  such as `cargo test --locked`); the browser glue can be exercised
+  manually against the real `--target web` package offline by
+  `demo/demo.web.test.mjs` (Node >= 20 stdlib only, minimal DOM — see
+  `demo/web-glue-harness.mjs`). These are not wired into pre-commit,
+  pre-push, or CI/CD.
 - **size budget** — check the release artefact size with
   `wasm-pack build --release --locked --target web` and avoid pulling
   heavy dependencies into the crate (currently only
@@ -137,12 +138,11 @@ deploys `site/dist/` to GitHub Pages, see `README.md`):
   edge case, and one failure path for every behaviour change. Prefer a
   few integration tests over many duplicated unit tests when the
   boundary is the contract.
-- Wire the suite into the project's existing commands so it runs before
-  merge: `cargo test --locked`, the pre-push `wasm-pack test --node`
-  and `release-artefact-check` hooks, and
-  `python3 -m pytest verification/ -q` for the verification harness.
-  List the commands that run new tests and their expected runtime in
-  the change that adds them.
+- Run the relevant suites manually (they are not wired into pre-commit,
+  pre-push, or CI/CD): for example `cargo test --locked`,
+  `wasm-pack test --node`, and `python3 -m pytest verification/ -q` for
+  the verification harness. List the commands that run new tests and
+  their expected runtime in the change that adds them.
 - Dependency-vulnerability audits follow the same local pre-push
   pattern (no CI/CD test pipeline by repo convention; the sole
   `pages.yml` workflow only builds/deploys the site): the pinned

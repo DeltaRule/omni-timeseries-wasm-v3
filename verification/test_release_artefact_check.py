@@ -263,8 +263,8 @@ def _stub_root(tmp_path: Path, size: int, sha256: str) -> Path:
     root = tmp_path / "repo"
     (root / "examples").mkdir(parents=True)
     (root / "examples" / "node_placeholder.cjs").write_text("// stub\n")
-    # The gate copies the demo assets into its scratch web package
-    # before running the web-glue tests, so the stub root carries them.
+    # The stub root carries the demo assets the real repo has (harmless here;
+    # the release gate no longer runs web-glue tests).
     demo = root / "demo"
     demo.mkdir()
     for name in ("index.html", "styles.css", "demo.js", "air_passengers.csv"):
