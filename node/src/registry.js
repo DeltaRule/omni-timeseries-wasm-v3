@@ -258,7 +258,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     'Input',
     'Load a table from local upload/paste/drop/sample input and emit a dataset or series set.',
     [],
-    [port('data', 'TimeSeriesSet', 'Loaded table (or detected series set)')],
+    [port('data', 'Table', 'Loaded table (or detected series set)')],
     [
       param('format', 'Enum(auto|csv|tsv|json)', false, 'auto', 'Input format'),
       param('delimiter', 'Enum(auto|,|\\t|;)', false, 'auto', 'Field delimiter'),
@@ -278,7 +278,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     'transform.add_dates',
     'Transform',
     'Parse or synthesize a UTC time column and add calendar/Fourier/holiday date features.',
-    [port('data', 'TimeSeriesSet', 'Input table or series set')],
+    [port('data', 'Table', 'Input table or series set')],
     [port('data', 'TimeSeriesSet', 'Series set with canonical time and date features')],
     [
       param('timeColumn', 'String', false, undefined, 'Existing time column to parse'),
@@ -334,8 +334,8 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     'transform.select_rename_role',
     'Transform',
     'Select, rename, and assign roles to columns.',
-    [port('data', 'TimeSeriesSet', 'Input table or series set')],
-    [port('data', 'TimeSeriesSet', 'Transformed table')],
+    [port('data', 'Table', 'Input table or series set')],
+    [port('data', 'Table', 'Transformed table')],
     [
       param('select', 'JSON', false, [], 'Columns to keep (empty = keep all)'),
       param('renames', 'JSON', false, {}, 'Map of oldName -> newName'),
@@ -348,8 +348,8 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     'transform.sort_dedupe',
     'Transform',
     'Sort rows and resolve duplicate keys with a configurable policy.',
-    [port('data', 'TimeSeriesSet', 'Input table or series set')],
-    [port('data', 'TimeSeriesSet', 'Sorted/deduped table')],
+    [port('data', 'Table', 'Input table or series set')],
+    [port('data', 'Table', 'Sorted/deduped table')],
     [
       param('sortBy', 'JSON', false, ['time'], 'Sort columns in order'),
       param('duplicatePolicy', 'Enum(error|dropFirst|dropLast|mean|sum)', false, 'error', 'Duplicate key policy'),
@@ -361,8 +361,8 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     'transform.filter_rows',
     'Transform',
     'Filter rows by typed predicates (no expression eval).',
-    [port('data', 'TimeSeriesSet', 'Input table or series set')],
-    [port('data', 'TimeSeriesSet', 'Filtered table')],
+    [port('data', 'Table', 'Input table or series set')],
+    [port('data', 'Table', 'Filtered table')],
     [param('predicates', 'JSON', false, [], 'List of {column, operator, value} predicates')],
     unbounded,
     computeCancellation,
@@ -371,7 +371,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     'transform.resample',
     'Transform',
     'Resample series to a fixed frequency with aggregation and gap policy.',
-    [port('data', 'TimeSeriesSet', 'Input series set')],
+    [port('data', 'Table', 'Input table or series set')],
     [port('data', 'TimeSeriesSet', 'Resampled series set')],
     [
       param('frequency', 'String', true, undefined, 'Target frequency (e.g. 1h, 1d, 3600000ms)'),
@@ -385,7 +385,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     'transform.normalize',
     'Transform',
     'Normalize/scale numeric columns.',
-    [port('data', 'TimeSeriesSet', 'Input series set')],
+    [port('data', 'Table', 'Input table or series set')],
     [port('data', 'TimeSeriesSet', 'Scaled series set')],
     [
       param('method', 'Enum(zscore|minmax|robust)', false, 'zscore', 'Scaling method'),
@@ -400,7 +400,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     'transform.rolling_lag',
     'Transform',
     'Create rolling window and lag/lead features with leakage warnings.',
-    [port('data', 'TimeSeriesSet', 'Input series set')],
+    [port('data', 'Table', 'Input table or series set')],
     [port('data', 'TimeSeriesSet', 'Series set with rolling/lag features')],
     [
       param('window', 'Integer', false, undefined, 'Rolling window size (rows)'),

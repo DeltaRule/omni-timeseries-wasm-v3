@@ -173,11 +173,11 @@ test('validate reports schema errors with exit code 1', async () => {
 test('nodes list supports --category, --search and --json', async () => {
   const all = await spawnCli(['nodes', 'list', '--json']);
   assert.equal(all.status, 0);
-  assert.equal(JSON.parse(all.stdout).length, 18);
+  assert.equal(JSON.parse(all.stdout).length, 28);
   const filtered = await spawnCli(['nodes', 'list', '--category', 'Transform', '--search', 'rolling', '--json']);
   assert.deepEqual(
     JSON.parse(filtered.stdout).map((item) => item.name),
-    ['transform.rolling_mean'],
+    ['transform.rolling_lag', 'transform.rolling_mean'],
   );
   const human = await spawnCli(['nodes', 'list', '--search', 'autoregressive']);
   assert.equal(human.status, 0);

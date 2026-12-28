@@ -252,11 +252,14 @@ test('sort_dedupe errors on duplicates by default and can aggregate', async () =
 
   const mean = await run(w('mean'), { raw0: { kind:'Dataset', dataset:{timezone:null,frequency:null,source:null,labels:{}}, series: ds.series } });
   const out = mean.outputs.s.data;
-  assert.equal(out.kind, 'TimeSeriesSet');
-  // after dedupe we should have 3 timestamps
-  assert.equal(out.series[0].timestamps_ms.length, 3);
+  // Table output (preserves columns) is expected for table ops
+  assert.equal(out.kind, 'Table');
+  const timeCol = out.columns.find(c=>c.name==='time');
+  const valCol = out.columns.find(c=>c.name==='value');
+  assert.equal(out.row_count, 3);
+  assert.equal(timeCol.values.length, 3);
   // the duplicate at 1000 should be mean of 2 and 4 = 3
-  assert.ok(out.series[0].values.includes(3));
+  assert.ok(valCol.values.includes(3));
 });
 
 test('rolling_lag creates named columns and warns on leads', async () => {

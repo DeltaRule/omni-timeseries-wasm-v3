@@ -844,11 +844,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
             Input,
             "Load a table from local input and emit a dataset or series set.",
             Vec::new(),
-            vec![port(
-                "data",
-                TimeSeriesSet,
-                "Loaded table (or detected series set)",
-            )],
+            vec![port("data", Table, "Loaded table (or detected series set)")],
             vec![
                 param(
                     "format",
@@ -946,7 +942,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
             "transform.add_dates",
             Transform,
             "Parse or synthesize a UTC time column and add calendar/Fourier/holiday date features.",
-            vec![port("data", TimeSeriesSet, "Input table or series set")],
+            vec![port("data", Table, "Input table or series set")],
             vec![port(
                 "data",
                 TimeSeriesSet,
@@ -1185,8 +1181,8 @@ fn curated_nodes() -> Vec<NodeManifest> {
             "transform.select_rename_role",
             Transform,
             "Select, rename, and assign roles to columns.",
-            vec![port("data", TimeSeriesSet, "Input table or series set")],
-            vec![port("data", TimeSeriesSet, "Transformed table")],
+            vec![port("data", Table, "Input table or series set")],
+            vec![port("data", Table, "Transformed table")],
             vec![
                 param(
                     "select",
@@ -1217,8 +1213,8 @@ fn curated_nodes() -> Vec<NodeManifest> {
             "transform.sort_dedupe",
             Transform,
             "Sort rows and resolve duplicate keys with a configurable policy.",
-            vec![port("data", TimeSeriesSet, "Input table or series set")],
-            vec![port("data", TimeSeriesSet, "Sorted/deduped table")],
+            vec![port("data", Table, "Input table or series set")],
+            vec![port("data", Table, "Sorted/deduped table")],
             vec![
                 param(
                     "sortBy",
@@ -1248,8 +1244,8 @@ fn curated_nodes() -> Vec<NodeManifest> {
             "transform.filter_rows",
             Transform,
             "Filter rows by typed predicates (no expression eval).",
-            vec![port("data", TimeSeriesSet, "Input table or series set")],
-            vec![port("data", TimeSeriesSet, "Filtered table")],
+            vec![port("data", Table, "Input table or series set")],
+            vec![port("data", Table, "Filtered table")],
             vec![param(
                 "predicates",
                 ParamType::Json,
@@ -1264,7 +1260,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
             "transform.resample",
             Transform,
             "Resample series to a fixed frequency with aggregation and gap policy.",
-            vec![port("data", TimeSeriesSet, "Input series set")],
+            vec![port("data", Table, "Input table or series set")],
             vec![port("data", TimeSeriesSet, "Resampled series set")],
             vec![
                 param(
@@ -1310,7 +1306,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
             "transform.normalize",
             Transform,
             "Normalize/scale numeric columns.",
-            vec![port("data", TimeSeriesSet, "Input series set")],
+            vec![port("data", Table, "Input table or series set")],
             vec![port("data", TimeSeriesSet, "Scaled series set")],
             vec![
                 param(
@@ -1349,7 +1345,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
             "transform.rolling_lag",
             Transform,
             "Create rolling window and lag/lead features with leakage warnings.",
-            vec![port("data", TimeSeriesSet, "Input series set")],
+            vec![port("data", Table, "Input table or series set")],
             vec![port(
                 "data",
                 TimeSeriesSet,

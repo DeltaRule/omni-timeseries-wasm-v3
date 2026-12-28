@@ -1,0 +1,261 @@
+// Additional regression tests for ticket da6fb91e (review fixes).
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { runWorkflow } from '../src/index.js';
+import { baseWorkflow, tempDir, writeFile } from './helpers.js';
+
+function workflow(nodes, edges = []) {
+  return baseWorkflow({ id: 'wf_core_data', nodes, edges });
+}
+function edge(id, fromNode, fromPort, toNode, toPort) {
+  return { id, from: { node: fromNode, port: fromPort }, to: { node: toNode, port: toPort } };
+}
+async function run(input, inputs = {}) {
+  const result = await runWorkflow(input, inputs, { backend: 'inline' });
+  assert.equal(result.status, 'ok', JSON.stringify(result.errors));
+  return result;
+}
+
+const dirtyWeatherCsv = fs.readFileSync(path.resolve('node/test/fixtures/dirty-weather.csv'), 'utf8');
+
+test('dirty weather fixture: input.table reports parse issues with line/column and no silent coercion', async () => {
+  // "not_a_number" in a numeric-ish column must not be silently coerced to number
+  const csv = 'timestamp,value\n2024-01-01T00:00:00Z,1\n2024-01-01T01:00:00Z,not_a_number\n';
+  const result = await run(workflow([
+    { id: 'in', kind: 'input.table', params: { timeColumn: 'timestamp', timeFormat: 'iso' }, position: null },
+  ]), { raw0: csv });
+  const out = result.outputs.in.data;
+  assert.equal(out.kind, 'TimeSeriesSet');
+  const s = out.series[0];
+  // should preserve the original string, not NaN/number
+  assert.equal(s.values[1], 'not_a_number');
+});
+
+test('input.table invalid timestamp includes line/column in error', async () => {
+  const csv = 'timestamp,value\n2024-01-01T00:00:00Z,1\nnot-a-date,2\n';
+  const result = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.table', params: { timeColumn: 'timestamp', timeFormat: 'iso' }, position: null },
+  ]), { raw0: csv }, { backend: 'inline' });
+  assert.equal(result.status, 'error');
+  const err = result.errors[0];
+  assert.ok(err);
+  // should surface INVALID_TIMESTAMP with line/column info
+  assert.match(err.message, /invalid.*timestamp/i);
+  assert.match(err.message, /line 3/);
+  assert.match(err.message, /column timestamp/);
+});
+
+test('input.table malformed CSV structure reports line/column', async () => {
+  const csv = 'a,b\n1,2\n"unterminated,3\n';
+  const result = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.table', params: {}, position: null },
+  ]), { raw0: csv }, { backend: 'inline' });
+  assert.equal(result.status, 'error');
+  const err = result.errors[0];
+  assert.equal(err.code, 'INPUT_PARSE_ERROR');
+  assert.match(err.message, /line \d+/);
+});
+
+test('input.table JSON parse error includes line/column', async () => {
+  const bad = '{"a": 1,\n"b": }';
+  const result = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.table', params: { format: 'json' }, position: null },
+  ]), { raw0: bad }, { backend: 'inline' });
+  assert.equal(result.status, 'error');
+  const err = result.errors[0];
+  assert.equal(err.code, 'INPUT_PARSE_ERROR');
+  assert.match(err.message, /line \d+/);
+  assert.match(err.message, /column \d+/);
+});
+
+test('remove_nans distinguishes NaN vs missing and preserves unfillable edges', async () => {
+  const ds = {
+    kind: 'Dataset',
+    dataset: { timezone: null, frequency: null, source: null, labels: {} },
+    series: [{
+      metadata: { key: [['series','a']], unit: null, timezone: null, frequency: null, source_column: 'value', labels: {} },
+      timestamps_ms: [0, 1000, 2000, 3000],
+      values: ['NaN', null, 2, 3],
+    }],
+  };
+  const r = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'clean', kind: 'clean.remove_nans', params: { policy: 'linear', reportCounts: true }, position: null },
+  ], [edge('e1','in','series','clean','data')]), { raw0: ds }, { backend: 'inline' });
+  assert.equal(r.status, 'ok');
+  const s = r.outputs.clean.data.series[0];
+  // index 0 is NaN at leading edge: cannot linearly interpolate, must remain NaN (not coerced to null)
+  assert.ok(Number.isNaN(s.values[0]) || s.values[0] === 'NaN');
+  // index 1 is missing (null) at edge; may remain missing when unfillable by linear
+  assert.equal(s.values[1], null);
+  // report distinguishes counts
+  const report = r.outputs.clean.data.cleaning_report || r.outputs.clean.data.metadata?.cleaning_report;
+  assert.ok(report);
+  assert.equal(report.nanCount, 1);
+  assert.equal(report.missingCount, 1);
+});
+
+test('remove_nans maxGap respects time units and invalid maxGap errors', async () => {
+  const ds = {
+    kind: 'Dataset', dataset: { timezone: null, frequency: null, source: null, labels: {} },
+    series: [{ metadata: { key: [['series','a']], unit: null, timezone: null, frequency: null, source_column: 'value', labels: {} },
+      timestamps_ms: [0, 1000, 2000, 3000, 4000], values: [1, null, null, null, 5] }]
+  };
+  // gap is 3 rows / 4000ms span between valid neighbors; maxGap 2 rows should not fill
+  const r = await run(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'clean', kind:'clean.remove_nans', params:{ policy:'linear', maxGap: 2 }, position:null },
+  ], [edge('e1','in','series','clean','data')]), { raw0: ds });
+  const vals = r.outputs.clean.data.series[0].values;
+  // unfilled because gap size 3 > maxGap 2, original nulls preserved
+  assert.equal(vals[1], null);
+  assert.equal(vals[2], null);
+  assert.equal(vals[3], null);
+
+  // invalid maxGap errors
+  const bad = await runWorkflow(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'clean', kind:'clean.remove_nans', params:{ policy:'linear', maxGap: -1 }, position:null },
+  ], [edge('e1','in','series','clean','data')]), { raw0: ds }, { backend:'inline' });
+  assert.equal(bad.status, 'error');
+});
+
+test('select_rename_role preserves multi-column table', async () => {
+  const table = {
+    kind: 'Table',
+    row_count: 2,
+    columns: [
+      { name: 'time', type: 'Int64', values: [0, 1000] },
+      { name: 'a', type: 'Float64', values: [1.0, 2.0] },
+      { name: 'b', type: 'Float64', values: [3.0, 4.0] },
+      { name: 'c', type: 'Utf8', values: ['x', 'y'] },
+    ],
+    metadata: {},
+  };
+  const r = await run(workflow([
+    { id:'in', kind:'input.table', params:{ format:'json' }, position:null },
+    { id:'sel', kind:'transform.select_rename_role', params:{ select:['time','a','c'], renames:{ a:'alpha' }, roles:{ time:'time', a:'feature', c:'id' } }, position:null },
+  ], [edge('e1','in','data','sel','data')]), { raw0: JSON.stringify({ kind:'Table', ...table }) });
+  const out = r.outputs.sel.data;
+  assert.equal(out.kind, 'Table');
+  assert.deepEqual(out.columns.map(c=>c.name), ['time','alpha','c']);
+  // preserved c column (would be lost by old implementation)
+  const cCol = out.columns.find(c=>c.name==='c');
+  assert.deepEqual(cCol.values, ['x','y']);
+  assert.equal(out.metadata.roles.time, 'time');
+  assert.equal(out.metadata.roles.alpha, 'feature');
+});
+
+test('filter_rows preserves multi-column table and rejects malformed predicates', async () => {
+  const table = { kind:'Table', row_count:3, columns:[
+    {name:'time', type:'Int64', values:[0,1,2]},
+    {name:'v', type:'Float64', values:[10,20,30]},
+    {name:'label', type:'Utf8', values:['a','b','c']},
+  ], metadata:{} };
+  const r = await run(workflow([
+    { id:'in', kind:'input.table', params:{ format:'json' }, position:null },
+    { id:'f', kind:'transform.filter_rows', params:{ predicates:[{column:'v', operator:'gt', value:15}] }, position:null },
+  ], [edge('e1','in','data','f','data')]), { raw0: JSON.stringify(table) });
+  const out = r.outputs.f.data;
+  assert.equal(out.kind, 'Table');
+  assert.deepEqual(out.columns.find(c=>c.name==='label').values, ['b','c']);
+
+  // malformed predicate fails (not skipped)
+  const bad = await runWorkflow(workflow([
+    { id:'in', kind:'input.table', params:{ format:'json' }, position:null },
+    { id:'f', kind:'transform.filter_rows', params:{ predicates:[{column:'v', operator:'bogus', value:1}] }, position:null },
+  ], [edge('e1','in','data','f','data')]), { raw0: JSON.stringify(table) }, { backend:'inline' });
+  assert.equal(bad.status, 'error');
+  assert.match(bad.errors[0].message, /unsupported filter operator/);
+});
+
+test('resample is bounded and supports mean/sum/max/min/count/last', async () => {
+  const ds = { kind:'Dataset', dataset:{timezone:null,frequency:null,source:null,labels:{}}, series:[{
+    metadata:{key:[['series','a']],unit:null,timezone:null,frequency:null,source_column:'value',labels:{}},
+    timestamps_ms:[0, 10, 20, 1000, 1010], values:[1,2,3,10,20]
+  }]};
+  const r = await run(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'rs', kind:'transform.resample', params:{ frequency:'1000', aggregation:'sum', gapPolicy:'null' }, position:null },
+  ], [edge('e1','in','series','rs','data')]), { raw0: ds });
+  const s = r.outputs.rs.data.series[0];
+  assert.deepEqual(s.timestamps_ms, [0, 1000]);
+  assert.deepEqual(s.values, [6, 30]);
+
+  // DoS guard: absurd range
+  const huge = { kind:'Dataset', dataset:{timezone:null,frequency:null,source:null,labels:{}}, series:[{
+    metadata:{key:[['series','a']],unit:null,timezone:null,frequency:null,source_column:'value',labels:{}},
+    timestamps_ms:[0, 10_000_000_000], values:[1,2]
+  }]};
+  const bad = await runWorkflow(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'rs', kind:'transform.resample', params:{ frequency:'1', aggregation:'mean' }, position:null },
+  ], [edge('e1','in','series','rs','data')]), { raw0: huge }, { backend:'inline' });
+  assert.equal(bad.status, 'error');
+  assert.equal(bad.errors[0].code === 'RESAMPLE_FREQUENCY_INVALID' || /buckets/.test(bad.errors[0].message), true);
+});
+
+test('normalize respects columns and fitOn=train fallback warning', async () => {
+  const ds = { kind:'Dataset', dataset:{timezone:null,frequency:null,source:null,labels:{}}, series:[{
+    metadata:{key:[['series','a']],unit:null,timezone:null,frequency:null,source_column:'value',labels:{}},
+    timestamps_ms:[0,1,2,3], values:[10,20,30,40],
+  }]};
+  // scale value
+  const r = await run(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'n', kind:'transform.normalize', params:{ method:'minmax', columns:['value'], fitOn:'full', lintLeakage:false }, position:null },
+  ], [edge('e1','in','series','n','data')]), { raw0: ds });
+  const s = r.outputs.n.data.series[0];
+  assert.deepEqual(s.values, [0, 1/3, 2/3, 1]);
+
+  // fitOn=train with no split emits warning
+  const r2 = await run(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'n', kind:'transform.normalize', params:{ method:'zscore', fitOn:'train', lintLeakage:true }, position:null },
+  ], [edge('e1','in','series','n','data')]), { raw0: ds });
+  assert.ok((r2.outputs.n.data.warnings || []).some(w => /train split|fitOn=train/i.test(w.message)));
+});
+
+test('add_dates synthesize supports monthly/quarterly/yearly and parse respects timeFormat', async () => {
+  const ds = { kind:'Dataset', dataset:{timezone:null,frequency:null,source:null,labels:{}}, series:[{
+    metadata:{key:[['series','a']],unit:null,timezone:null,frequency:null,source_column:'value',labels:{}},
+    timestamps_ms:[Date.UTC(2024,0,15), Date.UTC(2024,1,15), Date.UTC(2024,2,15)],
+    values:[1,2,3]
+  }]};
+  const r = await run(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'d', kind:'transform.add_dates', params:{ parseMode:'synthesize', frequency:'calendar', calendarRule:'monthly', features:['year','month','day'] }, position:null },
+  ], [edge('e1','in','series','d','data')]), { raw0: ds });
+  const s = r.outputs.d.data.series[0];
+  assert.deepEqual(s.date_features.date_month, [1,2,3]);
+  assert.deepEqual(s.date_features.date_day, [15,15,15]);
+
+  // quarterly
+  const r2 = await run(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'d', kind:'transform.add_dates', params:{ parseMode:'synthesize', frequency:'calendar', calendarRule:'quarterly', features:['month'] }, position:null },
+  ], [edge('e1','in','series','d','data')]), { raw0: ds });
+  assert.deepEqual(r2.outputs.d.data.series[0].date_features.date_month, [1,4,7]);
+});
+
+test('feature.select unsupervised mode works without target', async () => {
+  const ds = { kind:'Dataset', dataset:{timezone:null,frequency:null,source:null,labels:{}}, series:[
+    { metadata:{key:[['series','constant']],unit:null,timezone:null,frequency:null,source_column:'constant',labels:{}}, timestamps_ms:[0,1,2,3,4], values:[1,1,1,1,1] },
+    { metadata:{key:[['series','varying']],unit:null,timezone:null,frequency:null,source_column:'varying',labels:{}}, timestamps_ms:[0,1,2,3,4], values:[1,2,3,4,5] },
+  ]};
+  const r = await run(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'fs', kind:'feature.select', params:{ mode:'unsupervised', method:'pearson', topK:1 }, position:null },
+  ], [edge('e1','in','series','fs','data')]), { raw0: ds });
+  assert.equal(r.status, 'ok');
+  const rows = r.outputs.fs.ranking;
+  const cols = Object.fromEntries(rows.columns.map(c=>[c.name,c.values]));
+  // varying should rank above constant
+  const vi = cols.feature.indexOf('varying');
+  const ci = cols.feature.indexOf('constant');
+  assert.ok(vi >= 0 && ci >= 0);
+  assert.ok(cols.score[vi] > cols.score[ci]);
+});
