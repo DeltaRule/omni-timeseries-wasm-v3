@@ -1315,9 +1315,36 @@ function addDates(context) {
         };
       }
       if (input && input.kind === 'Table') {
+        // Synthesize mode: no existing time column required. Build a series set using row indices as placeholders.
         const tc = timeColumn;
         if (tc) throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${tc}" not found`, { column: tc });
-        throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, 'timeColumn is required when adding dates to a table without detected timestamps', { column: 'timeColumn' });
+        const table = rawInput;
+        const cols = table.columns || [];
+        const byName = new Map(cols.map(c => [c.name, c]));
+        const n = table.row_count ?? (cols[0]?.values?.length ?? 0);
+        const seriesCol = byName.get('series_id') || byName.get('series') || byName.get('key');
+        const valueCols = (Array.isArray(params.valueColumns) && params.valueColumns.length > 0)
+          ? params.valueColumns.map(name => byName.get(name)).filter(Boolean)
+          : cols.filter(c => c !== seriesCol);
+        const groups = new Map();
+        for (let i = 0; i < n; i++) {
+          const key = seriesCol ? String(seriesCol.values[i] ?? 'series=0') : 'series=0';
+          for (const vc of (valueCols.length ? valueCols : [null])) {
+            const gkey = key + '||' + (vc ? vc.name : 'value');
+            if (!groups.has(gkey)) groups.set(gkey, { key, valueName: vc?.name ?? 'value', timestamps_ms: [], values: [] });
+            const g = groups.get(gkey);
+            g.timestamps_ms.push(i);
+            g.values.push(vc ? (vc.values[i] === undefined ? null : vc.values[i]) : null);
+          }
+        }
+        input = {
+          kind: 'TimeSeriesSet',
+          series: Array.from(groups.values()).map(g => ({
+            metadata: { key: g.key.includes('=') ? g.key.split('|').map(p => { const idx=p.indexOf('='); return idx>=0?[p.slice(0,idx), p.slice(idx+1)]:['series',p]; }) : [['series', g.key]], unit: null, timezone: params.timezone || 'UTC', frequency: null, source_column: g.valueName, labels: {} },
+            timestamps_ms: g.timestamps_ms,
+            values: g.values,
+          })),
+        };
       }
       input = ensureSeriesSet(input, context);
     } else {
@@ -1431,10 +1458,14 @@ function addDates(context) {
         times = ts.map((_, i) => start + i * step);
       }
     } else {
+      // If we converted from a Table, timestamps are already canonical ms.
+      const timestampsAreCanonical = !!(rawInput && rawInput.kind === 'Table');
       times = ts.map((v, i) => {
         if (v === null || v === undefined || v === '') {
           throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `missing timestamp at row ${i + 1} column ${timeColumn}`, { line: i + 1, column: timeColumn });
         }
+        if (timestampsAreCanonical && typeof v === 'number' && Number.isFinite(v)) return Math.round(v);
+        if (timestampsAreCanonical && typeof v === 'bigint') return Number(v);
         if (typeof v === 'number' && Number.isFinite(v)) {
           // if parseMode parse and format is epoch_s/ms follow parseTimestampValue semantics
           return parseTimestampValue(v, timeFormat, context, i + 1, timeColumn);
@@ -1946,44 +1977,19 @@ function featureSelect(context) {
     metadata: { warnings },
   };
 
-  // build output data: keep selected features (for single-series simple case preserve metadata)
+  // build output data: preserve all series (never drop needed series); filter date_features by selection.
   const selectedNames = new Set(rows.filter(r=>r.selected).map(r=>r.feature));
   const out = cloneSeriesSet(input);
-  const seriesNamesForSelection = (s, idx) => {
-    const names = new Set();
-    const sc = s?.metadata?.source_column;
-    if (sc) names.add(sc);
-    const k = seriesKeyOf(s) || `series_${idx}`;
-    names.add(`series_${String(k).replace(/[^A-Za-z0-9_]/g,'_')}`);
-    const keyParts = s?.metadata?.key;
-    if (Array.isArray(keyParts) && keyParts.length > 0) {
-      const last = keyParts[keyParts.length - 1];
-      const labelVal = Array.isArray(last) ? last[1] : null;
-      if (labelVal && typeof labelVal === 'string') names.add(labelVal);
-    }
-    // base series may be referenced by its source_column/value name
-    if (idx === 0) {
-      const baseName = s?.metadata?.source_column || 'value';
-      names.add(baseName);
-    }
-    return Array.from(names);
-  };
   // preserve metadata; filter date_features and optionally annotate
   const keptSeries = [];
   for (let idx = 0; idx < (out.series || []).length; idx++) {
     const s = out.series[idx];
-    const names = seriesNamesForSelection(s, idx);
-    const isTarget = targetName && names.includes(targetName);
-    const isSelected = names.some(n => selectedNames.has(n));
-    // If this series was not considered as a selectable feature name at all, keep conservatively.
-    const considered = names.some(n => (n in columns) || rows.some(r => r.feature === n) || n === targetName);
-    if (!isSelected && !isTarget && considered) {
-      continue;
-    }
     if (s.date_features && typeof s.date_features === 'object') {
       const next = {};
       for (const [k,v] of Object.entries(s.date_features)) {
-        if (selectedNames.has(k) || k === targetName) next[k] = v;
+        // Keep selected features, target, and any feature not part of the ranking (conservative).
+        const ranked = rows.some(r => r.feature === k);
+        if (!ranked || selectedNames.has(k) || k === targetName) next[k] = v;
       }
       s.date_features = next;
     }

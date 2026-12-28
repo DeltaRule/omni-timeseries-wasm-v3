@@ -368,8 +368,26 @@ test('feature.select applies selection to output data series', async () => {
     { id:'fs', kind:'feature.select', params:{ mode:'unsupervised', method:'pearson', topK:1 }, position:null },
   ], [edge('e1','in','series','fs','data')]), { raw0: ds });
   assert.equal(r.status, 'ok');
-  assert.equal(r.outputs.fs.data.series.length, 1);
-  assert.equal(r.outputs.fs.data.series[0].metadata.source_column, 'varying');
+  // Must not drop needed series: both series remain, metadata preserved.
+  assert.equal(r.outputs.fs.data.series.length, 2);
+  assert.deepEqual(r.outputs.fs.data.series.map(s => s.metadata.source_column).sort(), ['constant', 'varying']);
+  // Ranking still reflects selection.
+  const ranking = r.outputs.fs.ranking;
+  const cols = Object.fromEntries(ranking.columns.map(c => [c.name, c.values]));
+  const vIdx = cols.feature.indexOf('varying');
+  const cIdx = cols.feature.indexOf('constant');
+  assert.ok(vIdx >= 0 && cIdx >= 0);
+  assert.ok(cols.score[vIdx] > cols.score[cIdx]);
+  // topK=1 => exactly one feature selected overall, and it is a varying-derived feature.
+  const selected = cols.feature.filter((_, i) => cols.selected[i]);
+  assert.equal(selected.length, 1);
+  assert.match(selected[0], /varying/);
+  // constant-derived features must not be selected.
+  for (let i = 0; i < cols.feature.length; i++) {
+    if (/constant/.test(cols.feature[i])) assert.equal(cols.selected[i], false);
+  }
+  // Selection metadata annotated.
+  assert.equal(r.outputs.fs.data.series[0].metadata.labels.feature_selection_method, 'pearson');
 });
 
 test('rolling/lag and fourier reject invalid bounds/params', async () => {
@@ -393,4 +411,43 @@ test('rolling/lag and fourier reject invalid bounds/params', async () => {
     { id:'in', kind:'input.timeseries', params:{}, position:null },
     { id:'d', kind:'transform.add_dates', params:{ features:['fourier'], fourierPeriods:[-1], fourierOrder:2 }, position:null },
   ], [edge('e1','in','series','d','data')]), { raw0: ds }), /fourierPeriods/);
+});
+
+test('engine surfaces ticket-specified error codes (not remapped)', async () => {
+  // TIME_COLUMN_MISSING
+  const r1 = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.table', params: { timeColumn: 'nope' }, position: null },
+  ]), { raw0: 'a,b\n1,2\n' }, { backend: 'inline' });
+  assert.equal(r1.status, 'error');
+  assert.equal(r1.errors[0].code, 'TIME_COLUMN_MISSING');
+
+  // INVALID_TIMESTAMP
+  const r2 = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.table', params: { timeColumn: 'timestamp', timeFormat: 'iso' }, position: null },
+  ]), { raw0: 'timestamp,value\nnot-a-date,2\n' }, { backend: 'inline' });
+  assert.equal(r2.status, 'error');
+  assert.equal(r2.errors[0].code, 'INVALID_TIMESTAMP');
+
+  // NAN_POLICY_ERROR
+  const ds = { kind:'Dataset', dataset:{timezone:null,frequency:null,source:null,labels:{}}, series:[
+    { metadata:{key:[['series','a']],unit:null,timezone:null,frequency:null,source_column:'value',labels:{}}, timestamps_ms:[0,1,2], values:[1,'NaN',3] }
+  ]};
+  const r3 = await runWorkflow(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'cl', kind:'clean.remove_nans', params:{ policy:'error' }, position:null },
+  ], [edge('e1','in','series','cl','data')]), { raw0: ds }, { backend:'inline' });
+  assert.equal(r3.status, 'error');
+  assert.equal(r3.errors[0].code, 'NAN_POLICY_ERROR');
+});
+
+test('add_dates synthesize works on table without detected time column', async () => {
+  const csv = 'value\n1\n2\n3\n';
+  const r = await runWorkflow(workflow([
+    { id:'in', kind:'input.table', params:{}, position:null },
+    { id:'d', kind:'transform.add_dates', params:{ parseMode:'synthesize', frequency:'fixed', fixedStepMs:86400000, features:['year','month','day'] }, position:null },
+  ], [edge('e1','in','data','d','data')]), { raw0: csv }, { backend:'inline' });
+  assert.equal(r.status, 'ok');
+  const s = r.outputs.d.data.series[0];
+  assert.equal(s.timestamps_ms.length, 3);
+  assert.equal(s.date_features.date_year.length, 3);
 });
