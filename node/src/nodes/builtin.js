@@ -75,6 +75,15 @@ function compareTimestamps(left, right) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function safeClone(value) {
+  if (value === null || value === undefined) return value;
+  try { return structuredClone(value); } catch (e) {}
+  try { return JSON.parse(JSON.stringify(value)); } catch (e) {}
+  if (Array.isArray(value)) return value.slice();
+  if (typeof value === 'object') return { ...value };
+  return value;
+}
+
 function checkSeries(series, context, { requireOrder = true } = {}) {
   for (const item of series) {
     if (!Array.isArray(item.timestamps_ms) || !Array.isArray(item.values)) {
@@ -569,6 +578,2011 @@ function seriesKey(context) {
   return { key: canonicalSeriesKey(labels) };
 }
 
+
+// ---------------------------------------------------------------------------
+// Core data / date / cleaning / feature nodes
+// ---------------------------------------------------------------------------
+
+const ERROR_INPUT_PARSE = 'INPUT_PARSE_ERROR';
+const ERROR_TIME_COLUMN_MISSING = 'TIME_COLUMN_MISSING';
+const ERROR_INVALID_TIMESTAMP = 'INVALID_TIMESTAMP';
+const ERROR_SERIES_KEY_MISSING = 'SERIES_KEY_MISSING';
+const ERROR_NAN_POLICY = 'NAN_POLICY_ERROR';
+const ERROR_FEATURE_TARGET_MISSING = 'FEATURE_TARGET_MISSING';
+const ERROR_FEATURE_METHOD_UNSUPPORTED = 'FEATURE_METHOD_UNSUPPORTED';
+const ERROR_RESAMPLE_FREQUENCY_INVALID = 'RESAMPLE_FREQUENCY_INVALID';
+const WARN_LEAKAGE = 'LEAKAGE_WARNING';
+
+function nodeFailCode(context, code, message, details = {}) {
+  return new WorkflowError(code, `${context.node.kind}: ${message}`, {
+    nodeId: context.node.id,
+    nodeType: context.node.kind,
+    ...details,
+  });
+}
+
+function isMissingValue(v) {
+  return v === null || v === undefined;
+}
+function isNaNValue(v) {
+  return typeof v === 'number' && Number.isNaN(v);
+}
+function isAbsent(v) {
+  return isMissingValue(v) || isNaNValue(v);
+}
+
+function toNum(v) {
+  if (v === null || v === undefined) return null;
+  if (v === 'NaN') return NaN;
+  if (typeof v === 'bigint') return Number(v);
+  const n = Number(v);
+  return Number.isFinite(n) ? n : (Number.isNaN(n) ? NaN : null);
+}
+
+function parseTimestampValue(raw, timeFormat, context, line, columnName) {
+  const where = { line, column: columnName };
+  if (raw === null || raw === undefined || raw === '') {
+    throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `missing timestamp at line ${line}${columnName ? ` column ${columnName}` : ''}`, where);
+  }
+  const fmt = timeFormat || 'auto';
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    if (fmt === 'epoch_s') return Math.round(raw * 1000);
+    if (fmt === 'epoch_ms') return Math.round(raw);
+    if (fmt === 'iso' || fmt === 'custom') {
+      throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `expected ISO timestamp string at line ${line}${columnName ? ` column ${columnName}` : ''}`, { ...where, value: raw });
+    }
+    // auto: treat big values as ms
+    return Math.abs(raw) >= 1e12 ? Math.round(raw) : (Math.abs(raw) >= 1e9 ? Math.round(raw * 1000) : Math.round(raw));
+  }
+  if (typeof raw === 'bigint') {
+    const n = Number(raw);
+    if (fmt === 'epoch_s') return Math.round(n * 1000);
+    if (fmt === 'epoch_ms' || fmt === 'auto') return Math.round(n);
+    throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `expected ISO timestamp string at line ${line}${columnName ? ` column ${columnName}` : ''}`, { ...where, value: String(raw) });
+  }
+  const s = String(raw).trim();
+  if (s === '') throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `missing timestamp at line ${line}${columnName ? ` column ${columnName}` : ''}`, where);
+  if (fmt === 'epoch_s' || fmt === 'epoch_ms') {
+    if (!/^[-+]?\d+(\.\d+)?$/.test(s)) {
+      throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `invalid numeric timestamp "${s}" at line ${line}${columnName ? ` column ${columnName}` : ''}`, { ...where, value: s });
+    }
+    const n = Number(s);
+    if (!Number.isFinite(n)) throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `invalid numeric timestamp "${s}" at line ${line}${columnName ? ` column ${columnName}` : ''}`, { ...where, value: s });
+    return fmt === 'epoch_s' ? Math.round(n * 1000) : Math.round(n);
+  }
+  // ISO / custom / auto
+  const isIsoLike = /^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(s);
+  if (fmt === 'iso' && !isIsoLike) {
+    throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `invalid ISO timestamp "${s}" at line ${line}${columnName ? ` column ${columnName}` : ''}`, { ...where, value: s });
+  }
+  let iso = s;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) iso = s + 'T00:00:00Z';
+  else if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(s)) {
+    iso = s.replace(' ', 'T') + 'Z';
+  } else if (/^\d{4}-\d{2}-\d{2}[ T]/.test(s) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(s)) {
+    iso = s.replace(' ', 'T') + 'Z';
+  }
+  const t = Date.parse(iso);
+  if (Number.isFinite(t)) return t;
+  if (fmt === 'iso' || fmt === 'custom') {
+    throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `invalid timestamp "${s}" at line ${line}${columnName ? ` column ${columnName}` : ''}`, { ...where, value: s });
+  }
+  // auto fallback: numeric
+  if (/^[-+]?\d+(\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (Number.isFinite(n)) {
+      return Math.abs(n) >= 1e12 ? Math.round(n) : (Math.abs(n) >= 1e9 ? Math.round(n * 1000) : Math.round(n));
+    }
+  }
+  throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `invalid timestamp "${s}" at line ${line}${columnName ? ` column ${columnName}` : ''}`, { ...where, value: s });
+}
+
+function parseDelimitedText(text, delimiter) {
+  // simple CSV/TSV parser with quotes
+  const rows = [];
+  let i = 0;
+  let field = '';
+  let row = [];
+  let inQuotes = false;
+  let line = 1;
+  let col = 1;
+  let quoteStartLine = 1;
+  let quoteStartCol = 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { field += '"'; i += 2; col += 2; continue; }
+        inQuotes = false; i++; col++; continue;
+      }
+      if (ch === '\n') { field += ch; i++; line++; col = 1; continue; }
+      if (ch === '\r') { field += ch; i++; if (text[i] === '\n') { field += '\n'; i++; } line++; col = 1; continue; }
+      field += ch; i++; col++; continue;
+    }
+    if (ch === '"') { inQuotes = true; quoteStartLine = line; quoteStartCol = col; i++; col++; continue; }
+    if (ch === delimiter) { row.push(field); field = ''; i++; col++; continue; }
+    if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      row.push(field); field = '';
+      // skip entirely empty trailing line
+      if (!(row.length === 1 && row[0] === '' && i >= text.length - 1)) rows.push(row);
+      row = []; i++; line++; col = 1; continue;
+    }
+    field += ch; i++; col++;
+  }
+  if (inQuotes) {
+    const err = new Error(`Unterminated quoted field at line ${quoteStartLine} column ${quoteStartCol}`);
+    err.line = quoteStartLine; err.column = quoteStartCol;
+    throw err;
+  }
+  // last field
+  if (field !== '' || row.length > 0) { row.push(field); rows.push(row); }
+  // remove a single trailing empty row
+  if (rows.length > 0) {
+    const last = rows[rows.length - 1];
+    if (last.length === 1 && last[0] === '' && rows.length > 1) rows.pop();
+  }
+  return rows;
+}
+
+function detectDelimiter(text) {
+  const first = (text.split(/\r?\n/).find(l => l.trim() !== '') || '');
+  const candidates = [',', '\t', ';'];
+  let best = ',';
+  let bestCount = -1;
+  for (const c of candidates) {
+    const count = first.split(c).length - 1;
+    if (count > bestCount) { bestCount = count; best = c; }
+  }
+  return best;
+}
+
+function isProbablyJson(text) {
+  const s = text.trim();
+  return s.startsWith('{') || s.startsWith('[');
+}
+
+function coerceCellValue(raw, missingMarkers) {
+  const markers = Array.isArray(missingMarkers) ? missingMarkers : [];
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') {
+    if (Number.isNaN(raw)) {
+      // IEEE NaN is a valid float64 distinct from null/missing. Preserve it.
+      // Use string sentinel 'NaN' to survive JSON cloning/transport used by the runtime.
+      return 'NaN';
+    }
+    if (!Number.isFinite(raw)) return null;
+    return raw;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (markers.includes(trimmed)) {
+      // Missing markers become null (validity 0), except explicit 'NaN' marker
+      // may become a valid NaN when configured.
+      if (trimmed === 'NaN') return 'NaN';
+      return null;
+    }
+    if (trimmed === '') return markers.includes('') ? null : '';
+    // Do not silently coerce: parse numbers only when the full string is numeric.
+    const n = Number(trimmed);
+    if (Number.isFinite(n) && /^[-+]?(?:\d+\.?\d*|\d*\.?\d+)(?:[eE][-+]?\d+)?$/.test(trimmed)) return n;
+    // 'NaN' literal when not configured as a marker: keep as string (no silent coercion).
+    if (trimmed === 'NaN' && !markers.includes('NaN')) return trimmed;
+    return raw;
+  }
+  if (typeof raw === 'boolean') return raw;
+  return raw;
+}
+
+function normalizeTableMarkers(table, missingMarkers) {
+  if (!table || !Array.isArray(table.columns)) return table;
+  return {
+    ...table,
+    row_count: table.row_count ?? table.columns[0]?.values?.length ?? 0,
+    columns: table.columns.map((col) => ({
+      ...col,
+      values: Array.isArray(col.values) ? col.values.map((v) => coerceCellValue(v, missingMarkers)) : [],
+    })),
+    metadata: table.metadata ? safeClone(table.metadata) : {},
+  };
+}
+
+function tableFromRowsObjects(headers, rows) {
+  const columns = headers.map((name) => ({ name, type: 'Any', values: [] }));
+  for (const row of rows) {
+    for (let i = 0; i < headers.length; i++) {
+      columns[i].values.push(row[i] !== undefined ? row[i] : null);
+    }
+  }
+  // infer types
+  for (const col of columns) {
+    let hasFloat = false, hasInt = false, hasStr = false, hasBool = false, hasOther = false;
+    for (const v of col.values) {
+      if (v === null || v === undefined || v === 'NaN') continue;
+      if (typeof v === 'boolean') { hasBool = true; continue; }
+      if (typeof v === 'number') { if (Number.isInteger(v)) hasInt = true; else hasFloat = true; continue; }
+      if (typeof v === 'string') { hasStr = true; continue; }
+      hasOther = true;
+    }
+    if (hasStr || hasOther || (hasBool && (hasInt || hasFloat))) col.type = 'Utf8';
+    else if (hasFloat) col.type = 'Float64';
+    else if (hasInt) col.type = 'Int64';
+    else if (hasBool) col.type = 'Boolean';
+    else col.type = 'Float64';
+  }
+  return { kind: 'Table', row_count: rows.length, columns, metadata: {} };
+}
+
+function asTable(value) {
+  if (!value) return null;
+  if (value.kind === 'Table' && Array.isArray(value.columns)) return value;
+  // Try to convert dataset/timeseries to a long-ish table for processing
+  if ((value.kind === 'Dataset' || value.kind === 'TimeSeriesSet') && Array.isArray(value.series)) {
+    // Long-form table. Preserve date_features (and extra per-series columns)
+    // so table-oriented nodes do not silently drop data.
+    const rows = [];
+    const extraNames = [];
+    const seenExtra = new Set();
+    const collectExtraName = (name) => {
+      if (!name || name === 'time' || name === 'series_id' || name === 'value') return;
+      if (seenExtra.has(name)) return;
+      seenExtra.add(name);
+      extraNames.push(name);
+    };
+    for (const s of value.series) {
+      if (s.date_features && typeof s.date_features === 'object' && !Array.isArray(s.date_features)) {
+        for (const name of Object.keys(s.date_features)) collectExtraName(name);
+      }
+      if (Array.isArray(s.columns)) {
+        for (const c of s.columns) collectExtraName(c?.name);
+      }
+    }
+    for (const s of value.series) {
+      const key = seriesKeyOf(s) || 'series=0';
+      const n = (s.timestamps_ms || []).length;
+      for (let i = 0; i < n; i++) {
+        const row = [s.timestamps_ms[i], key, s.values?.[i] ?? null];
+        for (const name of extraNames) {
+          let v = null;
+          if (s.date_features && Object.prototype.hasOwnProperty.call(s.date_features, name)) {
+            v = (s.date_features[name] || [])[i];
+          } else if (Array.isArray(s.columns)) {
+            const col = s.columns.find(c => c?.name === name);
+            v = col?.values?.[i];
+          }
+          row.push(v === undefined ? null : v);
+        }
+        rows.push(row);
+      }
+    }
+    return tableFromRowsObjects(['time', 'series_id', 'value', ...extraNames], rows);
+  }
+  return null;
+}
+
+function tableToSeriesSet(table, context, options = {}) {
+  // Convert a table with time/value/series columns into TimeSeriesSet payload.
+  // Respects explicit timeColumn/timeFormat when provided; otherwise uses safe heuristics.
+  const cols = table.columns || [];
+  const byName = new Map(cols.map(c => [c.name, c]));
+  const explicitTimeColumn = options.timeColumn ?? options.time_column ?? null;
+  const timeFormat = options.timeFormat ?? options.time_format ?? 'auto';
+  let timeCol = null;
+  if (explicitTimeColumn) {
+    timeCol = byName.get(explicitTimeColumn) || null;
+    if (!timeCol) {
+      throw nodeFailCode(context || { node: { id: 'input.table' } }, ERROR_TIME_COLUMN_MISSING, `time column "${explicitTimeColumn}" not found`, { column: explicitTimeColumn });
+    }
+  } else {
+    timeCol = byName.get('time') || byName.get('timestamp') || byName.get('timestamps_ms') || cols.find(c => c.type === 'Int64' && /time|date/i.test(c.name)) || null;
+  }
+  const seriesCol = byName.get('series_id') || byName.get('series') || byName.get('key');
+  const valueCol = byName.get('value') || cols.find(c => c.type === 'Float64' && c.name !== (timeCol||{}).name);
+  const n = table.row_count ?? (cols[0]?.values?.length ?? 0);
+  const extraCols = cols.filter(c => c !== timeCol && c !== seriesCol && c !== valueCol);
+  const groups = new Map();
+  for (let i = 0; i < n; i++) {
+    const key = seriesCol ? String(seriesCol.values[i] ?? 'series=0') : 'series=0';
+    if (!groups.has(key)) groups.set(key, { timestamps_ms: [], values: [], extras: new Map(extraCols.map(c => [c.name, []])) });
+    const g = groups.get(key);
+    let t;
+    if (timeCol) {
+      const rawT = timeCol.values[i];
+      try {
+        t = parseTimestampValue(rawT, timeFormat, context || { node: { id: 'input.table' } }, i + 2, timeCol.name);
+      } catch (e) {
+        if (e instanceof WorkflowError) throw e;
+        throw nodeFailCode(context || { node: { id: 'input.table' } }, ERROR_INVALID_TIMESTAMP, String(e?.message || e), { line: i + 2, column: timeCol.name });
+      }
+    } else {
+      t = i;
+    }
+    g.timestamps_ms.push(t);
+    const v = valueCol ? valueCol.values[i] : (cols.find(c => c !== timeCol && c !== seriesCol)?.values[i] ?? null);
+    g.values.push(v === undefined ? null : v);
+    for (const c of extraCols) {
+      if (!g.extras.has(c.name)) g.extras.set(c.name, []);
+      g.extras.get(c.name).push(c.values[i] === undefined ? null : c.values[i]);
+    }
+  }
+  const series = [];
+  for (const [key, g] of groups) {
+    const dateFeatures = Object.create(null);
+    for (const [name, vals] of g.extras.entries()) dateFeatures[name] = vals;
+    series.push({
+      metadata: { key: key.includes('=') ? key.split('|').map(p => { const idx=p.indexOf('='); return idx>=0?[p.slice(0,idx), p.slice(idx+1)]:['series',p]; }) : [['series', key]], unit: null, timezone: null, frequency: null, source_column: valueCol?.name ?? null, labels: {} },
+      timestamps_ms: g.timestamps_ms,
+      values: g.values,
+      ...(Object.keys(dateFeatures).length ? { date_features: dateFeatures } : {}),
+    });
+  }
+  return { kind: 'TimeSeriesSet', series };
+}
+
+function ensureSeriesSet(value, context) {
+  if (!value) throw nodeFailed(context, 'missing input data');
+  if ((value.kind === 'TimeSeriesSet' || value.kind === 'Dataset') && Array.isArray(value.series)) return value;
+  if (value.kind === 'Table') return tableToSeriesSet(value, context);
+  // maybe a raw table-like object
+  if (Array.isArray(value.columns)) return tableToSeriesSet({ kind: 'Table', ...value }, context);
+  throw nodeFailed(context, 'expected Table or TimeSeriesSet input');
+}
+
+function ensureTable(value, context) {
+  if (!value) throw nodeFailed(context, 'missing input data');
+  if (value.kind === 'Table' && Array.isArray(value.columns)) return value;
+  if ((value.kind === 'Dataset' || value.kind === 'TimeSeriesSet') && Array.isArray(value.series)) {
+    return asTable(value);
+  }
+  if (Array.isArray(value.columns)) return { kind: 'Table', row_count: value.row_count ?? value.columns[0]?.values?.length ?? 0, columns: value.columns, metadata: value.metadata ?? {} };
+  throw nodeFailed(context, 'expected Table or TimeSeriesSet input');
+}
+
+function cloneSeriesSet(payload) {
+  return JSON.parse(JSON.stringify(payload, (k, v) => {
+    if (typeof v === 'bigint') return Number(v);
+    if (typeof v === 'number' && Number.isNaN(v)) return 'NaN';
+    return v;
+  }));
+}
+
+function getSeriesValueColumns(seriesItem) {
+  // Our series shape has a single values array; treat "value" as the column name.
+  // For multi-column cases stored differently, fall back to ["value"].
+  if (Array.isArray(seriesItem.columns)) return seriesItem.columns.map(c => c.name);
+  return ['value'];
+}
+
+function collectAllSeriesValues(seriesItem) {
+  // returns array of {name, values[]} where values are aligned to timestamps
+  if (Array.isArray(seriesItem.columns)) return seriesItem.columns.map(c => ({ name: c.name, values: c.values.slice() }));
+  return [{ name: seriesItem?.metadata?.source_column || 'value', values: (seriesItem.values || []).slice() }];
+}
+
+function setSeriesValues(seriesItem, nameValues) {
+  if (Array.isArray(seriesItem.columns)) {
+    for (const nv of nameValues) {
+      const col = seriesItem.columns.find(c => c.name === nv.name);
+      if (col) col.values = nv.values; else seriesItem.columns.push({ name: nv.name, type: 'Float64', values: nv.values });
+    }
+    return;
+  }
+  // single value array
+  const main = nameValues.find(nv => nv.name === (seriesItem?.metadata?.source_column || 'value')) || nameValues[0];
+  if (main) seriesItem.values = main.values;
+}
+
+function inputTable(context) {
+  const source = resolveInput(context);
+  let text;
+  let mediaType = context.workflow?.raw_input?.media_type || '';
+  if (source instanceof Uint8Array) text = decodeUtf8(source);
+  else if (typeof source === 'string') text = source;
+  else if (source && typeof source === 'object') {
+    // Already-parsed JSON payload; normalize
+    if (Array.isArray(source)) {
+      // array of rows
+      try {
+        const rows = source;
+        if (rows.length === 0) return { data: { kind: 'Table', row_count: 0, columns: [], metadata: {} } };
+        const headerSet = new Set();
+        for (const r of rows) {
+          if (r && typeof r === 'object' && !Array.isArray(r)) {
+            for (const k of Object.keys(r)) headerSet.add(k);
+          }
+        }
+        const headers = [...headerSet];
+        const missingMarkers = context.params.missingMarkers ?? ['', 'NA', 'NaN', 'null'];
+        const outRows = rows.map(r => headers.map(h => (r && typeof r === 'object' && Object.prototype.hasOwnProperty.call(r, h)) ? coerceCellValue(r[h], missingMarkers) : null));
+        const table = tableFromRowsObjects(headers, outRows);
+        return { data: maybeSeriesFromTable(table, context.params || {}, context) };
+      } catch (e) {
+        if (e instanceof WorkflowError) throw e;
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, e.message);
+      }
+    }
+    if (source.kind === 'Table') {
+      const params = context.params || {};
+      const missingMarkers = params.missingMarkers ?? ['', 'NA', 'NaN', 'null'];
+      const normalized = normalizeTableMarkers(source, missingMarkers);
+      return { data: maybeSeriesFromTable(normalized, params, context) };
+    }
+    if (source.kind === 'TimeSeriesSet') {
+      return { data: source };
+    }
+    if (source.kind === 'Dataset') {
+      const ds = normalizeDatasetPayload(source, `inputs.${context.node.id}`);
+      return { data: { kind: 'TimeSeriesSet', series: ds.series } };
+    }
+    if (source.columns && Array.isArray(source.columns)) {
+      const params = context.params || {};
+      const missingMarkers = params.missingMarkers ?? ['', 'NA', 'NaN', 'null'];
+      const table = { kind: 'Table', row_count: source.row_count ?? source.columns[0]?.values?.length ?? 0, columns: source.columns, metadata: source.metadata ?? {} };
+      const normalized = normalizeTableMarkers(table, missingMarkers);
+      return { data: maybeSeriesFromTable(normalized, params, context) };
+    }
+    // try as dataset payload
+    try {
+      const ds = normalizeDatasetPayload(source, `inputs.${context.node.id}`);
+      // emit as TimeSeriesSet-like table? The contract says Table or TimeSeriesSet.
+      // Prefer TimeSeriesSet when series detected.
+      return { data: { kind: 'TimeSeriesSet', series: ds.series } };
+    } catch (e) {
+      // fallthrough
+    }
+    // generic object
+    text = JSON.stringify(source);
+    mediaType = 'application/json';
+  } else {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'unsupported input value type');
+  }
+
+  const params = context.params || {};
+  const format = params.format || 'auto';
+  const delimiterParam = params.delimiter ?? 'auto';
+  const hasHeader = params.hasHeader !== false;
+  const missingMarkers = params.missingMarkers ?? ['', 'NA', 'NaN', 'null'];
+  const timeColumn = params.timeColumn ?? null;
+  const timeFormat = params.timeFormat || 'auto';
+  const wideOrLong = params.wideOrLong || 'auto';
+
+  try {
+    let useFormat = format;
+    if (useFormat === 'auto') {
+      if (isProbablyJson(text) || /json/i.test(mediaType)) useFormat = 'json';
+      else if (/\t/.test((text.split(/\r?\n/)[0] || '')) || /tsv/i.test(mediaType)) useFormat = 'tsv';
+      else useFormat = 'csv';
+    }
+
+    if (useFormat === 'json') {
+      let parsed;
+      try {
+        parsed = parseJsonText(text);
+      } catch (e) {
+        const msg = e && e.message ? e.message : String(e);
+        // try to extract position from JSON.parse error
+        const m = msg.match(/(?:position|byte)\s+(\d+)/i);
+        let line; let column;
+        if (m) {
+          const pos = Number(m[1]);
+          const upto = text.slice(0, pos);
+          line = (upto.match(/\n/g) || []).length + 1;
+          column = pos - (upto.lastIndexOf('\n') + 1) + 1;
+        } else {
+          // fallback: try to locate by attempting JSON.parse and using v8 message snippet
+          const lineMatch = msg.match(/line\s+(\d+)\s+column\s+(\d+)/i);
+          if (lineMatch) { line = Number(lineMatch[1]); column = Number(lineMatch[2]); }
+        }
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, `Invalid JSON: ${msg}${line ? ` at line ${line} column ${column}` : ''}`, { line, column });
+      }
+      if (Array.isArray(parsed)) {
+        if (parsed.length === 0) return { data: { kind: 'Table', row_count: 0, columns: [], metadata: {} } };
+        const first = parsed[0];
+        if (first === null || typeof first !== 'object' || Array.isArray(first)) {
+          throw nodeFailCode(context, ERROR_INPUT_PARSE, 'JSON array input must contain row objects', { line: 1, column: 1 });
+        }
+        const headerSet = new Set();
+        for (const r of parsed) {
+          if (r && typeof r === 'object' && !Array.isArray(r)) {
+            for (const k of Object.keys(r)) headerSet.add(k);
+          }
+        }
+        const headers = [...headerSet];
+        const outRows = parsed.map((r, idx) => {
+          if (r === null || typeof r !== 'object' || Array.isArray(r)) {
+            throw nodeFailCode(context, ERROR_INPUT_PARSE, `JSON row ${idx + 1} must be an object`, { line: idx + 1, column: 1 });
+          }
+          return headers.map(h => Object.prototype.hasOwnProperty.call(r, h) ? coerceCellValue(r[h], missingMarkers) : null);
+        });
+        const table = tableFromRowsObjects(headers, outRows);
+        return { data: maybeSeriesFromTable(table, params, context) };
+      }
+      if (parsed && typeof parsed === 'object') {
+        if (parsed.kind === 'Dataset' || parsed.kind === 'TimeSeriesSet' || Array.isArray(parsed.series)) {
+          const ds = normalizeDatasetPayload(parsed, `inputs.${context.node.id}`);
+          return { data: { kind: 'TimeSeriesSet', series: ds.series } };
+        }
+        if (Array.isArray(parsed.columns)) {
+          const params = context.params || {};
+          const missingMarkers = params.missingMarkers ?? ['', 'NA', 'NaN', 'null'];
+          const table = { kind: 'Table', row_count: parsed.row_count ?? parsed.columns[0]?.values?.length ?? 0, columns: parsed.columns, metadata: safeClone(parsed.metadata ?? {}) };
+          const normalized = normalizeTableMarkers(table, missingMarkers);
+          return { data: maybeSeriesFromTable(normalized, params, context) };
+        }
+      }
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, 'JSON input must be an array of objects or a dataset payload', { line: 1, column: 1 });
+    }
+
+    let delim = delimiterParam;
+    if (delim === 'auto') delim = useFormat === 'tsv' ? '\t' : detectDelimiter(text);
+    if (delim === '\\t') delim = '\t';
+    let rows;
+    try {
+      rows = parseDelimitedText(text, delim);
+    } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
+      // parseDelimitedText may throw with line info
+      const m = msg.match(/line\s+(\d+)/i);
+      const cm = msg.match(/column\s+(\d+)/i);
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, msg, { line: m ? Number(m[1]) : undefined, column: cm ? Number(cm[1]) : undefined });
+    }
+    if (rows.length === 0) return { data: { kind: 'Table', row_count: 0, columns: [], metadata: {} } };
+
+    let headers;
+    let dataRows;
+    if (hasHeader) {
+      headers = rows[0].map(h => String(h).trim());
+      dataRows = rows.slice(1);
+    } else {
+      const ncols = rows[0].length;
+      headers = Array.from({ length: ncols }, (_, i) => `col_${i + 1}`);
+      dataRows = rows;
+    }
+    // validate column count - report line/column on mismatch
+    for (let r = 0; r < dataRows.length; r++) {
+      if (dataRows[r].length !== headers.length) {
+        const line = hasHeader ? r + 2 : r + 1;
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, `Column count mismatch at line ${line}: expected ${headers.length} columns, got ${dataRows[r].length}`, { line, column: 1, expected: headers.length, got: dataRows[r].length });
+      }
+    }
+    const outRows = dataRows.map((row) => row.map((cell) => coerceCellValue(cell, missingMarkers)));
+    const table = tableFromRowsObjects(headers, outRows);
+    return { data: maybeSeriesFromTable(table, params, context) };
+  } catch (e) {
+    if (e instanceof WorkflowError) throw e;
+    const msg = e && e.message ? e.message : String(e);
+    const m = msg.match(/line\s+(\d+)/i);
+    const cm = msg.match(/column\s+(\d+)/i);
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, msg, { line: m ? Number(m[1]) : undefined, column: cm ? Number(cm[1]) : undefined, cause: msg });
+  }
+}
+
+function maybeSeriesFromTable(table, params, context) {
+  const timeColumn = params.timeColumn;
+  const wideOrLong = params.wideOrLong || 'auto';
+  const cols = table.columns || [];
+  if (!timeColumn) {
+    // no time column: return table as-is
+    return table;
+  }
+  const timeCol = cols.find(c => c.name === timeColumn);
+  if (!timeCol) {
+    // if explicitly set, error
+    throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${timeColumn}" not found`, { column: timeColumn });
+  }
+  const timeFormat = params.timeFormat || 'auto';
+  const seriesKeyColumns = Array.isArray(params.seriesKeyColumns) ? params.seriesKeyColumns : [];
+  const valueColumns = Array.isArray(params.valueColumns) ? params.valueColumns : [];
+  const n = table.row_count ?? cols[0]?.values?.length ?? 0;
+
+  const nonKeyNonTimeCols = cols.filter(c => c.name !== timeColumn && !seriesKeyColumns.includes(c.name)).map(c => c.name);
+  if (wideOrLong === 'long' && seriesKeyColumns.length === 0) {
+    throw nodeFailCode(context, ERROR_SERIES_KEY_MISSING, 'seriesKeyColumns is required for long layout', { seriesKeyColumns });
+  }
+  const isLong = wideOrLong === 'long' || (wideOrLong === 'auto' && seriesKeyColumns.length > 0 && nonKeyNonTimeCols.length > 0);
+  if (isLong) {
+    // long format: seriesKeyColumns + timeColumn + value column(s)
+    const keyCols = seriesKeyColumns.map(name => cols.find(c => c.name === name)).filter(Boolean);
+    if (seriesKeyColumns.length > 0 && keyCols.length !== seriesKeyColumns.length) {
+      const missing = seriesKeyColumns.find(name => !cols.find(c => c.name === name));
+      throw nodeFailCode(context, ERROR_SERIES_KEY_MISSING, `series key column "${missing}" not found`, { column: missing });
+    }
+    const valCols = (valueColumns.length > 0 ? valueColumns : cols.filter(c => c.name !== timeColumn && !seriesKeyColumns.includes(c.name)).map(c => c.name));
+    const valueColObjs = valCols.map(name => cols.find(c => c.name === name)).filter(Boolean);
+    const extraCols = cols.filter(c => c.name !== timeColumn && !seriesKeyColumns.includes(c.name) && !valCols.includes(c.name));
+    const groups = new Map();
+    for (let i = 0; i < n; i++) {
+      let t;
+      try { t = parseTimestampValue(timeCol.values[i], timeFormat, context, i + 2, timeColumn); }
+      catch (e) { throw e; }
+      const keyParts = keyCols.length > 0 ? keyCols.map(c => [c.name, String(c.values[i] ?? '')]) : [['series', 'series_0']];
+      const keyText = keyParts.map(([k,v]) => `${k}=${v}`).join('|');
+      for (const vc of valueColObjs) {
+        const gkey = keyText + '||' + vc.name;
+        if (!groups.has(gkey)) groups.set(gkey, { keyParts, valueName: vc.name, timestamps_ms: [], values: [], extras: new Map(extraCols.map(c => [c.name, []])) });
+        const g = groups.get(gkey);
+        g.timestamps_ms.push(t);
+        const v = vc.values[i];
+        // Values were already normalized by coerceCellValue() using missingMarkers.
+        // Do not re-coerce empty strings here (would silently override marker config).
+        g.values.push(v === undefined ? null : v);
+        for (const c of extraCols) {
+          if (!g.extras.has(c.name)) g.extras.set(c.name, []);
+          g.extras.get(c.name).push(c.values[i] === undefined ? null : c.values[i]);
+        }
+      }
+    }
+    const series = [];
+    for (const g of groups.values()) {
+      const dateFeatures = Object.create(null);
+      for (const [name, vals] of g.extras.entries()) dateFeatures[name] = vals;
+      series.push({
+        metadata: { key: g.keyParts, unit: null, timezone: params.timezone || 'UTC', frequency: null, source_column: g.valueName, labels: {} },
+        timestamps_ms: g.timestamps_ms,
+        values: g.values,
+        ...(Object.keys(dateFeatures).length ? { date_features: dateFeatures } : {}),
+      });
+    }
+    return { kind: 'TimeSeriesSet', series };
+  }
+
+  // wide format: time column + one or more value columns
+  const valCols = (valueColumns.length > 0 ? valueColumns : cols.filter(c => c.name !== timeColumn && !seriesKeyColumns.includes(c.name)).map(c => c.name));
+  const extraCols = cols.filter(c => c.name !== timeColumn && !seriesKeyColumns.includes(c.name) && !valCols.includes(c.name));
+  const series = [];
+  for (const name of valCols) {
+    const vc = cols.find(c => c.name === name);
+    if (!vc) continue;
+    const timestamps_ms = [];
+    const values = [];
+    const extras = new Map(extraCols.map(c => [c.name, []]));
+    for (let i = 0; i < n; i++) {
+      let t;
+      try { t = parseTimestampValue(timeCol.values[i], timeFormat, context, i + 2, timeColumn); }
+      catch (e) { throw e; }
+      timestamps_ms.push(t);
+      const v = vc.values[i];
+      // Values were already normalized by coerceCellValue() using missingMarkers.
+      values.push(v === undefined ? null : v);
+      for (const c of extraCols) {
+        if (!extras.has(c.name)) extras.set(c.name, []);
+        extras.get(c.name).push(c.values[i] === undefined ? null : c.values[i]);
+      }
+    }
+    const dateFeatures = Object.create(null);
+    for (const [k, vals] of extras.entries()) dateFeatures[k] = vals;
+    series.push({
+      metadata: { key: [['series', name]], unit: null, timezone: params.timezone || 'UTC', frequency: null, source_column: name, labels: {} },
+      timestamps_ms,
+      values,
+      ...(Object.keys(dateFeatures).length ? { date_features: dateFeatures } : {}),
+    });
+  }
+  if (series.length === 0) {
+    // no value columns; return table
+    return table;
+  }
+  return { kind: 'TimeSeriesSet', series };
+}
+
+function addCalendarMonths(date, months) {
+  const y = date.getUTCFullYear();
+  const m = date.getUTCMonth();
+  const d = date.getUTCDate();
+  const h = date.getUTCHours();
+  const mi = date.getUTCMinutes();
+  const s = date.getUTCSeconds();
+  const ms = date.getUTCMilliseconds();
+  const targetMonthIndex = m + months;
+  const ty = y + Math.floor(targetMonthIndex / 12);
+  const tm = ((targetMonthIndex % 12) + 12) % 12;
+  const lastDay = new Date(Date.UTC(ty, tm + 1, 0)).getUTCDate();
+  const td = Math.min(d, lastDay);
+  return new Date(Date.UTC(ty, tm, td, h, mi, s, ms));
+}
+
+function addCalendarStep(ms, calendarRule, stepCount) {
+  const base = new Date(ms);
+  switch (calendarRule) {
+    case 'hourly': return ms + stepCount * 3600000;
+    case 'daily': return ms + stepCount * 86400000;
+    case 'weekly': return ms + stepCount * 604800000;
+    case 'monthly': return addCalendarMonths(base, stepCount).getTime();
+    case 'quarterly': return addCalendarMonths(base, stepCount * 3).getTime();
+    case 'yearly': return addCalendarMonths(base, stepCount * 12).getTime();
+    default: return null;
+  }
+}
+
+function getZonedParts(ms, timezone) {
+  const tz = timezone || 'UTC';
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+      hourCycle: 'h23', weekday: 'short',
+    });
+    const parts = fmt.formatToParts(new Date(ms));
+    const out = {};
+    for (const p of parts) out[p.type] = p.value;
+    const year = Number(out.year);
+    const month = Number(out.month);
+    const day = Number(out.day);
+    const hour = Number(out.hour);
+    const minute = Number(out.minute);
+    const second = Number(out.second);
+    const wd = out.weekday || '';
+    const dayOfWeekMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+    const dayOfWeek = dayOfWeekMap[wd] ?? new Date(ms).getUTCDay();
+    return { year, month, day, hour, minute, second, dayOfWeek };
+  } catch {
+    const d = new Date(ms);
+    return {
+      year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(),
+      hour: d.getUTCHours(), minute: d.getUTCMinutes(), second: d.getUTCSeconds(),
+      dayOfWeek: d.getUTCDay(),
+    };
+  }
+}
+
+function isoWeekNumber(year, month, day) {
+  const tmp = new Date(Date.UTC(year, month - 1, day));
+  const dayNum = tmp.getUTCDay() || 7;
+  tmp.setUTCDate(tmp.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(tmp.getUTCFullYear(), 0, 1));
+  return Math.ceil((((tmp - yearStart) / 86400000) + 1) / 7);
+}
+
+function dayOfYearFromYmd(year, month, day) {
+  const startOfYear = Date.UTC(year, 0, 1);
+  return Math.floor((Date.UTC(year, month - 1, day) - startOfYear) / 86400000) + 1;
+}
+
+function addDates(context) {
+  const rawInput = context.inputs.data;
+  const params = context.params || {};
+  const parseMode = params.parseMode || 'parse';
+  let input;
+  if (rawInput && rawInput.kind === 'Table') {
+    const timeColumn = params.timeColumn ?? params.time_column ?? undefined;
+    if (parseMode === 'synthesize') {
+      // Synthesize mode: build a series set preserving raw timestamps (if present)
+      // and value columns; invalid/missing timestamps are handled by synthesize.
+      const table = rawInput;
+      const cols = table.columns || [];
+      const byName = new Map(cols.map(c => [c.name, c]));
+      const n = table.row_count ?? (cols[0]?.values?.length ?? 0);
+      if (timeColumn && !byName.has(timeColumn)) {
+        throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${timeColumn}" not found`, { column: timeColumn });
+      }
+      const timeCol = timeColumn
+        ? byName.get(timeColumn)
+        : (byName.get('time') || byName.get('timestamp') || byName.get('timestamps_ms') || cols.find(c => c.type === 'Int64' && /time|date/i.test(c.name)));
+      const seriesCol = byName.get('series_id') || byName.get('series') || byName.get('key');
+      const valueCols = (Array.isArray(params.valueColumns) && params.valueColumns.length > 0)
+        ? params.valueColumns.map(name => byName.get(name)).filter(Boolean)
+        : cols.filter(c => c !== timeCol && c !== seriesCol);
+      const groups = new Map();
+      for (let i = 0; i < n; i++) {
+        const key = seriesCol ? String(seriesCol.values[i] ?? 'series=0') : 'series=0';
+        for (const vc of (valueCols.length ? valueCols : [null])) {
+          const gkey = key + '||' + (vc ? vc.name : 'value');
+          if (!groups.has(gkey)) groups.set(gkey, { key, valueName: vc?.name ?? 'value', timestamps_ms: [], values: [] });
+          const g = groups.get(gkey);
+          const t = timeCol ? timeCol.values[i] : i;
+          g.timestamps_ms.push(t === undefined ? null : t);
+          g.values.push(vc ? (vc.values[i] === undefined ? null : vc.values[i]) : null);
+        }
+      }
+      input = {
+        kind: 'TimeSeriesSet',
+        series: Array.from(groups.values()).map(g => ({
+          metadata: { key: g.key.includes('=') ? g.key.split('|').map(p => { const idx=p.indexOf('='); return idx>=0?[p.slice(0,idx), p.slice(idx+1)]:['series',p]; }) : [['series', g.key]], unit: null, timezone: params.timezone || 'UTC', frequency: null, source_column: g.valueName, labels: {} },
+          timestamps_ms: g.timestamps_ms,
+          values: g.values,
+        })),
+      };
+      input = ensureSeriesSet(input, context);
+    } else {
+      input = maybeSeriesFromTable(rawInput, { ...params, timeColumn, timeFormat: params.timeFormat ?? params.time_format ?? 'auto' }, context);
+      if (input && input.kind === 'Table') {
+        const tc = timeColumn;
+        if (tc) throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${tc}" not found`, { column: tc });
+        throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, 'timeColumn is required when adding dates to a table without detected timestamps', { column: 'timeColumn' });
+      }
+      input = ensureSeriesSet(input, context);
+    }
+  } else {
+    input = ensureSeriesSet(rawInput, context);
+  }
+  const timeColumn = params.timeColumn ?? 'time';
+  const timeFormat = params.timeFormat || 'auto';
+  if (parseMode !== 'parse' && parseMode !== 'synthesize') {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported parseMode "${parseMode}"`, { parseMode });
+  }
+  const timezone = params.timezone || 'UTC';
+  try { new Intl.DateTimeFormat('en-US', { timeZone: timezone }); } catch (e) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, `invalid timezone "${timezone}"`, { timezone });
+  }
+  const features = Array.isArray(params.features) ? params.features : ['year','month','week','day','hour','minute','second','dayOfWeek','dayOfYear','isWeekend','isBusinessDay','fourier','holiday'];
+  const fourierPeriodsRaw = params.fourierPeriods ?? [];
+  if (!Array.isArray(fourierPeriodsRaw)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'fourierPeriods must be an array of positive numbers', { fourierPeriods: fourierPeriodsRaw });
+  }
+  if (fourierPeriodsRaw.length > 64) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'fourierPeriods has too many entries (max 64)', { count: fourierPeriodsRaw.length });
+  }
+  const fourierPeriods = fourierPeriodsRaw.map((p) => {
+    const n = Number(p);
+    if (!Number.isFinite(n) || n <= 0 || n > 1e6) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, 'fourierPeriods entries must be finite numbers > 0 and <= 1000000', { period: p });
+    }
+    return n;
+  });
+  const fourierOrderRaw = params.fourierOrder ?? 2;
+  const fourierOrder = Number(fourierOrderRaw);
+  if (!Number.isInteger(fourierOrder) || fourierOrder < 0 || fourierOrder > 64) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'fourierOrder must be an integer between 0 and 64', { fourierOrder: fourierOrderRaw });
+  }
+  const holidayRegion = params.holidayRegion || null;
+  const fixedStepMs = params.fixedStepMs;
+  const calendarRule = params.calendarRule || null;
+  const frequency = params.frequency || 'auto';
+
+  const outSeries = [];
+  for (const item of (input.series || [])) {
+    const ts = (item.timestamps_ms || []).slice();
+    if (ts.length === 0) {
+      outSeries.push({ ...item, timestamps_ms: [], values: (item.values || []).slice(), date_features: {} });
+      continue;
+    }
+
+    // Parse timestamps (respect timeColumn/timeFormat). For TimeSeriesSet the timestamps are already canonical
+    // but we still validate/parse when strings are present.
+    let times;
+    if (parseMode === 'synthesize') {
+      // Synthesize a grid for present rows only (no future horizon rows).
+      // Missing/invalid existing timestamps do not block synthesis.
+      const tryParse = (v, i) => {
+        try {
+          if (v === null || v === undefined || v === '') return null;
+          if (typeof v === 'number' && Number.isFinite(v)) return Math.round(v);
+          if (typeof v === 'bigint') return Number(v);
+          return parseTimestampValue(v, timeFormat || 'auto', context, i + 1, timeColumn);
+        } catch {
+          return null;
+        }
+      };
+      if (fixedStepMs !== undefined && fixedStepMs !== null) {
+        const fsn = Number(fixedStepMs);
+        if (!Number.isFinite(fsn) || fsn <= 0) {
+          throw nodeFailCode(context, ERROR_INPUT_PARSE, 'fixedStepMs must be a positive number', { fixedStepMs });
+        }
+      }
+      let step = (typeof fixedStepMs === 'number' && Number.isFinite(fixedStepMs) && fixedStepMs > 0) ? fixedStepMs : null;
+      const rule = calendarRule || null;
+      if (rule && !['hourly','daily','weekly','monthly','quarterly','yearly'].includes(rule)) {
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported calendarRule "${rule}"`, { calendarRule: rule });
+      }
+      const useCalendar = (frequency === 'calendar') || (frequency === 'auto' && !!rule && (rule === 'monthly' || rule === 'quarterly' || rule === 'yearly'));
+      if (!step && rule && !useCalendar) {
+        const ruleMs = { hourly: 3600000, daily: 86400000, weekly: 604800000 };
+        if (ruleMs[rule]) step = ruleMs[rule];
+      }
+      const parsedAnchors = ts.map((v, i) => tryParse(v, i)).filter((v) => typeof v === 'number' && Number.isFinite(v));
+      if (!step && !useCalendar) {
+        if (frequency === 'fixed' && !(typeof fixedStepMs === 'number' && fixedStepMs > 0)) {
+          throw nodeFailCode(context, ERROR_INPUT_PARSE, 'fixedStepMs is required when frequency is fixed', { frequency });
+        }
+        // infer from existing numeric timestamps when possible
+        if (parsedAnchors.length > 1) {
+          const diffs = [];
+          for (let i = 1; i < parsedAnchors.length; i++) {
+            const d = Number(parsedAnchors[i]) - Number(parsedAnchors[i - 1]);
+            if (Number.isFinite(d) && d > 0) diffs.push(d);
+          }
+          diffs.sort((a,b)=>a-b);
+          step = diffs.length ? diffs[Math.floor(diffs.length / 2)] : 86400000;
+        } else {
+          step = 86400000;
+        }
+      }
+      let start = parsedAnchors.length > 0 ? Number(parsedAnchors[0]) : 0;
+      if (!Number.isFinite(start)) start = 0;
+      if (useCalendar && rule) {
+        times = ts.map((_, i) => {
+          const t = addCalendarStep(start, rule, i);
+          if (t === null) throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported calendarRule "${rule}"`, { calendarRule: rule });
+          return t;
+        });
+      } else {
+        times = ts.map((_, i) => start + i * step);
+      }
+    } else {
+      // If we converted from a Table, timestamps are already canonical ms.
+      const timestampsAreCanonical = !!(rawInput && rawInput.kind === 'Table');
+      times = ts.map((v, i) => {
+        if (v === null || v === undefined || v === '') {
+          throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `missing timestamp at row ${i + 1} column ${timeColumn}`, { line: i + 1, column: timeColumn });
+        }
+        if (timestampsAreCanonical && typeof v === 'number' && Number.isFinite(v)) return Math.round(v);
+        if (timestampsAreCanonical && typeof v === 'bigint') return Number(v);
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          // if parseMode parse and format is epoch_s/ms follow parseTimestampValue semantics
+          return parseTimestampValue(v, timeFormat, context, i + 1, timeColumn);
+        }
+        if (typeof v === 'bigint') return parseTimestampValue(v, timeFormat, context, i + 1, timeColumn);
+        return parseTimestampValue(v, timeFormat, context, i + 1, timeColumn);
+      });
+    }
+
+    const values = (item.values || []).slice();
+    const dateFeatures = Object.create(null);
+    const want = new Set(features);
+    const n = times.length;
+    const get = (name) => { if (!dateFeatures[name]) dateFeatures[name] = new Array(n).fill(null); return dateFeatures[name]; };
+
+    for (let i = 0; i < n; i++) {
+      const ms = Number(times[i]);
+      if (!Number.isFinite(ms)) continue;
+      const p = getZonedParts(ms, timezone);
+      const year = p.year;
+      const month = p.month;
+      const day = p.day;
+      const hour = p.hour;
+      const minute = p.minute;
+      const second = p.second;
+      const dayOfWeek = p.dayOfWeek;
+      const dayOfYear = dayOfYearFromYmd(year, month, day);
+      const isWeekend = (dayOfWeek === 0 || dayOfWeek === 6) ? 1 : 0;
+      const week = isoWeekNumber(year, month, day);
+
+      if (want.has('year')) get('date_year')[i] = year;
+      if (want.has('month')) get('date_month')[i] = month;
+      if (want.has('week')) get('date_week')[i] = week;
+      if (want.has('day')) get('date_day')[i] = day;
+      if (want.has('hour')) get('date_hour')[i] = hour;
+      if (want.has('minute')) get('date_minute')[i] = minute;
+      if (want.has('second')) get('date_second')[i] = second;
+      if (want.has('dayOfWeek')) get('date_day_of_week')[i] = dayOfWeek;
+      if (want.has('dayOfYear')) get('date_day_of_year')[i] = dayOfYear;
+      if (want.has('isWeekend')) get('date_is_weekend')[i] = isWeekend;
+
+      if (want.has('fourier')) {
+        for (const period of fourierPeriods) {
+          const pnum = Number(period);
+          if (!Number.isFinite(pnum) || pnum <= 0) continue;
+          for (let k = 1; k <= fourierOrder; k++) {
+            const angle = 2 * Math.PI * k * (i / pnum);
+            get(`date_fourier_${pnum}_${k}_sin`)[i] = Math.sin(angle);
+            get(`date_fourier_${pnum}_${k}_cos`)[i] = Math.cos(angle);
+          }
+        }
+      }
+
+      {
+        const region = holidayRegion || 'US';
+        const key = `${month}-${day}`;
+        const us = new Set(['1-1','7-4','12-25','12-31','11-11','6-19','2-14','1-19','5-25','9-7','11-26']);
+        const uk = new Set(['1-1','12-25','12-26']);
+        const set = region.toUpperCase() === 'UK' ? uk : us;
+        const isHoliday = set.has(key) ? 1 : 0;
+        if (want.has('holiday')) get(`date_holiday_${region}`)[i] = isHoliday;
+        if (want.has('isBusinessDay')) get('date_is_business_day')[i] = (isWeekend || isHoliday) ? 0 : 1;
+      }
+    }
+
+    outSeries.push({
+      ...item,
+      metadata: { ...(item.metadata || {}), timezone },
+      timestamps_ms: times,
+      values,
+      date_features: dateFeatures,
+    });
+  }
+
+  return { data: { kind: 'TimeSeriesSet', series: outSeries } };
+}
+
+function isMissingSentinel(v) {
+  return v === null || v === undefined;
+}
+function isNaNSentinel(v) {
+  return v === 'NaN' || (typeof v === 'number' && Number.isNaN(v));
+}
+function isBadValue(v) {
+  return isMissingSentinel(v) || isNaNSentinel(v);
+}
+function badKind(v) {
+  if (isNaNSentinel(v)) return 'nan';
+  if (isMissingSentinel(v)) return 'missing';
+  return null;
+}
+
+function parseMaxGapMs(maxGap) {
+  if (maxGap === null || maxGap === undefined) return null;
+  if (typeof maxGap === 'number') {
+    if (!Number.isFinite(maxGap) || maxGap < 0) return { error: 'maxGap must be a non-negative number' };
+    return { rows: maxGap, ms: null };
+  }
+  if (typeof maxGap === 'string') {
+    const s = maxGap.trim();
+    if (s === '') return null;
+    const m = s.match(/^(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|rows?)$/i);
+    if (m) {
+      const n = Number(m[1]);
+      const u = m[2].toLowerCase();
+      if (!Number.isFinite(n) || n < 0) return { error: 'maxGap must be non-negative' };
+      if (u === 'row' || u === 'rows') return { rows: n, ms: null };
+      const mult = { ms:1, s:1000, sec:1000, secs:1000, second:1000, seconds:1000, m:60000, min:60000, mins:60000, minute:60000, minutes:60000, h:3600000, hr:3600000, hrs:3600000, hour:3600000, hours:3600000, d:86400000, day:86400000, days:86400000 }[u];
+      return { rows: null, ms: n * mult };
+    }
+    if (/^\d+(\.\d+)?$/.test(s)) {
+      const n = Number(s); if (n < 0) return { error: 'maxGap must be non-negative' }; return { rows: n, ms: null };
+    }
+    return { error: `invalid maxGap "${maxGap}"` };
+  }
+  return { error: 'maxGap must be a number or duration string' };
+}
+
+function removeNans(context) {
+  const input = ensureSeriesSet(context.inputs.data, context);
+  const params = context.params || {};
+  const policy = params.policy ?? 'linear';
+  const allowedPolicies = new Set(['linear','dropRows','dropSeries','ffill','bfill','nearest','zero','mean','error']);
+  if (!allowedPolicies.has(policy)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported remove_nans policy "${policy}"`, { policy });
+  }
+  const reportCounts = params.reportCounts !== false;
+  const maxGapSpec = parseMaxGapMs(params.maxGap ?? null);
+  if (maxGapSpec && maxGapSpec.error) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, maxGapSpec.error, { maxGap: params.maxGap });
+  }
+  const maxGapRows = maxGapSpec ? maxGapSpec.rows : null;
+  const maxGapMs = maxGapSpec ? maxGapSpec.ms : null;
+  const columnsSel = params.columns ?? 'all-value';
+  if (columnsSel !== 'all-value' && !(Array.isArray(columnsSel) && columnsSel.every((c) => typeof c === 'string' && c.length > 0))) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'columns must be "all-value" or an array of non-empty strings', { columns: columnsSel });
+  }
+  const perSeries = params.perSeries !== false; // accepted; per-series is the natural unit
+  void perSeries;
+
+  const out = cloneSeriesSet(input);
+  let affectedCount = 0, droppedRowCount = 0, droppedSeriesCount = 0, filledCount = 0;
+  let missingCount = 0, nanCount = 0;
+  const warnings = [];
+
+  const shouldCleanColumn = (name, isValueColumn) => {
+    if (columnsSel === 'all-value' || columnsSel === null || columnsSel === undefined) return isValueColumn;
+    if (Array.isArray(columnsSel)) return columnsSel.includes(name);
+    if (typeof columnsSel === 'string') return columnsSel === name || (columnsSel === 'all-value' && isValueColumn);
+    return isValueColumn;
+  };
+
+  const keptSeries = [];
+  for (const item of (out.series || [])) {
+    const n = (item.values || []).length;
+    const vals = (item.values || []).slice();
+    const times = (item.timestamps_ms || []).slice();
+    const valueName = item?.metadata?.source_column || 'value';
+    const cleanValue = shouldCleanColumn(valueName, true);
+
+    const featureNames = (item.date_features && typeof item.date_features === 'object') ? Object.keys(item.date_features) : [];
+    const cleanFeatureNames = featureNames.filter(name => shouldCleanColumn(name, false));
+
+    // Collect selected columns to clean (value + selected date_features).
+    const selectedCols = [];
+    if (cleanValue) selectedCols.push({ name: valueName, isValue: true, get: () => vals, set: (arr) => { item.values = arr; } });
+    for (const fname of cleanFeatureNames) {
+      selectedCols.push({
+        name: fname,
+        isValue: false,
+        get: () => (item.date_features[fname] || []).slice(),
+        set: (arr) => { if (!item.date_features) item.date_features = {}; item.date_features[fname] = arr; },
+      });
+    }
+
+    // Count bads and build row-union mask across all selected columns.
+    // affectedCount is row-based (unique rows with any bad value in selected columns)
+    // to avoid double-counting when multiple selected columns are bad on the same row.
+    const rowBad = new Array(n).fill(false);
+    const rowHasMissing = new Array(n).fill(false);
+    const rowHasNan = new Array(n).fill(false);
+    let seriesBadRowCount = 0;
+    let seriesBadCellCount = 0;
+    let seriesMissingCount = 0;
+    let seriesNanCount = 0;
+    for (const col of selectedCols) {
+      const arr = col.get();
+      for (let i = 0; i < n; i++) {
+        const v = arr[i];
+        if (!isBadValue(v)) continue;
+        const k = badKind(v);
+        if (k === 'nan') {
+          if (!rowHasNan[i]) { rowHasNan[i] = true; nanCount++; seriesNanCount++; }
+        } else {
+          if (!rowHasMissing[i]) { rowHasMissing[i] = true; missingCount++; seriesMissingCount++; }
+        }
+        seriesBadCellCount++;
+        if (!rowBad[i]) { rowBad[i] = true; seriesBadRowCount++; }
+      }
+    }
+
+    if (seriesBadRowCount === 0) { keptSeries.push(item); continue; }
+    affectedCount += seriesBadRowCount;
+
+    if (policy === 'error') {
+      throw nodeFailCode(context, ERROR_NAN_POLICY, `found ${seriesBadCellCount} missing/NaN values`, { count: seriesBadCellCount, affectedCount: seriesBadRowCount, missingCount: seriesMissingCount, nanCount: seriesNanCount });
+    }
+    if (policy === 'dropSeries') {
+      droppedSeriesCount += 1;
+      droppedRowCount += n;
+      continue;
+    }
+    if (policy === 'dropRows') {
+      const nv = []; const nt = [];
+      const newFeatures = Object.create(null);
+      for (const fname of featureNames) newFeatures[fname] = [];
+      let newValue = [];
+      for (let i = 0; i < n; i++) {
+        if (rowBad[i]) { droppedRowCount++; continue; }
+        newValue.push((item.values || [])[i]);
+        nt.push(times[i]);
+        for (const fname of featureNames) newFeatures[fname].push((item.date_features[fname] || [])[i]);
+      }
+      item.values = newValue;
+      item.timestamps_ms = nt;
+      if (featureNames.length) item.date_features = newFeatures;
+      keptSeries.push(item);
+      continue;
+    }
+
+    const numericOf = (v) => (typeof v === 'number' ? v : (typeof v === 'bigint' ? Number(v) : (v === 'NaN' ? NaN : Number(v))));
+    const isGoodNumeric = (v) => !isBadValue(v) && Number.isFinite(numericOf(v));
+
+    const fillColumn = (sourceArr) => {
+      const filledArr = sourceArr.slice();
+      const canFillGapAt = (i) => {
+        if (maxGapRows === null && maxGapMs === null) return true;
+        let gapStart = i; while (gapStart > 0 && isBadValue(sourceArr[gapStart - 1])) gapStart--;
+        let gapEnd = i; while (gapEnd < n - 1 && isBadValue(sourceArr[gapEnd + 1])) gapEnd++;
+        if (maxGapRows !== null) {
+          const gapSizeRows = gapEnd - gapStart + 1;
+          if (gapSizeRows > maxGapRows) return false;
+        }
+        if (maxGapMs !== null) {
+          const left = gapStart - 1;
+          const right = gapEnd + 1;
+          if (left >= 0 && right < n) {
+            const gapMs = Number(times[right]) - Number(times[left]);
+            if (Number.isFinite(gapMs) && gapMs > maxGapMs) return false;
+          } else {
+            const leftT = left >= 0 ? Number(times[left]) : null;
+            const rightT = right < n ? Number(times[right]) : null;
+            const tBad = Number(times[i]);
+            if (leftT !== null && Number.isFinite(tBad) && Math.abs(tBad - leftT) > maxGapMs) return false;
+            if (rightT !== null && Number.isFinite(tBad) && Math.abs(rightT - tBad) > maxGapMs) return false;
+          }
+        }
+        return true;
+      };
+
+      const fillValue = (i) => {
+        const v = sourceArr[i];
+        if (!isBadValue(v)) return v;
+        if (!canFillGapAt(i)) return v; // preserve original NaN/missing
+        if (policy === 'zero') return 0;
+        if (policy === 'mean') {
+          let sum = 0, c = 0;
+          for (let j = 0; j < n; j++) {
+            const vv = sourceArr[j];
+            if (!isBadValue(vv) && Number.isFinite(numericOf(vv))) { sum += numericOf(vv); c++; }
+          }
+          return c ? sum / c : v;
+        }
+        if (policy === 'ffill') {
+          for (let j = i - 1; j >= 0; j--) if (!isBadValue(sourceArr[j])) return sourceArr[j];
+          return v;
+        }
+        if (policy === 'bfill') {
+          for (let j = i + 1; j < n; j++) if (!isBadValue(sourceArr[j])) return sourceArr[j];
+          return v;
+        }
+        if (policy === 'nearest') {
+          let left = -1, right = -1;
+          for (let j = i - 1; j >= 0; j--) if (!isBadValue(sourceArr[j])) { left = j; break; }
+          for (let j = i + 1; j < n; j++) if (!isBadValue(sourceArr[j])) { right = j; break; }
+          if (left < 0 && right < 0) return v;
+          if (left < 0) return sourceArr[right];
+          if (right < 0) return sourceArr[left];
+          return (i - left) <= (right - i) ? sourceArr[left] : sourceArr[right];
+        }
+        if (policy === 'linear') {
+          let left = -1, right = -1;
+          for (let j = i - 1; j >= 0; j--) if (!isBadValue(sourceArr[j])) { left = j; break; }
+          for (let j = i + 1; j < n; j++) if (!isBadValue(sourceArr[j])) { right = j; break; }
+          if (left >= 0 && right >= 0 && isGoodNumeric(sourceArr[left]) && isGoodNumeric(sourceArr[right])) {
+            const t0 = Number(times[left]); const t1 = Number(times[right]); const t = Number(times[i]);
+            const v0 = numericOf(sourceArr[left]); const v1 = numericOf(sourceArr[right]);
+            if (!Number.isFinite(t0) || !Number.isFinite(t1) || !Number.isFinite(t)) return v;
+            if (t1 === t0) return v0;
+            return v0 + (v1 - v0) * ((t - t0) / (t1 - t0));
+          }
+          return v;
+        }
+        return v;
+      };
+
+      for (let i = 0; i < n; i++) {
+        if (!isBadValue(sourceArr[i])) { filledArr[i] = sourceArr[i]; continue; }
+        const before = sourceArr[i];
+        const fv = fillValue(i);
+        filledArr[i] = fv;
+        if (fv !== before && !isBadValue(fv)) filledCount++;
+      }
+      return filledArr;
+    };
+
+    for (const col of selectedCols) {
+      col.set(fillColumn(col.get()));
+    }
+
+    keptSeries.push(item);
+  }
+
+  out.series = keptSeries;
+  const report = { affectedCount, droppedRowCount, droppedSeriesCount, filledCount, missingCount, nanCount, policy };
+  if (reportCounts) {
+    out.cleaning_report = report;
+    out.metadata = { ...(out.metadata || {}), cleaning_report: report };
+    warnings.push({ code: 'CLEANING_REPORT', message: `remove_nans: affected=${affectedCount} filled=${filledCount} droppedRows=${droppedRowCount} droppedSeries=${droppedSeriesCount} missing=${missingCount} nan=${nanCount}`, ...report });
+  }
+  out.warnings = [...(out.warnings || []), ...warnings];
+  return { data: out };
+}
+
+function rankPearson(xs, ys) {
+  const n = xs.length;
+  let sx=0, sy=0, sxx=0, syy=0, sxy=0, c=0;
+  for (let i=0;i<n;i++){ const x=xs[i], y=ys[i]; if(!Number.isFinite(x)||!Number.isFinite(y)) continue; sx+=x; sy+=y; sxx+=x*x; syy+=y*y; sxy+=x*y; c++; }
+  if (c < 2) return 0;
+  const cov = sxy - sx*sy/c;
+  const vx = sxx - sx*sx/c;
+  const vy = syy - sy*sy/c;
+  if (vx <= 0 || vy <= 0) return 0;
+  return cov / Math.sqrt(vx*vy);
+}
+function rankSpearman(xs, ys) {
+  const pairs = [];
+  for (let i=0;i<xs.length;i++){ if(Number.isFinite(xs[i])&&Number.isFinite(ys[i])) pairs.push([xs[i], ys[i]]); }
+  const rank = (arr) => {
+    const idx = arr.map((v,i)=>[v,i]).sort((a,b)=>a[0]-b[0]);
+    const out = new Array(arr.length);
+    for (let i=0;i<idx.length;i++){ out[idx[i][1]] = i+1; }
+    return out;
+  };
+  const rx = rank(pairs.map(p=>p[0]));
+  const ry = rank(pairs.map(p=>p[1]));
+  return rankPearson(rx, ry);
+}
+function rankMutualInfo(xs, ys) {
+  // simple binned MI estimator
+  const pairs = [];
+  for (let i=0;i<xs.length;i++){ if(Number.isFinite(xs[i])&&Number.isFinite(ys[i])) pairs.push([xs[i], ys[i]]); }
+  const n = pairs.length;
+  if (n < 4) return 0;
+  const bins = Math.max(2, Math.floor(Math.sqrt(n)));
+  const minx=Math.min(...pairs.map(p=>p[0])), maxx=Math.max(...pairs.map(p=>p[0]));
+  const miny=Math.min(...pairs.map(p=>p[1])), maxy=Math.max(...pairs.map(p=>p[1]));
+  const bx = (v)=> maxx===minx?0:Math.min(bins-1, Math.floor((v-minx)/(maxx-minx)*bins));
+  const by = (v)=> maxy===miny?0:Math.min(bins-1, Math.floor((v-miny)/(maxy-miny)*bins));
+  const joint = new Map(), mx = new Map(), my = new Map();
+  for (const [x,y] of pairs){ const ix=bx(x), iy=by(y); const k=ix+':'+iy; joint.set(k,(joint.get(k)||0)+1); mx.set(ix,(mx.get(ix)||0)+1); my.set(iy,(my.get(iy)||0)+1); }
+  let mi=0;
+  for (const [k,c] of joint.entries()){ const [ix,iy]=k.split(':').map(Number); const px=mx.get(ix)/n, py=my.get(iy)/n, pxy=c/n; mi += pxy * Math.log((pxy)/(px*py)); }
+  return Math.max(0, mi);
+}
+
+function featureSelect(context) {
+  const input = ensureSeriesSet(context.inputs.data, context);
+  const params = context.params || {};
+  const target = params.target;
+  const method = params.method || 'pearson';
+  const mode = params.mode || 'supervised';
+  const topK = params.topK === null || params.topK === undefined ? null : Number(params.topK);
+  const threshold = params.threshold === null || params.threshold === undefined ? null : Number(params.threshold);
+  const maxLag = params.maxLag === null || params.maxLag === undefined ? null : Number(params.maxLag);
+  const leakageLint = params.leakageLint !== false;
+  const warnings = [];
+
+  const supported = new Set(['pearson','spearman','mutualInformation','fRegression','randomForest','rfe']);
+  if (!supported.has(method)) {
+    throw nodeFailCode(context, ERROR_FEATURE_METHOD_UNSUPPORTED, `unsupported method "${method}"`, { method });
+  }
+  if (mode !== 'supervised' && mode !== 'unsupervised') {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported mode "${mode}"`, { mode });
+  }
+  if (mode === 'supervised' && !target) {
+    throw nodeFailCode(context, ERROR_FEATURE_TARGET_MISSING, 'target is required in supervised mode');
+  }
+  if (target !== undefined && target !== null && typeof target !== 'string') {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'target must be a string or null', { target });
+  }
+  if (topK !== null && (!Number.isInteger(topK) || topK < 0)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'topK must be a non-negative integer or null', { topK: params.topK });
+  }
+  if (threshold !== null && !Number.isFinite(threshold)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'threshold must be a finite number or null', { threshold: params.threshold });
+  }
+  if (maxLag !== null && (!Number.isInteger(maxLag) || maxLag < 0)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'maxLag must be a non-negative integer or null', { maxLag: params.maxLag });
+  }
+  if (params.features !== undefined && !(Array.isArray(params.features) && params.features.every((x) => typeof x === 'string'))) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'features must be an array of strings', { features: params.features });
+  }
+
+  // Build a columnar view over the (first) series. For multi-series, use series 0 as reference.
+  const series = (input.series || []);
+  if (series.length === 0) {
+    return { data: input, ranking: { kind: 'Table', row_count: 0, columns: [{name:'feature',type:'Utf8',values:[]},{name:'score',type:'Float64',values:[]},{name:'rank',type:'Int64',values:[]},{name:'selected',type:'Boolean',values:[]}], metadata:{} } };
+  }
+  // collect numeric columns: value columns from series + date_features
+  const base = series[0];
+  const columns = Object.create(null);
+  // value
+  const valName = base?.metadata?.source_column || 'value';
+  columns[valName] = (base.values || []).map(v => toNum(v));
+  // date features
+  if (base.date_features && typeof base.date_features === 'object') {
+    for (const [k, arr] of Object.entries(base.date_features)) {
+      columns[k] = (arr || []).map(v => toNum(v));
+    }
+  }
+  // expose each series as a column by key/source_column
+  for (const s of series) {
+    const k = seriesKeyOf(s) || 'series';
+    const nm = `series_${k.replace(/[^A-Za-z0-9_]/g,'_')}`;
+    columns[nm] = (s.values || []).map(v => toNum(v));
+    const sc = s?.metadata?.source_column;
+    if (sc) columns[sc] = (s.values || []).map(v => toNum(v));
+    // also by last key part
+    const keyParts = s?.metadata?.key;
+    if (Array.isArray(keyParts) && keyParts.length > 0) {
+      const last = keyParts[keyParts.length - 1];
+      const labelVal = Array.isArray(last) ? last[1] : null;
+      if (labelVal && typeof labelVal === 'string') columns[labelVal] = (s.values || []).map(v => toNum(v));
+    }
+  }
+
+  const targetName = mode === 'supervised' ? (target || null) : null;
+  if (mode === 'supervised') {
+    if (!(targetName in columns)) {
+      throw nodeFailCode(context, ERROR_FEATURE_TARGET_MISSING, `target column "${targetName}" not found`, { target: targetName });
+    }
+  }
+  const y = (mode === 'supervised' && targetName && (targetName in columns)) ? columns[targetName] : null;
+
+  let candidates = (Array.isArray(params.features) && params.features.length > 0) ? params.features.slice() : Object.keys(columns).filter(k => mode === 'unsupervised' || k !== targetName);
+  // leakage lint
+  if (leakageLint) {
+    const kept = [];
+    for (const name of candidates) {
+      const lower = name.toLowerCase();
+      let leaky = false;
+      let reason = null;
+      if (mode === 'supervised' && name === targetName) { leaky = true; reason = 'target column'; }
+      // lead features
+      if (/lead|future|t\+|_lead_/.test(lower)) { leaky = true; reason = 'lead/future feature'; }
+      // lag features beyond maxLag (if specified) indicate potential leakage/misalignment for selection
+      if (maxLag !== null && /_lag_(\d+)$/.test(lower)) {
+        const m = lower.match(/_lag_(\d+)$/);
+        const lagN = m ? Number(m[1]) : null;
+        if (lagN !== null && Number.isFinite(lagN) && lagN > maxLag) { leaky = true; reason = `lag ${lagN} exceeds maxLag ${maxLag}`; }
+      }
+      // explicit post-target transform naming
+      if (lower.includes('target') && lower !== lower.replace(/target/,'') && name !== targetName) { leaky = true; reason = 'target-derived feature'; }
+      if (leaky) {
+        warnings.push({ code: WARN_LEAKAGE, message: `Feature "${name}" flagged as potential leakage (${reason})`, feature: name, reason });
+      }
+      // drop obvious self
+      if (mode === 'supervised' && name === targetName) continue;
+      kept.push(name);
+    }
+    candidates = kept;
+  }
+
+  const varianceScore = (xs) => {
+    const nums = xs.filter(v => Number.isFinite(v));
+    if (nums.length < 2) return 0;
+    const mean = nums.reduce((a,b)=>a+b,0)/nums.length;
+    return nums.reduce((a,b)=>a+(b-mean)*(b-mean),0)/nums.length;
+  };
+
+  const scoreFn = (xs, ys) => {
+    if (mode === 'unsupervised') {
+      // deterministic unsupervised score: variance (higher = more information)
+      return varianceScore(xs);
+    }
+    switch (method) {
+      case 'pearson': return Math.abs(rankPearson(xs, ys));
+      case 'spearman': return Math.abs(rankSpearman(xs, ys));
+      case 'mutualInformation': return rankMutualInfo(xs, ys);
+      case 'fRegression': {
+        // F-like score: r^2 * (n-2)/(1-r^2)
+        const r = rankPearson(xs, ys); const r2 = r*r; const n = xs.length; if (n <= 2) return 0; const denom = Math.max(1e-12, 1-r2); return (r2/denom) * (n-2);
+      }
+      case 'randomForest':
+      case 'rfe': {
+        // deterministic fallback: absolute Pearson as importance proxy (keeps interface stable without heavy deps)
+        return Math.abs(rankPearson(xs, ys));
+      }
+      default: return 0;
+    }
+  };
+
+  const rows = [];
+  for (const name of candidates) {
+    if (!(name in columns)) continue;
+    const score = scoreFn(columns[name], y || []);
+    rows.push({ feature: name, score: Number.isFinite(score) ? score : 0 });
+  }
+  rows.sort((a,b) => b.score - a.score || (a.feature < b.feature ? -1 : a.feature > b.feature ? 1 : 0));
+  let rank = 1;
+  for (const r of rows) { r.rank = rank++; r.selected = true; }
+  if (topK !== null && topK >= 0) {
+    for (const r of rows) r.selected = r.rank <= topK;
+  }
+  if (threshold !== null) {
+    for (const r of rows) if (r.score < threshold) r.selected = false;
+  }
+
+  const ranking = {
+    kind: 'Table',
+    row_count: rows.length,
+    columns: [
+      { name: 'feature', type: 'Utf8', values: rows.map(r=>r.feature) },
+      { name: 'score', type: 'Float64', values: rows.map(r=>r.score) },
+      { name: 'rank', type: 'Int64', values: rows.map(r=>r.rank) },
+      { name: 'selected', type: 'Boolean', values: rows.map(r=>r.selected) },
+    ],
+    metadata: { warnings },
+  };
+
+  // build output data: preserve all series (never drop needed series); filter date_features by selection.
+  const selectedNames = new Set(rows.filter(r=>r.selected).map(r=>r.feature));
+  const out = cloneSeriesSet(input);
+  // preserve metadata; filter date_features and optionally annotate
+  const keptSeries = [];
+  for (let idx = 0; idx < (out.series || []).length; idx++) {
+    const s = out.series[idx];
+    if (s.date_features && typeof s.date_features === 'object') {
+      const next = Object.create(null);
+      for (const [k,v] of Object.entries(s.date_features)) {
+        // Keep selected features, target, and any feature not part of the ranking (conservative).
+        const ranked = rows.some(r => r.feature === k);
+        if (!ranked || selectedNames.has(k) || k === targetName) next[k] = v;
+      }
+      s.date_features = next;
+    }
+    s.metadata = { ...(s.metadata || {}), labels: { ...((s.metadata||{}).labels||{}), feature_selection_target: targetName === null ? null : String(targetName), feature_selection_method: method } };
+    keptSeries.push(s);
+  }
+  out.series = keptSeries;
+  out.feature_ranking = rows;
+  out.warnings = warnings;
+
+  return { data: out, ranking };
+}
+
+function cloneTable(table) {
+  return {
+    kind: 'Table',
+    row_count: table.row_count ?? (table.columns?.[0]?.values?.length ?? 0),
+    columns: (table.columns || []).map(c => ({ ...c, values: Array.isArray(c.values) ? c.values.slice() : [] })),
+    metadata: safeClone(table.metadata ?? {}),
+  };
+}
+
+function selectRenameRole(context) {
+  const input = ensureTable(context.inputs.data, context);
+  const params = context.params || {};
+  const select = Array.isArray(params.select) ? params.select : [];
+  const renames = (params.renames && typeof params.renames === 'object' && !Array.isArray(params.renames)) ? params.renames : {};
+  const roles = (params.roles && typeof params.roles === 'object' && !Array.isArray(params.roles)) ? params.roles : {};
+  const table = cloneTable(input);
+  let cols = table.columns;
+  if (select.length > 0) {
+    const byName = new Map(cols.map(c => [c.name, c]));
+    cols = [];
+    for (const name of select) {
+      if (!byName.has(name)) throw nodeFailCode(context, ERROR_INPUT_PARSE, `selected column "${name}" not found`, { column: name });
+      cols.push(byName.get(name));
+    }
+  }
+  const seenNames = new Set();
+  cols = cols.map(c => {
+    const name = Object.prototype.hasOwnProperty.call(renames, c.name) ? renames[c.name] : c.name;
+    if (typeof name !== 'string' || name.trim() === '') {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `rename for "${c.name}" must be a non-empty string`, { column: c.name });
+    }
+    if (seenNames.has(name)) throw nodeFailCode(context, ERROR_INPUT_PARSE, `duplicate output column name "${name}"`, { column: name });
+    seenNames.add(name);
+    return { ...c, name };
+  });
+  // apply roles as metadata (map old names to new names)
+  const meta = { ...(table.metadata || {}) };
+  const existingRoles = (meta.roles && typeof meta.roles === 'object' && !Array.isArray(meta.roles)) ? { ...meta.roles } : {};
+  for (const [oldName, role] of Object.entries(roles)) {
+    const newName = Object.prototype.hasOwnProperty.call(renames, oldName) ? renames[oldName] : oldName;
+    existingRoles[newName] = role;
+  }
+  // remap roles for renamed columns even if not explicitly specified
+  for (const [oldName, newName] of Object.entries(renames)) {
+    if (Object.prototype.hasOwnProperty.call(existingRoles, oldName) && !Object.prototype.hasOwnProperty.call(roles, oldName)) {
+      existingRoles[newName] = existingRoles[oldName];
+      delete existingRoles[oldName];
+    }
+  }
+  meta.roles = existingRoles;
+  const row_count = cols[0]?.values?.length ?? table.row_count ?? 0;
+  return { data: { kind: 'Table', row_count, columns: cols, metadata: meta } };
+}
+
+function sortDedupe(context) {
+  const input = ensureTable(context.inputs.data, context);
+  const params = context.params || {};
+  const sortBy = Array.isArray(params.sortBy) && params.sortBy.length ? params.sortBy : ['time'];
+  const duplicatePolicy = params.duplicatePolicy ?? 'error';
+  const allowed = new Set(['error','dropFirst','dropLast','mean','sum']);
+  if (!allowed.has(duplicatePolicy)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported duplicatePolicy "${duplicatePolicy}"`, { duplicatePolicy });
+  }
+  const table = cloneTable(input);
+  const cols = table.columns;
+  const n = table.row_count ?? cols[0]?.values?.length ?? 0;
+  for (const key of sortBy) {
+    if (!cols.find(c => c.name === key)) throw nodeFailCode(context, ERROR_INPUT_PARSE, `sortBy column "${key}" not found`, { column: key });
+  }
+  const idx = Array.from({length:n}, (_,i)=>i);
+  const colByName = new Map(cols.map(c=>[c.name,c]));
+  const getVal = (name, i) => { const c = colByName.get(name); return c ? c.values[i] : undefined; };
+
+  idx.sort((a,b) => {
+    for (const key of sortBy) {
+      const va = getVal(key, a); const vb = getVal(key, b);
+      if (va === vb) continue;
+      if (va === null || va === undefined) return -1;
+      if (vb === null || vb === undefined) return 1;
+      if (typeof va === 'number' && typeof vb === 'number') return va - vb;
+      if (typeof va === 'bigint' && typeof vb === 'bigint') return va < vb ? -1 : 1;
+      return String(va) < String(vb) ? -1 : 1;
+    }
+    return a - b;
+  });
+
+  // group by full key
+  const groups = [];
+  let current = null;
+  let currentKey = null;
+  const keyOf = (i) => JSON.stringify(sortBy.map(k => {
+    const v = getVal(k, i);
+    if (typeof v === 'bigint') return { __bigint__: v.toString() };
+    if (typeof v === 'number' && Number.isNaN(v)) return { __nan__: true };
+    return v;
+  }));
+  for (const i of idx) {
+    const k = keyOf(i);
+    if (currentKey === null || k !== currentKey) {
+      current = [i];
+      currentKey = k;
+      groups.push(current);
+    } else {
+      current.push(i);
+    }
+  }
+
+  const outCols = cols.map(c => ({ name: c.name, type: c.type, values: [] }));
+  for (const g of groups) {
+    if (g.length === 1) {
+      for (let ci=0; ci<cols.length; ci++) outCols[ci].values.push(cols[ci].values[g[0]]);
+      continue;
+    }
+    if (duplicatePolicy === 'error') {
+      const keyObj = {};
+      for (const k of sortBy) keyObj[k] = getVal(k, g[0]);
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `duplicate key for sortBy ${JSON.stringify(sortBy)}`, { sortBy, key: keyObj, count: g.length });
+    }
+    if (duplicatePolicy === 'dropFirst') {
+      const pick = g[g.length - 1];
+      for (let ci=0; ci<cols.length; ci++) outCols[ci].values.push(cols[ci].values[pick]);
+      continue;
+    }
+    if (duplicatePolicy === 'dropLast') {
+      const pick = g[0];
+      for (let ci=0; ci<cols.length; ci++) outCols[ci].values.push(cols[ci].values[pick]);
+      continue;
+    }
+    // mean/sum
+    for (let ci=0; ci<cols.length; ci++) {
+      const c = cols[ci];
+      const vals = g.map(i => c.values[i]);
+      const nums = vals.filter(v => typeof v === 'number' && Number.isFinite(v));
+      const hasNonNum = vals.some(v => v !== null && v !== undefined && !(typeof v === 'number' && Number.isFinite(v)));
+      if (nums.length > 0 && !hasNonNum) {
+        const agg = duplicatePolicy === 'sum' ? nums.reduce((a,b)=>a+b,0) : nums.reduce((a,b)=>a+b,0)/nums.length;
+        outCols[ci].values.push(agg);
+      } else if (nums.length > 0 && hasNonNum) {
+        // mixed: aggregate numeric only when column is numeric typed
+        if (c.type === 'Float64' || c.type === 'Int64' || c.type === 'Number') {
+          const agg = duplicatePolicy === 'sum' ? nums.reduce((a,b)=>a+b,0) : nums.reduce((a,b)=>a+b,0)/nums.length;
+          outCols[ci].values.push(agg);
+        } else {
+          outCols[ci].values.push(vals[0]);
+        }
+      } else {
+        outCols[ci].values.push(vals[0]);
+      }
+    }
+  }
+  return { data: { kind: 'Table', row_count: outCols[0]?.values?.length ?? 0, columns: outCols, metadata: { ...(table.metadata||{}) } } };
+}
+
+function filterRows(context) {
+  const input = ensureTable(context.inputs.data, context);
+  const params = context.params || {};
+  const predicates = Array.isArray(params.predicates) ? params.predicates : [];
+  const table = cloneTable(input);
+  const cols = table.columns;
+  const n = table.row_count ?? cols[0]?.values?.length ?? 0;
+  const byName = new Map(cols.map(c=>[c.name,c]));
+
+  const allowedOps = new Set(['eq','ne','gt','gte','lt','lte','in','notIn','contains','isNull','notNull']);
+  for (const p of predicates) {
+    if (!p || typeof p !== 'object' || Array.isArray(p)) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, 'each predicate must be an object with column/operator/value', { predicate: p });
+    }
+    if (typeof p.column !== 'string' || !p.column) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, 'predicate.column must be a non-empty string', { predicate: p });
+    }
+    if (!byName.has(p.column)) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `filter column "${p.column}" not found`, { column: p.column });
+    }
+    if (typeof p.operator !== 'string' || !allowedOps.has(p.operator)) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported filter operator "${p.operator}"`, { operator: p.operator, column: p.column });
+    }
+    if ((p.operator === 'in' || p.operator === 'notIn') && !Array.isArray(p.value)) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `operator "${p.operator}" requires array value`, { operator: p.operator, column: p.column });
+    }
+  }
+
+  const keep = [];
+  for (let i=0;i<n;i++) {
+    let ok = true;
+    for (const p of predicates) {
+      const col = byName.get(p.column);
+      const val = col ? col.values[i] : undefined;
+      const op = p.operator;
+      const target = p.value;
+      let pass = true;
+      switch (op) {
+        case 'eq': pass = val === target; break;
+        case 'ne': pass = val !== target; break;
+        case 'gt': pass = typeof val === 'number' && typeof target === 'number' && val > target; break;
+        case 'gte': pass = typeof val === 'number' && typeof target === 'number' && val >= target; break;
+        case 'lt': pass = typeof val === 'number' && typeof target === 'number' && val < target; break;
+        case 'lte': pass = typeof val === 'number' && typeof target === 'number' && val <= target; break;
+        case 'in': pass = Array.isArray(target) && target.includes(val); break;
+        case 'notIn': pass = Array.isArray(target) && !target.includes(val); break;
+        case 'contains': pass = typeof val === 'string' && typeof target === 'string' && val.includes(target); break;
+        case 'isNull': pass = val === null || val === undefined; break;
+        case 'notNull': pass = !(val === null || val === undefined); break;
+        default: pass = false;
+      }
+      if (!pass) { ok = false; break; }
+    }
+    if (ok) keep.push(i);
+  }
+  const outCols = cols.map(c => ({ name: c.name, type: c.type, values: keep.map(i => c.values[i]) }));
+  const outTable = { kind: 'Table', row_count: keep.length, columns: outCols, metadata: { ...(table.metadata||{}) } };
+  return { data: outTable };
+}
+
+function parseFrequencyMs(freq) {
+  if (freq === null || freq === undefined) return null;
+  if (typeof freq === 'number' && Number.isFinite(freq) && freq > 0) return freq;
+  const s = String(freq).trim().toLowerCase();
+  if (/^\d+$/.test(s)) { const n = Number(s); return n > 0 ? n : null; }
+  const m = s.match(/^(\d+)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/);
+  if (!m) return null;
+  const n = Number(m[1]); const u = m[2];
+  const mult = { ms:1, s:1000, sec:1000, secs:1000, second:1000, seconds:1000, m:60000, min:60000, mins:60000, minute:60000, minutes:60000, h:3600000, hr:3600000, hrs:3600000, hour:3600000, hours:3600000, d:86400000, day:86400000, days:86400000 }[u];
+  return n > 0 ? n * mult : null;
+}
+
+function resampleNode(context) {
+  const input = ensureSeriesSet(context.inputs.data, context);
+  const params = context.params || {};
+  const freqMs = parseFrequencyMs(params.frequency);
+  if (!freqMs) throw nodeFailCode(context, ERROR_RESAMPLE_FREQUENCY_INVALID, `invalid frequency "${params.frequency}"`, { frequency: params.frequency });
+  const aggregation = params.aggregation || 'mean';
+  const allowedAgg = new Set(['mean','sum','min','max','count','last']);
+  if (!allowedAgg.has(aggregation)) throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported aggregation "${aggregation}"`, { aggregation });
+  const gapPolicy = params.gapPolicy || 'null';
+  const allowedGap = new Set(['null','ffill','bfill','zero','linear','error']);
+  if (!allowedGap.has(gapPolicy)) throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported gapPolicy "${gapPolicy}"`, { gapPolicy });
+  const out = cloneSeriesSet(input);
+  for (const s of (out.series || [])) {
+    const times = (s.timestamps_ms || []).map(Number);
+    const vals = (s.values || []).slice();
+    if (times.length === 0) continue;
+    let minT = Infinity;
+    let maxT = -Infinity;
+    for (const t of times) {
+      if (!Number.isFinite(t)) continue;
+      if (t < minT) minT = t;
+      if (t > maxT) maxT = t;
+    }
+    if (!Number.isFinite(minT) || !Number.isFinite(maxT)) continue;
+    const bucketCount = Math.floor((maxT - minT) / freqMs) + 1;
+    if (bucketCount > 200000) {
+      throw nodeFailCode(context, ERROR_RESAMPLE_FREQUENCY_INVALID, `resample would create ${bucketCount} buckets; choose a coarser frequency or narrower range`, { frequency: params.frequency, bucketCount });
+    }
+    const buckets = new Map();
+    for (let i=0;i<times.length;i++){
+      const t = times[i]; const v = vals[i];
+      if (!Number.isFinite(t)) continue;
+      const b = Math.floor((t - minT) / freqMs) * freqMs + minT;
+      if (!buckets.has(b)) buckets.set(b, []);
+      buckets.get(b).push(v);
+    }
+    const newTimes = [];
+    const newVals = [];
+    for (let bi = 0, t = minT; bi < bucketCount; bi++, t = minT + bi * freqMs) {
+      newTimes.push(t);
+      const arr = buckets.get(t) || [];
+      const nums = [];
+      for (const v of arr) { if (typeof v === 'number' && Number.isFinite(v)) nums.push(v); }
+      if (arr.length === 0) {
+        if (gapPolicy === 'zero') newVals.push(0);
+        else if (gapPolicy === 'ffill') newVals.push(newVals.length ? newVals[newVals.length-1] : null);
+        else if (gapPolicy === 'bfill') newVals.push(null); // second pass
+        else if (gapPolicy === 'error') throw nodeFailCode(context, ERROR_NAN_POLICY, `empty bucket at ${t}`, { timestamp: t });
+        else if (gapPolicy === 'linear') newVals.push(null);
+        else newVals.push(null);
+      } else {
+        switch (aggregation) {
+          case 'sum': newVals.push(nums.length ? nums.reduce((a,b)=>a+b,0) : null); break;
+          case 'min': {
+            if (nums.length === 0) { newVals.push(null); break; }
+            let m = nums[0]; for (let k=1;k<nums.length;k++) if (nums[k] < m) m = nums[k]; newVals.push(m); break;
+          }
+          case 'max': {
+            if (nums.length === 0) { newVals.push(null); break; }
+            let m = nums[0]; for (let k=1;k<nums.length;k++) if (nums[k] > m) m = nums[k]; newVals.push(m); break;
+          }
+          case 'count': newVals.push(arr.length); break;
+          case 'last': newVals.push(arr[arr.length-1] ?? null); break;
+          case 'mean': default: newVals.push(nums.length?nums.reduce((a,b)=>a+b,0)/nums.length:null); break;
+        }
+      }
+    }
+    // second pass for bfill/linear
+    if (gapPolicy === 'bfill') {
+      let next = null;
+      for (let i=newVals.length-1;i>=0;i--){ if (newVals[i] === null || newVals[i] === undefined) newVals[i]=next; else next=newVals[i]; }
+    }
+    if (gapPolicy === 'linear') {
+      for (let i=0;i<newVals.length;i++){
+        if (newVals[i] !== null && newVals[i] !== undefined) continue;
+        let l=i-1; while(l>=0 && (newVals[l]===null||newVals[l]===undefined)) l--;
+        let r=i+1; while(r<newVals.length && (newVals[r]===null||newVals[r]===undefined)) r++;
+        if (l>=0 && r<newVals.length) {
+          const t0=newTimes[l], t1=newTimes[r], tcur=newTimes[i];
+          const v0=newVals[l], v1=newVals[r];
+          newVals[i] = t1===t0 ? v0 : v0 + (v1-v0)*((tcur-t0)/(t1-t0));
+        } else if (l>=0) newVals[i]=newVals[l];
+        else if (r<newVals.length) newVals[i]=newVals[r];
+      }
+    }
+    s.timestamps_ms = newTimes;
+    s.values = newVals;
+    if (s.date_features && typeof s.date_features === 'object') {
+      // Resampling changes row alignment; existing date_features no longer match.
+      delete s.date_features;
+    }
+  }
+  return { data: out };
+}
+
+function normalizeNode(context) {
+  const input = ensureSeriesSet(context.inputs.data, context);
+  const params = context.params || {};
+  const method = params.method || 'zscore';
+  const allowed = new Set(['zscore','minmax','robust']);
+  if (!allowed.has(method)) throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported normalize method "${method}"`, { method });
+  const fitOn = params.fitOn || 'full';
+  if (fitOn !== 'full' && fitOn !== 'train') throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported fitOn "${fitOn}"`, { fitOn });
+  const lintLeakage = params.lintLeakage !== false;
+  const columnsSel = params.columns ?? 'all-value';
+  if (columnsSel !== 'all-value' && !(Array.isArray(columnsSel) && columnsSel.every((c) => typeof c === 'string' && c.length > 0))) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'columns must be "all-value" or an array of non-empty strings', { columns: columnsSel });
+  }
+  const out = cloneSeriesSet(input);
+  const warnings = [];
+  if (lintLeakage && fitOn === 'full') {
+    warnings.push({ code: WARN_LEAKAGE, message: 'normalize fitOn=full may leak future information; prefer fitOn=train' });
+  }
+
+  const shouldScale = (name, isValueColumn) => {
+    if (columnsSel === 'all-value' || columnsSel === null || columnsSel === undefined) return isValueColumn;
+    if (Array.isArray(columnsSel)) return columnsSel.includes(name);
+    if (typeof columnsSel === 'string') return columnsSel === name;
+    return isValueColumn;
+  };
+
+  for (const s of (out.series || [])) {
+    const vals = (s.values || []);
+    const valueName = s?.metadata?.source_column || 'value';
+
+    const getFitValues = (arr) => {
+      if (fitOn !== 'train') return arr.filter(v => typeof v === 'number' && Number.isFinite(v));
+      // look for split/partition markers in date_features or metadata
+      const split = (s.date_features && (s.date_features.split || s.date_features.partition || s.date_features.is_train)) || null;
+      if (Array.isArray(split)) {
+        const hasSplit = true;
+        const trainVals = [];
+        for (let i=0;i<arr.length;i++) {
+          const sv = split[i];
+          const isTrain = sv === 'train' || sv === 1 || sv === true || sv === 'Train';
+          if (isTrain && typeof arr[i] === 'number' && Number.isFinite(arr[i])) trainVals.push(arr[i]);
+        }
+        if (trainVals.length > 0) return trainVals;
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, `normalize fitOn=train requested but no valid training values found for series ${seriesKeyOf(s)}`, { fitOn, series: seriesKeyOf(s) });
+      }
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `normalize fitOn=train requested but no train split found for series ${seriesKeyOf(s)}`, { fitOn, series: seriesKeyOf(s) });
+    };
+
+    const scaleArray = (arr) => {
+      const nums = getFitValues(arr);
+      if (nums.length === 0) return arr.slice();
+      if (method === 'zscore') {
+        const mean = nums.reduce((x,y)=>x+y,0)/nums.length;
+        const variance = nums.reduce((x,y)=>x+(y-mean)*(y-mean),0)/nums.length;
+        const std = Math.sqrt(variance);
+        if (std === 0) return arr.map(v => (typeof v === 'number' && Number.isFinite(v)) ? 0 : v);
+        return arr.map(v => (typeof v === 'number' && Number.isFinite(v)) ? (v-mean)/std : v);
+      } else if (method === 'minmax') {
+        let min = nums[0], max = nums[0];
+        for (const v of nums) { if (v < min) min = v; if (v > max) max = v; }
+        const denom = (max-min);
+        if (denom === 0) return arr.map(v => (typeof v === 'number' && Number.isFinite(v)) ? 0 : v);
+        return arr.map(v => (typeof v === 'number' && Number.isFinite(v)) ? (v-min)/denom : v);
+      } else if (method === 'robust') {
+        const sorted = nums.slice().sort((x,y)=>x-y);
+        const q = (p) => { const idx=(sorted.length-1)*p; const lo=Math.floor(idx), hi=Math.ceil(idx); return sorted[lo]+(sorted[hi]-sorted[lo])*(idx-lo); };
+        const med = q(0.5); const iqr = (q(0.75)-q(0.25));
+        if (iqr === 0) return arr.map(v => (typeof v === 'number' && Number.isFinite(v)) ? 0 : v);
+        return arr.map(v => (typeof v === 'number' && Number.isFinite(v)) ? (v-med)/iqr : v);
+      }
+      return arr.slice();
+    };
+
+    if (shouldScale(valueName, true)) {
+      s.values = scaleArray(vals);
+    }
+
+    if (s.date_features && typeof s.date_features === 'object') {
+      for (const [fname, arr] of Object.entries(s.date_features)) {
+        if (!Array.isArray(arr)) continue;
+        if (shouldScale(fname, false)) {
+          s.date_features[fname] = scaleArray(arr);
+        }
+      }
+    }
+  }
+  if (warnings.length) out.warnings = [...(out.warnings||[]), ...warnings];
+  return { data: out };
+}
+
+function rollingLagNode(context) {
+  const input = ensureSeriesSet(context.inputs.data, context);
+  const params = context.params || {};
+  const windowRaw = params.window;
+  const window = windowRaw === null || windowRaw === undefined ? null : Number(windowRaw);
+  if (window !== null && (!Number.isInteger(window) || window <= 0 || window > 100000)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'window must be a positive integer <= 100000', { window: windowRaw });
+  }
+  const minPeriodsRaw = params.minPeriods;
+  const minPeriods = minPeriodsRaw === null || minPeriodsRaw === undefined ? 1 : Number(minPeriodsRaw);
+  if (!Number.isInteger(minPeriods) || minPeriods < 1 || minPeriods > 100000) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'minPeriods must be a positive integer <= 100000', { minPeriods: minPeriodsRaw });
+  }
+  if (window !== null && minPeriods > window) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'minPeriods must be <= window', { minPeriods, window });
+  }
+  const aggregations = Array.isArray(params.aggregations) ? params.aggregations : ['mean'];
+  const allowedAgg = new Set(['mean', 'sum', 'min', 'max', 'std']);
+  if (aggregations.length > 16) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'too many aggregations (max 16)', { count: aggregations.length });
+  }
+  for (const agg of aggregations) {
+    if (typeof agg !== 'string' || !allowedAgg.has(agg)) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported rolling aggregation "${agg}"`, { aggregation: agg });
+    }
+  }
+  const parseStepList = (name, arrRaw, maxCount = 256, maxValue = 100000) => {
+    const arr = Array.isArray(arrRaw) ? arrRaw : [];
+    if (arr.length > maxCount) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `${name} has too many entries (max ${maxCount})`, { count: arr.length });
+    }
+    const outList = [];
+    for (const v of arr) {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n <= 0 || n > maxValue) {
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, `${name} entries must be positive integers <= ${maxValue}`, { value: v });
+      }
+      outList.push(n);
+    }
+    return outList;
+  };
+  const lags = parseStepList('lags', params.lags);
+  const leads = parseStepList('leads', params.leads);
+  const columnsSel = params.columns ?? 'all-value';
+  if (columnsSel !== 'all-value' && !(Array.isArray(columnsSel) && columnsSel.every((c) => typeof c === 'string' && c.length > 0))) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'columns must be "all-value" or an array of non-empty strings', { columns: columnsSel });
+  }
+  const shouldApply = (name) => columnsSel === 'all-value' || (Array.isArray(columnsSel) && columnsSel.includes(name));
+  const warnings = [];
+  if (leads.length > 0) warnings.push({ code: WARN_LEAKAGE, message: 'Lead features use future values and may cause leakage; use only for analysis, not model inputs.' });
+  const out = cloneSeriesSet(input);
+
+  for (const s of (out.series || [])) {
+    const rawVals = (s.values || []).slice();
+    const vals = rawVals.map(v => toNum(v));
+    const nameBase = s?.metadata?.source_column || 'value';
+    if (!shouldApply(nameBase)) continue;
+    if (!s.date_features) s.date_features = {};
+    // lags (preserve NaN sentinels as 'NaN', not numeric NaN)
+    for (const L of lags) {
+      const arr = new Array(rawVals.length).fill(null);
+      for (let i = 0; i < rawVals.length; i++) { const j = i - L; if (j >= 0) arr[i] = rawVals[j] === undefined ? null : rawVals[j]; }
+      s.date_features[`${nameBase}_lag_${L}`] = arr;
+    }
+    // leads
+    for (const L of leads) {
+      const arr = new Array(rawVals.length).fill(null);
+      for (let i = 0; i < rawVals.length; i++) { const j = i + L; if (j < rawVals.length) arr[i] = rawVals[j] === undefined ? null : rawVals[j]; }
+      s.date_features[`${nameBase}_lead_${L}`] = arr;
+    }
+    // rolling
+    if (window && window > 0) {
+      for (const agg of aggregations) {
+        const arr = new Array(vals.length).fill(null);
+        for (let i = 0; i < vals.length; i++) {
+          const start = Math.max(0, i - window + 1);
+          const w = [];
+          for (let j = start; j <= i; j++) {
+            const v = vals[j];
+            if (typeof v === 'number' && Number.isFinite(v)) w.push(v);
+          }
+          if (w.length < minPeriods) { arr[i] = null; continue; }
+          if (agg === 'mean') arr[i] = w.reduce((a, b) => a + b, 0) / w.length;
+          else if (agg === 'sum') arr[i] = w.reduce((a, b) => a + b, 0);
+          else if (agg === 'min') { let m = w[0]; for (let k = 1; k < w.length; k++) if (w[k] < m) m = w[k]; arr[i] = m; }
+          else if (agg === 'max') { let m = w[0]; for (let k = 1; k < w.length; k++) if (w[k] > m) m = w[k]; arr[i] = m; }
+          else if (agg === 'std') {
+            const m = w.reduce((a, b) => a + b, 0) / w.length;
+            arr[i] = Math.sqrt(w.reduce((a, b) => a + (b - m) * (b - m), 0) / w.length);
+          }
+        }
+        s.date_features[`${nameBase}_roll_${agg}_${window}`] = arr;
+      }
+    }
+  }
+  if (warnings.length) out.warnings = [...(out.warnings || []), ...warnings];
+  return { data: out };
+}
 const EXECUTORS = {
   'input.timeseries': inputTimeseries,
   'input.dataset': inputDataset,
@@ -588,6 +2602,18 @@ const EXECUTORS = {
   'output.download': (context) => sink(context, 'json'),
   'meta.constant': constant,
   'meta.series_key': seriesKey,
+
+  // Core data/date/cleaning/feature nodes
+  'input.table': inputTable,
+  'transform.add_dates': addDates,
+  'clean.remove_nans': removeNans,
+  'feature.select': featureSelect,
+  'transform.select_rename_role': selectRenameRole,
+  'transform.sort_dedupe': sortDedupe,
+  'transform.filter_rows': filterRows,
+  'transform.resample': resampleNode,
+  'transform.normalize': normalizeNode,
+  'transform.rolling_lag': rollingLagNode,
 };
 
 for (const [name, executor] of Object.entries(EXECUTORS)) {

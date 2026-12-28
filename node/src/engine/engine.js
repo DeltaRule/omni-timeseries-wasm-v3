@@ -77,6 +77,15 @@ const PASSTHROUGH_CODES = new Set([
   'WORKFLOW_INVALID',
   'NODE_EXECUTION_FAILED',
   'WORKER_FAILED',
+  // Ticket-specified core data node error codes must surface unchanged.
+  'TIME_COLUMN_MISSING',
+  'INVALID_TIMESTAMP',
+  'SERIES_KEY_MISSING',
+  'NAN_POLICY_ERROR',
+  'FEATURE_TARGET_MISSING',
+  'FEATURE_METHOD_UNSUPPORTED',
+  'LEAKAGE_WARNING',
+  'RESAMPLE_FREQUENCY_INVALID',
 ]);
 
 // Foundation codes raised while decoding an --input value (CSV/TSV/JSON
