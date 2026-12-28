@@ -9,7 +9,15 @@ import {
 } from '../src/registry.js';
 
 test('the registry lists the curated catalogue with filters', () => {
-  assert.equal(listNodes().length, 18);
+  assert.equal(listNodes().length, 28);
+  // New core data/date/cleaning/feature nodes
+  for (const name of [
+    'input.table','transform.add_dates','clean.remove_nans','feature.select',
+    'transform.select_rename_role','transform.sort_dedupe','transform.filter_rows',
+    'transform.resample','transform.normalize','transform.rolling_lag',
+  ]) {
+    assert.ok(getNodeManifest(name), name);
+  }
   assert.ok(listNodes({ category: 'Transform' }).every((item) => item.category === 'Transform'));
   const rolling = listNodes({ search: 'rolling mean' });
   assert.deepEqual(rolling.map((item) => item.name), ['transform.rolling_mean']);
