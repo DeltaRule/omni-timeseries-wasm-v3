@@ -65,4 +65,52 @@ describe("WorkflowSettings", () => {
     expect(seed.value).toBe("7");
     expect(JSON.parse(localStorage.getItem("omni:engineSettings")!).seed).toBe(7);
   });
+
+  it("exposes all settings fields with defaults and persists default output format", () => {
+    render(<WorkflowSettings />);
+    expect((screen.getByLabelText("timezone") as HTMLInputElement).value).toBe("UTC");
+    expect((screen.getByLabelText("seed") as HTMLInputElement).value).toBe("42");
+    expect((screen.getByLabelText("maxWorkers") as HTMLInputElement).value).toBe("2");
+    expect((screen.getByLabelText("debounceMs") as HTMLInputElement).value).toBe("300");
+    expect((screen.getByLabelText("previewMaxPoints") as HTMLInputElement).value).toBe("2000");
+    expect((screen.getByLabelText("workBudget") as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText("theme") as HTMLSelectElement).value).toBe("system");
+    expect((screen.getByLabelText("reduceMotion") as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByLabelText("default output format") as HTMLSelectElement).value).toBe("csv");
+    expect(screen.getByRole("button", { name: /Clear local data/i })).toBeTruthy();
+    expect(screen.getByText(/Storage usage:/)).toBeTruthy();
+
+    // Persist default output format.
+    fireEvent.change(screen.getByLabelText("default output format"), { target: { value: "json" } });
+    expect(JSON.parse(localStorage.getItem("omni:engineSettings")!).defaultOutputFormat).toBe("json");
+
+    // workBudget accepts null (empty) and positive int.
+    fireEvent.change(screen.getByLabelText("workBudget"), { target: { value: "5" } });
+    fireEvent.blur(screen.getByLabelText("workBudget"));
+    expect(JSON.parse(localStorage.getItem("omni:engineSettings")!).workBudget).toBe(5);
+    fireEvent.change(screen.getByLabelText("workBudget"), { target: { value: "" } });
+    fireEvent.blur(screen.getByLabelText("workBudget"));
+    expect(JSON.parse(localStorage.getItem("omni:engineSettings")!).workBudget).toBeNull();
+
+    // theme / reduceMotion persist.
+    fireEvent.change(screen.getByLabelText("theme"), { target: { value: "dark" } });
+    fireEvent.click(screen.getByLabelText("reduceMotion"));
+    const stored = JSON.parse(localStorage.getItem("omni:engineSettings")!);
+    expect(stored.theme).toBe("dark");
+    expect(stored.reduceMotion).toBe(true);
+  });
+
+  it("clear local data resets all settings to defaults", () => {
+    localStorage.setItem("omni:engineSettings", JSON.stringify({
+      timezone: "UTC", seed: 9, maxWorkers: 4, debounceMs: 10, previewMaxPoints: 5,
+      workBudget: 99, theme: "dark", reduceMotion: true, defaultOutputFormat: "tsv",
+    }));
+    render(<WorkflowSettings />);
+    fireEvent.click(screen.getByText(/Clear local data/));
+    expect((screen.getByLabelText("seed") as HTMLInputElement).value).toBe("42");
+    expect((screen.getByLabelText("theme") as HTMLSelectElement).value).toBe("system");
+    expect((screen.getByLabelText("default output format") as HTMLSelectElement).value).toBe("csv");
+    expect((screen.getByLabelText("workBudget") as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText("reduceMotion") as HTMLInputElement).checked).toBe(false);
+  });
 });

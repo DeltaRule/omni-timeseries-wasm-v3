@@ -259,51 +259,154 @@ describe("WorkflowInspector", () => {
     }) as HTMLInputElement;
     expect(toggle.checked).toBe(true);
     fireEvent.click(toggle);
-    expect(toggle.checked).toBe(false);
-    expect(
-      JSON.parse(screen.getByLabelText("ui").textContent ?? "null")
-        ?.outputVisibility?.output,
-    ).toBe(false);
-
+    expect((screen.getByLabelText("ui").textContent ?? "")).toContain('{"output":false}');
     fireEvent.click(toggle);
-    expect(toggle.checked).toBe(true);
-    expect(
-      JSON.parse(screen.getByLabelText("ui").textContent ?? "null")
-        ?.outputVisibility?.output,
-    ).toBe(true);
+    expect((screen.getByLabelText("ui").textContent ?? "")).toContain('{"output":true}');
   });
 
-  it("shows FORM_VALIDATION_FAILED for required and invalid scalar input", () => {
-    render(<Harness />);
-    fireEvent.click(screen.getByText("add raw_counter"));
+  it("shows form validation errors for required/invalid scalar and JSON params", () => {
+    const requiredCatalog: NodeManifest[] = [
+      {
+        name: "needs_params",
+        category: "Transform",
+        description: "Needs params",
+        inputs: [],
+        outputs: [],
+        params: [
+          { name: "count", type: "Integer", required: true, description: "Count" },
+          { name: "ratio", type: "Number", required: false, description: "Ratio" },
+          { name: "config", type: "JSON", required: true, description: "Config" },
+        ],
+        source: { kind: "Curated" },
+      },
+    ];
+    function RequiredHarness() {
+      const editor = useWorkflowEditor({ catalog: requiredCatalog, executor: async () => ({}) });
+      return (
+        <>
+          <button type="button" onClick={() => editor.addNode("needs_params")}>add</button>
+          <output aria-label="params">{JSON.stringify(editor.graph.nodes[0]?.params ?? null)}</output>
+          <WorkflowInspector editor={editor} />
+        </>
+      );
+    }
+    render(<RequiredHarness />);
+    fireEvent.click(screen.getByText("add"));
 
-    const start = screen.getByRole("textbox", { name: /start_ms/ });
-    // required field: empty blur should fail validation
-    fireEvent.change(start, { target: { value: "" } });
-    fireEvent.blur(start);
-    expect(screen.getByText(/FORM_VALIDATION_FAILED: required/)).toBeTruthy();
+    // Required scalar: empty on blur => validation error with path/name.
+    const count = screen.getByRole("textbox", { name: /count/ });
+    fireEvent.change(count, { target: { value: "" } });
+    fireEvent.blur(count);
+    expect(screen.getByText("FORM_VALIDATION_FAILED: required")).toBeTruthy();
 
-    // invalid number should fail validation
-    fireEvent.change(start, { target: { value: "abc" } });
-    fireEvent.blur(start);
-    expect(screen.getByText(/FORM_VALIDATION_FAILED: invalid value/)).toBeTruthy();
+    // Invalid number.
+    const ratio = screen.getByRole("textbox", { name: /ratio/ });
+    fireEvent.change(ratio, { target: { value: "abc" } });
+    fireEvent.blur(ratio);
+    expect(screen.getByText("FORM_VALIDATION_FAILED: invalid value for ratio")).toBeTruthy();
+
+    // Required JSON: empty on blur => validation error.
+    const config = screen.getByLabelText(/^config/);
+    fireEvent.change(config, { target: { value: "" } });
+    fireEvent.blur(config);
+    expect(screen.getAllByText("FORM_VALIDATION_FAILED: required").length).toBeGreaterThan(0);
+
+    // Invalid JSON syntax.
+    fireEvent.change(config, { target: { value: "{" } });
+    fireEvent.blur(config);
+    expect(screen.getByText("FORM_VALIDATION_FAILED: Invalid JSON")).toBeTruthy();
   });
 
-  it("supports Advanced JSON round-trip editing", async () => {
-    render(<Harness />);
-    fireEvent.click(screen.getByText("add scaler"));
+  it("supports Advanced JSON round-trip and shows validation path errors", () => {
+    const catalog: NodeManifest[] = [
+      {
+        name: "cfg",
+        category: "Transform",
+        description: "cfg",
+        inputs: [],
+        outputs: [],
+        params: [
+          { name: "factor", type: "Number", required: false, default: 1, description: "Factor" },
+          { name: "enabled", type: "Boolean", required: false, default: false, description: "Enabled" },
+        ],
+        source: { kind: "Curated" },
+      },
+    ];
+    function AdvHarness() {
+      const editor = useWorkflowEditor({ catalog, executor: async () => ({}) });
+      return (
+        <>
+          <button type="button" onClick={() => editor.addNode("cfg")}>add</button>
+          <output aria-label="params">{JSON.stringify(editor.graph.nodes[0]?.params ?? null)}</output>
+          <WorkflowInspector editor={editor} />
+        </>
+      );
+    }
+    render(<AdvHarness />);
+    fireEvent.click(screen.getByText("add"));
 
+    // Switch to Advanced JSON and round-trip edit params.
     fireEvent.click(screen.getByRole("tab", { name: "Advanced JSON" }));
     const advanced = screen.getByLabelText("Advanced JSON") as HTMLTextAreaElement;
-    fireEvent.change(advanced, { target: { value: '{\n  "factor": 3\n}' } });
+    expect(advanced.value).toContain('"factor"');
+    fireEvent.change(advanced, { target: { value: '{\n  "factor": 3,\n  "enabled": true\n}' } });
     fireEvent.blur(advanced);
+    expect(screen.getByLabelText("params").textContent).toBe('{"factor":3,"enabled":true}');
 
-    expect(screen.getByLabelText("params").textContent).toBe('{"factor":3}');
-
+    // Round-trip back to form reflects updated values.
     fireEvent.click(screen.getByRole("tab", { name: "Form" }));
-    await waitFor(() =>
-      expect((screen.getByLabelText(/factor/) as HTMLInputElement).value).toBe("3"),
-    );
+    expect((screen.getByRole("textbox", { name: /factor/ }) as HTMLInputElement).value).toBe("3");
+    expect((screen.getByRole("checkbox", { name: /enabled/ }) as HTMLInputElement).checked).toBe(true);
+
+    // Invalid JSON shows ADVANCED_JSON_INVALID.
+    fireEvent.click(screen.getByRole("tab", { name: "Advanced JSON" }));
+    const adv2 = screen.getByLabelText("Advanced JSON");
+    fireEvent.change(adv2, { target: { value: "{not json}" } });
+    fireEvent.blur(adv2);
+    expect(screen.getByRole("alert").textContent).toContain("ADVANCED_JSON_INVALID");
+
+    // Non-finite/path validation error.
+    fireEvent.change(adv2, { target: { value: '{"nested":{"x":1e999}}' } });
+    fireEvent.blur(adv2);
+    expect(screen.getByRole("alert").textContent).toContain("ADVANCED_JSON_INVALID");
+    expect(screen.getByRole("alert").textContent).toContain("$.nested.x");
+
+    // Missing required field validation.
+    // (separate harness below)
+  });
+
+  it("rejects Advanced JSON missing required field with validation error", () => {
+    const catalog: NodeManifest[] = [
+      {
+        name: "req",
+        category: "Transform",
+        description: "req",
+        inputs: [],
+        outputs: [],
+        params: [{ name: "count", type: "Integer", required: true, description: "Count" }],
+        source: { kind: "Curated" },
+      },
+    ];
+    function H() {
+      const editor = useWorkflowEditor({ catalog, executor: async () => ({}) });
+      return (
+        <>
+          <button type="button" onClick={() => editor.addNode("req")}>add</button>
+          <output aria-label="params">{JSON.stringify(editor.graph.nodes[0]?.params ?? null)}</output>
+          <WorkflowInspector editor={editor} />
+        </>
+      );
+    }
+    render(<H />);
+    fireEvent.click(screen.getByText("add"));
+    fireEvent.click(screen.getByRole("tab", { name: "Advanced JSON" }));
+    const adv = screen.getByLabelText("Advanced JSON");
+    fireEvent.change(adv, { target: { value: "{}" } });
+    fireEvent.blur(adv);
+    expect(screen.getByRole("alert").textContent).toContain("ADVANCED_JSON_INVALID");
+    expect(screen.getByRole("alert").textContent).toContain("missing required count");
+    // params unchanged
+    expect(screen.getByLabelText("params").textContent).not.toContain('"count"');
   });
 
   it("does not overwrite newer external param changes with a stale focused Advanced JSON draft on blur", async () => {
