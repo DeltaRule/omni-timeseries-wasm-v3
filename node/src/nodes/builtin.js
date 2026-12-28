@@ -765,6 +765,19 @@ function coerceCellValue(raw, missingMarkers) {
   return raw;
 }
 
+function normalizeTableMarkers(table, missingMarkers) {
+  if (!table || !Array.isArray(table.columns)) return table;
+  return {
+    ...table,
+    row_count: table.row_count ?? table.columns[0]?.values?.length ?? 0,
+    columns: table.columns.map((col) => ({
+      ...col,
+      values: Array.isArray(col.values) ? col.values.map((v) => coerceCellValue(v, missingMarkers)) : [],
+    })),
+    metadata: table.metadata ? JSON.parse(JSON.stringify(table.metadata)) : {},
+  };
+}
+
 function tableFromRowsObjects(headers, rows) {
   const columns = headers.map((name) => ({ name, type: 'Any', values: [] }));
   for (const row of rows) {
@@ -917,7 +930,11 @@ function ensureTable(value, context) {
 }
 
 function cloneSeriesSet(payload) {
-  return JSON.parse(JSON.stringify(payload, (k, v) => typeof v === 'bigint' ? Number(v) : v));
+  return JSON.parse(JSON.stringify(payload, (k, v) => {
+    if (typeof v === 'bigint') return Number(v);
+    if (typeof v === 'number' && Number.isNaN(v)) return 'NaN';
+    return v;
+  }));
 }
 
 function getSeriesValueColumns(seriesItem) {
@@ -970,7 +987,10 @@ function inputTable(context) {
       }
     }
     if (source.kind === 'Table') {
-      return { data: maybeSeriesFromTable(source, context.params || {}, context) };
+      const params = context.params || {};
+      const missingMarkers = params.missingMarkers ?? ['', 'NA', 'NaN', 'null'];
+      const normalized = normalizeTableMarkers(source, missingMarkers);
+      return { data: maybeSeriesFromTable(normalized, params, context) };
     }
     if (source.kind === 'TimeSeriesSet') {
       return { data: source };
@@ -980,8 +1000,11 @@ function inputTable(context) {
       return { data: { kind: 'TimeSeriesSet', series: ds.series } };
     }
     if (source.columns && Array.isArray(source.columns)) {
+      const params = context.params || {};
+      const missingMarkers = params.missingMarkers ?? ['', 'NA', 'NaN', 'null'];
       const table = { kind: 'Table', row_count: source.row_count ?? source.columns[0]?.values?.length ?? 0, columns: source.columns, metadata: source.metadata ?? {} };
-      return { data: maybeSeriesFromTable(table, context.params || {}, context) };
+      const normalized = normalizeTableMarkers(table, missingMarkers);
+      return { data: maybeSeriesFromTable(normalized, params, context) };
     }
     // try as dataset payload
     try {
@@ -1058,7 +1081,13 @@ function inputTable(context) {
           const ds = normalizeDatasetPayload(parsed, `inputs.${context.node.id}`);
           return { data: { kind: 'TimeSeriesSet', series: ds.series } };
         }
-        if (Array.isArray(parsed.columns)) return { data: { kind: 'Table', row_count: parsed.row_count ?? parsed.columns[0]?.values?.length ?? 0, columns: parsed.columns, metadata: parsed.metadata ?? {} } };
+        if (Array.isArray(parsed.columns)) {
+          const params = context.params || {};
+          const missingMarkers = params.missingMarkers ?? ['', 'NA', 'NaN', 'null'];
+          const table = { kind: 'Table', row_count: parsed.row_count ?? parsed.columns[0]?.values?.length ?? 0, columns: parsed.columns, metadata: parsed.metadata ?? {} };
+          const normalized = normalizeTableMarkers(table, missingMarkers);
+          return { data: maybeSeriesFromTable(normalized, params, context) };
+        }
       }
       throw nodeFailCode(context, ERROR_INPUT_PARSE, 'JSON input must be an array of objects or a dataset payload', { line: 1, column: 1 });
     }
@@ -1125,7 +1154,11 @@ function maybeSeriesFromTable(table, params, context) {
   const valueColumns = Array.isArray(params.valueColumns) ? params.valueColumns : [];
   const n = table.row_count ?? cols[0]?.values?.length ?? 0;
 
-  const isLong = wideOrLong === 'long' || (wideOrLong === 'auto' && seriesKeyColumns.length > 0 && (cols.some(c => c.name === 'value') || valueColumns.length === 1));
+  const nonKeyNonTimeCols = cols.filter(c => c.name !== timeColumn && !seriesKeyColumns.includes(c.name)).map(c => c.name);
+  if (wideOrLong === 'long' && seriesKeyColumns.length === 0) {
+    throw nodeFailCode(context, ERROR_SERIES_KEY_MISSING, 'seriesKeyColumns is required for long layout', { seriesKeyColumns });
+  }
+  const isLong = wideOrLong === 'long' || (wideOrLong === 'auto' && seriesKeyColumns.length > 0 && nonKeyNonTimeCols.length > 0);
   if (isLong) {
     // long format: seriesKeyColumns + timeColumn + value column(s)
     const keyCols = seriesKeyColumns.map(name => cols.find(c => c.name === name)).filter(Boolean);
@@ -1135,6 +1168,7 @@ function maybeSeriesFromTable(table, params, context) {
     }
     const valCols = (valueColumns.length > 0 ? valueColumns : cols.filter(c => c.name !== timeColumn && !seriesKeyColumns.includes(c.name)).map(c => c.name));
     const valueColObjs = valCols.map(name => cols.find(c => c.name === name)).filter(Boolean);
+    const extraCols = cols.filter(c => c.name !== timeColumn && !seriesKeyColumns.includes(c.name) && !valCols.includes(c.name));
     const groups = new Map();
     for (let i = 0; i < n; i++) {
       let t;
@@ -1144,21 +1178,28 @@ function maybeSeriesFromTable(table, params, context) {
       const keyText = keyParts.map(([k,v]) => `${k}=${v}`).join('|');
       for (const vc of valueColObjs) {
         const gkey = keyText + '||' + vc.name;
-        if (!groups.has(gkey)) groups.set(gkey, { keyParts, valueName: vc.name, timestamps_ms: [], values: [] });
+        if (!groups.has(gkey)) groups.set(gkey, { keyParts, valueName: vc.name, timestamps_ms: [], values: [], extras: new Map(extraCols.map(c => [c.name, []])) });
         const g = groups.get(gkey);
         g.timestamps_ms.push(t);
         const v = vc.values[i];
         // Values were already normalized by coerceCellValue() using missingMarkers.
         // Do not re-coerce empty strings here (would silently override marker config).
         g.values.push(v === undefined ? null : v);
+        for (const c of extraCols) {
+          if (!g.extras.has(c.name)) g.extras.set(c.name, []);
+          g.extras.get(c.name).push(c.values[i] === undefined ? null : c.values[i]);
+        }
       }
     }
     const series = [];
     for (const g of groups.values()) {
+      const dateFeatures = {};
+      for (const [name, vals] of g.extras.entries()) dateFeatures[name] = vals;
       series.push({
         metadata: { key: g.keyParts, unit: null, timezone: params.timezone || 'UTC', frequency: null, source_column: g.valueName, labels: {} },
         timestamps_ms: g.timestamps_ms,
         values: g.values,
+        ...(Object.keys(dateFeatures).length ? { date_features: dateFeatures } : {}),
       });
     }
     return { kind: 'TimeSeriesSet', series };
@@ -1166,12 +1207,14 @@ function maybeSeriesFromTable(table, params, context) {
 
   // wide format: time column + one or more value columns
   const valCols = (valueColumns.length > 0 ? valueColumns : cols.filter(c => c.name !== timeColumn && !seriesKeyColumns.includes(c.name)).map(c => c.name));
+  const extraCols = cols.filter(c => c.name !== timeColumn && !seriesKeyColumns.includes(c.name) && !valCols.includes(c.name));
   const series = [];
   for (const name of valCols) {
     const vc = cols.find(c => c.name === name);
     if (!vc) continue;
     const timestamps_ms = [];
     const values = [];
+    const extras = new Map(extraCols.map(c => [c.name, []]));
     for (let i = 0; i < n; i++) {
       let t;
       try { t = parseTimestampValue(timeCol.values[i], timeFormat, context, i + 2, timeColumn); }
@@ -1180,11 +1223,18 @@ function maybeSeriesFromTable(table, params, context) {
       const v = vc.values[i];
       // Values were already normalized by coerceCellValue() using missingMarkers.
       values.push(v === undefined ? null : v);
+      for (const c of extraCols) {
+        if (!extras.has(c.name)) extras.set(c.name, []);
+        extras.get(c.name).push(c.values[i] === undefined ? null : c.values[i]);
+      }
     }
+    const dateFeatures = {};
+    for (const [k, vals] of extras.entries()) dateFeatures[k] = vals;
     series.push({
       metadata: { key: [['series', name]], unit: null, timezone: params.timezone || 'UTC', frequency: null, source_column: name, labels: {} },
       timestamps_ms,
       values,
+      ...(Object.keys(dateFeatures).length ? { date_features: dateFeatures } : {}),
     });
   }
   if (series.length === 0) {
@@ -1316,11 +1366,11 @@ function addDates(context) {
       }
       if (input && input.kind === 'Table') {
         // Synthesize mode: no existing time column required. Build a series set using row indices as placeholders.
-        const tc = timeColumn;
-        if (tc) throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${tc}" not found`, { column: tc });
         const table = rawInput;
         const cols = table.columns || [];
         const byName = new Map(cols.map(c => [c.name, c]));
+        const tc = timeColumn;
+        if (tc && !byName.has(tc)) throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${tc}" not found`, { column: tc });
         const n = table.row_count ?? (cols[0]?.values?.length ?? 0);
         const seriesCol = byName.get('series_id') || byName.get('series') || byName.get('key');
         const valueCols = (Array.isArray(params.valueColumns) && params.valueColumns.length > 0)
@@ -1367,6 +1417,9 @@ function addDates(context) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported parseMode "${parseMode}"`, { parseMode });
   }
   const timezone = params.timezone || 'UTC';
+  try { new Intl.DateTimeFormat('en-US', { timeZone: timezone }); } catch (e) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, `invalid timezone "${timezone}"`, { timezone });
+  }
   const features = Array.isArray(params.features) ? params.features : ['year','month','week','day','hour','minute','second','dayOfWeek','dayOfYear','isWeekend','isBusinessDay','fourier','holiday'];
   const fourierPeriodsRaw = params.fourierPeriods ?? [];
   if (!Array.isArray(fourierPeriodsRaw)) {
@@ -1416,6 +1469,12 @@ function addDates(context) {
           return null;
         }
       };
+      if (fixedStepMs !== undefined && fixedStepMs !== null) {
+        const fsn = Number(fixedStepMs);
+        if (!Number.isFinite(fsn) || fsn <= 0) {
+          throw nodeFailCode(context, ERROR_INPUT_PARSE, 'fixedStepMs must be a positive number', { fixedStepMs });
+        }
+      }
       let step = (typeof fixedStepMs === 'number' && Number.isFinite(fixedStepMs) && fixedStepMs > 0) ? fixedStepMs : null;
       const rule = calendarRule || null;
       if (rule && !['hourly','daily','weekly','monthly','quarterly','yearly'].includes(rule)) {
@@ -1444,10 +1503,8 @@ function addDates(context) {
           step = 86400000;
         }
       }
-      const start = parsedAnchors.length > 0 ? Number(parsedAnchors[0]) : 0;
-      if (!Number.isFinite(start)) {
-        throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `invalid start timestamp for synthesis at row 1 column ${timeColumn}`, { line: 1, column: timeColumn });
-      }
+      let start = parsedAnchors.length > 0 ? Number(parsedAnchors[0]) : 0;
+      if (!Number.isFinite(start)) start = 0;
       if (useCalendar && rule) {
         times = ts.map((_, i) => {
           const t = addCalendarStep(start, rule, i);
@@ -1506,7 +1563,6 @@ function addDates(context) {
       if (want.has('dayOfWeek')) get('date_day_of_week')[i] = dayOfWeek;
       if (want.has('dayOfYear')) get('date_day_of_year')[i] = dayOfYear;
       if (want.has('isWeekend')) get('date_is_weekend')[i] = isWeekend;
-      if (want.has('isBusinessDay')) get('date_is_business_day')[i] = isWeekend ? 0 : 1;
 
       if (want.has('fourier')) {
         for (const period of fourierPeriods) {
@@ -1520,13 +1576,15 @@ function addDates(context) {
         }
       }
 
-      if (want.has('holiday')) {
+      {
         const region = holidayRegion || 'US';
         const key = `${month}-${day}`;
         const us = new Set(['1-1','7-4','12-25','12-31','11-11','6-19','2-14','1-19','5-25','9-7','11-26']);
         const uk = new Set(['1-1','12-25','12-26']);
         const set = region.toUpperCase() === 'UK' ? uk : us;
-        get(`date_holiday_${region}`)[i] = set.has(key) ? 1 : 0;
+        const isHoliday = set.has(key) ? 1 : 0;
+        if (want.has('holiday')) get(`date_holiday_${region}`)[i] = isHoliday;
+        if (want.has('isBusinessDay')) get('date_is_business_day')[i] = (isWeekend || isHoliday) ? 0 : 1;
       }
     }
 
@@ -1599,6 +1657,9 @@ function removeNans(context) {
   const maxGapRows = maxGapSpec ? maxGapSpec.rows : null;
   const maxGapMs = maxGapSpec ? maxGapSpec.ms : null;
   const columnsSel = params.columns ?? 'all-value';
+  if (columnsSel !== 'all-value' && !(Array.isArray(columnsSel) && columnsSel.every((c) => typeof c === 'string' && c.length > 0))) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'columns must be "all-value" or an array of non-empty strings', { columns: columnsSel });
+  }
   const perSeries = params.perSeries !== false; // accepted; per-series is the natural unit
   void perSeries;
 
@@ -1883,7 +1944,7 @@ function featureSelect(context) {
     }
   }
 
-  const targetName = target || (mode === 'supervised' ? valName : null);
+  const targetName = mode === 'supervised' ? (target || null) : null;
   if (mode === 'supervised') {
     if (!(targetName in columns)) {
       throw nodeFailCode(context, ERROR_FEATURE_TARGET_MISSING, `target column "${targetName}" not found`, { target: targetName });
@@ -2333,6 +2394,9 @@ function normalizeNode(context) {
   if (fitOn !== 'full' && fitOn !== 'train') throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported fitOn "${fitOn}"`, { fitOn });
   const lintLeakage = params.lintLeakage !== false;
   const columnsSel = params.columns ?? 'all-value';
+  if (columnsSel !== 'all-value' && !(Array.isArray(columnsSel) && columnsSel.every((c) => typeof c === 'string' && c.length > 0))) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'columns must be "all-value" or an array of non-empty strings', { columns: columnsSel });
+  }
   const out = cloneSeriesSet(input);
   const warnings = [];
   if (lintLeakage && fitOn === 'full') {
@@ -2355,6 +2419,7 @@ function normalizeNode(context) {
       // look for split/partition markers in date_features or metadata
       const split = (s.date_features && (s.date_features.split || s.date_features.partition || s.date_features.is_train)) || null;
       if (Array.isArray(split)) {
+        const hasSplit = true;
         const trainVals = [];
         for (let i=0;i<arr.length;i++) {
           const sv = split[i];
@@ -2362,6 +2427,7 @@ function normalizeNode(context) {
           if (isTrain && typeof arr[i] === 'number' && Number.isFinite(arr[i])) trainVals.push(arr[i]);
         }
         if (trainVals.length > 0) return trainVals;
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, `normalize fitOn=train requested but no valid training values found for series ${seriesKeyOf(s)}`, { fitOn, series: seriesKeyOf(s) });
       }
       throw nodeFailCode(context, ERROR_INPUT_PARSE, `normalize fitOn=train requested but no train split found for series ${seriesKeyOf(s)}`, { fitOn, series: seriesKeyOf(s) });
     };

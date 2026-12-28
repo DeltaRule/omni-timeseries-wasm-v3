@@ -974,6 +974,13 @@ fn curated_nodes() -> Vec<NodeManifest> {
                     "Timestamp parse mode when parsing",
                 ),
                 param(
+                    "valueColumns",
+                    ParamType::Json,
+                    false,
+                    Some(JsonValue::Array(Vec::new())),
+                    "Value columns to parse from table input",
+                ),
+                param(
                     "timezone",
                     ParamType::String,
                     false,
