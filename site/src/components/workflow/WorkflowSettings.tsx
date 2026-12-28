@@ -122,7 +122,10 @@ function NumericSettingField({
         type="text"
         inputMode="decimal"
         value={draft}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          if (localError) setLocalError(null);
+        }}
         onBlur={commit}
         aria-invalid={localError !== null}
         className="h-7 rounded border border-slate-300 px-1.5"
@@ -252,15 +255,18 @@ export function WorkflowSettings(props: WorkflowSettingsProps) {
           <input
             aria-label="timezone"
             value={tzDraft}
-            onChange={(e) => setTzDraft(e.target.value)}
+            onChange={(e) => {
+              setTzDraft(e.target.value);
+              if (error) setError(null);
+            }}
             onBlur={() => {
               if (!isEngineSettings({ ...state, timezone: tzDraft })) {
                 setError("SETTINGS_INVALID: invalid settings");
-                setTzDraft(state.timezone);
                 return;
               }
               update({ timezone: tzDraft });
             }}
+            aria-invalid={!!error && !isEngineSettings({ ...state, timezone: tzDraft })}
             className="h-7 rounded border border-slate-300 px-1.5"
           />
         </label>

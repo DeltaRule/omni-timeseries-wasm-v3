@@ -158,9 +158,18 @@ export function WorkflowTab({
   executor: executorOverride,
   rawInput,
 }: WorkflowTabProps) {
-  const reduceMotion = useReducedMotion();
+  const systemReduceMotion = useReducedMotion();
   const shortcutScopeRef = useRef<HTMLDivElement>(null);
   const [settings, setSettings] = useState<EngineSettings>(() => loadEngineSettings());
+  const reduceMotion = systemReduceMotion || settings.reduceMotion;
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const root = document.documentElement;
+    const theme = settings.theme;
+    if (theme === "dark") root.classList.add("dark");
+    else if (theme === "light") root.classList.remove("dark");
+    else root.classList.toggle("dark", window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ?? false);
+  }, [settings.theme]);
   const localExecutor = useMemo(
     () => createLocalExecutor({ wasm, sampleSeries, rawInput }),
     [wasm, sampleSeries, rawInput],

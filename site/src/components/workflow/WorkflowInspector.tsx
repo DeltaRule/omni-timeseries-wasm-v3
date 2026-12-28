@@ -441,6 +441,8 @@ function ParamTabs({
         <button
           type="button"
           role="tab"
+          id="param-tab-form"
+          aria-controls="param-panel-form"
           aria-selected={tab === "form"}
           onClick={() => setTab("form")}
           onKeyDown={(e) => {
@@ -456,6 +458,8 @@ function ParamTabs({
         <button
           type="button"
           role="tab"
+          id="param-tab-advanced"
+          aria-controls="param-panel-advanced"
           aria-selected={tab === "advanced"}
           onClick={() => setTab("advanced")}
           onKeyDown={(e) => {
@@ -470,7 +474,7 @@ function ParamTabs({
         </button>
       </div>
       {tab === "form" ? (
-        <div className="space-y-2">
+        <div role="tabpanel" id="param-panel-form" aria-labelledby="param-tab-form" className="space-y-2">
           {specs.map((spec) => (
             <ParamField
               key={spec.name}
@@ -481,7 +485,9 @@ function ParamTabs({
           ))}
         </div>
       ) : (
-        <AdvancedJsonEditor params={params} specs={specs} onChange={onAdvancedChange} />
+        <div role="tabpanel" id="param-panel-advanced" aria-label="Advanced JSON editor">
+          <AdvancedJsonEditor params={params} specs={specs} onChange={onAdvancedChange} />
+        </div>
       )}
     </div>
   );
