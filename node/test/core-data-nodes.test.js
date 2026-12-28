@@ -284,3 +284,91 @@ test('dirty weather fixture: irregular gap preserved and no silent coercion', as
   const wind = out.series.find((s) => s?.metadata?.source_column === 'wind_kph');
   assert.ok(wind.values[2] === 'NaN' || Number.isNaN(wind.values[2])); // NaN marker
 });
+
+test('input.table applies params to pre-parsed Table/Dataset inputs (no bypass)', async () => {
+  const table = {
+    kind: 'Table',
+    row_count: 3,
+    columns: [
+      { name: 'time', type: 'Utf8', values: ['2024-01-01T00:00:00Z','2024-01-01T01:00:00Z','2024-01-01T02:00:00Z'] },
+      { name: 'temp', type: 'Float64', values: [1,2,3] },
+      { name: 'humidity', type: 'Float64', values: [10,20,30] },
+    ],
+    metadata: {},
+  };
+  const r = await run(workflow([
+    { id: 'in', kind: 'input.table', params: { timeColumn: 'time', timeFormat: 'iso', valueColumns: ['temp'] }, position: null },
+  ]), { raw0: table });
+  assert.equal(r.outputs.in.data.kind, 'TimeSeriesSet');
+  assert.equal(r.outputs.in.data.series.length, 1);
+  assert.equal(r.outputs.in.data.series[0].metadata.source_column, 'temp');
+  assert.deepEqual(r.outputs.in.data.series[0].timestamps_ms, [
+    Date.parse('2024-01-01T00:00:00Z'),
+    Date.parse('2024-01-01T01:00:00Z'),
+    Date.parse('2024-01-01T02:00:00Z'),
+  ]);
+
+  // pre-parsed Dataset input is normalized (not bypassed)
+  const ds = {
+    kind: 'Dataset',
+    dataset: { timezone: null, frequency: null, source: null, labels: {} },
+    series: [{ metadata: { key: [['series', 'a']], unit: null, timezone: null, frequency: null, source_column: 'value', labels: {} }, timestamps_ms: [0, 1], values: [1, 2] }],
+  };
+  const r2 = await run(workflow([{ id: 'in', kind: 'input.table', params: {}, position: null }]), { raw0: ds });
+  assert.equal(r2.outputs.in.data.kind, 'TimeSeriesSet');
+  assert.equal(r2.outputs.in.data.series.length, 1);
+});
+
+test('resample drops misaligned date_features after bucket alignment', async () => {
+  const ds = { kind:'Dataset', dataset:{timezone:null,frequency:null,source:null,labels:{}}, series:[{
+    metadata:{key:[['series','a']],unit:null,timezone:null,frequency:null,source_column:'value',labels:{}},
+    timestamps_ms:[0,1000,2000,3000], values:[1,2,3,4]
+  }]};
+  const r = await run(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'d', kind:'transform.add_dates', params:{ parseMode:'parse', features:['hour','minute'] }, position:null },
+    { id:'rs', kind:'transform.resample', params:{ frequency:'2000', aggregation:'mean', gapPolicy:'null' }, position:null },
+  ], [edge('e1','in','series','d','data'), edge('e2','d','data','rs','data')]), { raw0: ds });
+  const s = r.outputs.rs.data.series[0];
+  assert.deepEqual(s.timestamps_ms, [0,2000]);
+  assert.deepEqual(s.values, [1.5, 3.5]);
+  // Old date_features were length 4; resampled series is length 2, so they must be removed.
+  assert.ok(!s.date_features || Object.values(s.date_features).every((arr) => !Array.isArray(arr) || arr.length === s.timestamps_ms.length));
+});
+
+test('feature.select applies selection to output data series', async () => {
+  const ds = { kind:'Dataset', dataset:{timezone:null,frequency:null,source:null,labels:{}}, series:[
+    { metadata:{key:[['series','constant']],unit:null,timezone:null,frequency:null,source_column:'constant',labels:{}}, timestamps_ms:[0,1,2,3,4], values:[1,1,1,1,1] },
+    { metadata:{key:[['series','varying']],unit:null,timezone:null,frequency:null,source_column:'varying',labels:{}}, timestamps_ms:[0,1,2,3,4], values:[1,2,3,4,5] },
+  ]};
+  const r = await run(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'fs', kind:'feature.select', params:{ mode:'unsupervised', method:'pearson', topK:1 }, position:null },
+  ], [edge('e1','in','series','fs','data')]), { raw0: ds });
+  assert.equal(r.status, 'ok');
+  assert.equal(r.outputs.fs.data.series.length, 1);
+  assert.equal(r.outputs.fs.data.series[0].metadata.source_column, 'varying');
+});
+
+test('rolling/lag and fourier reject invalid bounds/params', async () => {
+  const ds = { kind:'Dataset', dataset:{timezone:null,frequency:null,source:null,labels:{}}, series:[{
+    metadata:{key:[['series','a']],unit:null,timezone:null,frequency:null,source_column:'value',labels:{}},
+    timestamps_ms:[0,1,2], values:[1,2,3]
+  }]};
+  await assert.rejects(() => run(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'rl', kind:'transform.rolling_lag', params:{ window:2, lags:[1, -1] }, position:null },
+  ], [edge('e1','in','series','rl','data')]), { raw0: ds }), /positive integers/);
+  await assert.rejects(() => run(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'rl', kind:'transform.rolling_lag', params:{ window:2, aggregations:['nope'] }, position:null },
+  ], [edge('e1','in','series','rl','data')]), { raw0: ds }), /unsupported rolling aggregation/);
+  await assert.rejects(() => run(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'d', kind:'transform.add_dates', params:{ features:['fourier'], fourierPeriods:[7], fourierOrder:999 }, position:null },
+  ], [edge('e1','in','series','d','data')]), { raw0: ds }), /fourierOrder/);
+  await assert.rejects(() => run(workflow([
+    { id:'in', kind:'input.timeseries', params:{}, position:null },
+    { id:'d', kind:'transform.add_dates', params:{ features:['fourier'], fourierPeriods:[-1], fourierOrder:2 }, position:null },
+  ], [edge('e1','in','series','d','data')]), { raw0: ds }), /fourierPeriods/);
+});

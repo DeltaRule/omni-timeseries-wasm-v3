@@ -282,6 +282,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     [port('data', 'TimeSeriesSet', 'Series set with canonical time and date features')],
     [
       param('timeColumn', 'String', false, undefined, 'Existing time column to parse'),
+      param('timeFormat', 'Enum(auto|iso|epoch_ms|epoch_s|custom)', false, 'auto', 'Timestamp parse mode when parsing'),
       param('timezone', 'String', false, 'UTC', 'Timezone for parsing/local calendar features'),
       param('parseMode', 'Enum(parse|synthesize)', false, 'parse', 'Parse existing timestamps or synthesize a grid'),
       param('frequency', 'Enum(auto|fixed|calendar)', false, 'auto', 'Synthesis frequency mode'),

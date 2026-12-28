@@ -952,8 +952,15 @@ function inputTable(context) {
         throw nodeFailCode(context, ERROR_INPUT_PARSE, e.message);
       }
     }
-    if (source.kind === 'Table' || source.kind === 'Dataset' || source.kind === 'TimeSeriesSet') {
+    if (source.kind === 'Table') {
+      return { data: maybeSeriesFromTable(source, context.params || {}, context) };
+    }
+    if (source.kind === 'TimeSeriesSet') {
       return { data: source };
+    }
+    if (source.kind === 'Dataset') {
+      const ds = normalizeDatasetPayload(source, `inputs.${context.node.id}`);
+      return { data: { kind: 'TimeSeriesSet', series: ds.series } };
     }
     if (source.columns && Array.isArray(source.columns)) {
       const table = { kind: 'Table', row_count: source.row_count ?? source.columns[0]?.values?.length ?? 0, columns: source.columns, metadata: source.metadata ?? {} };
@@ -1317,8 +1324,25 @@ function addDates(context) {
   }
   const timezone = params.timezone || 'UTC';
   const features = Array.isArray(params.features) ? params.features : ['year','month','week','day','hour','minute','second','dayOfWeek','dayOfYear','isWeekend','isBusinessDay'];
-  const fourierPeriods = Array.isArray(params.fourierPeriods) ? params.fourierPeriods : [];
-  const fourierOrder = numberParam(params, 'fourierOrder', 2);
+  const fourierPeriodsRaw = params.fourierPeriods ?? [];
+  if (!Array.isArray(fourierPeriodsRaw)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'fourierPeriods must be an array of positive numbers', { fourierPeriods: fourierPeriodsRaw });
+  }
+  if (fourierPeriodsRaw.length > 64) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'fourierPeriods has too many entries (max 64)', { count: fourierPeriodsRaw.length });
+  }
+  const fourierPeriods = fourierPeriodsRaw.map((p) => {
+    const n = Number(p);
+    if (!Number.isFinite(n) || n <= 0 || n > 1e6) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, 'fourierPeriods entries must be finite numbers > 0 and <= 1000000', { period: p });
+    }
+    return n;
+  });
+  const fourierOrderRaw = params.fourierOrder ?? 2;
+  const fourierOrder = Number(fourierOrderRaw);
+  if (!Number.isInteger(fourierOrder) || fourierOrder < 0 || fourierOrder > 64) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'fourierOrder must be an integer between 0 and 64', { fourierOrder: fourierOrderRaw });
+  }
   const holidayRegion = params.holidayRegion || null;
   const fixedStepMs = params.fixedStepMs;
   const calendarRule = params.calendarRule || null;
@@ -1908,8 +1932,37 @@ function featureSelect(context) {
   // build output data: keep selected features (for single-series simple case preserve metadata)
   const selectedNames = new Set(rows.filter(r=>r.selected).map(r=>r.feature));
   const out = cloneSeriesSet(input);
+  const seriesNamesForSelection = (s, idx) => {
+    const names = new Set();
+    const sc = s?.metadata?.source_column;
+    if (sc) names.add(sc);
+    const k = seriesKeyOf(s) || `series_${idx}`;
+    names.add(`series_${String(k).replace(/[^A-Za-z0-9_]/g,'_')}`);
+    const keyParts = s?.metadata?.key;
+    if (Array.isArray(keyParts) && keyParts.length > 0) {
+      const last = keyParts[keyParts.length - 1];
+      const labelVal = Array.isArray(last) ? last[1] : null;
+      if (labelVal && typeof labelVal === 'string') names.add(labelVal);
+    }
+    // base series may be referenced by its source_column/value name
+    if (idx === 0) {
+      const baseName = s?.metadata?.source_column || 'value';
+      names.add(baseName);
+    }
+    return Array.from(names);
+  };
   // preserve metadata; filter date_features and optionally annotate
-  for (const s of (out.series || [])) {
+  const keptSeries = [];
+  for (let idx = 0; idx < (out.series || []).length; idx++) {
+    const s = out.series[idx];
+    const names = seriesNamesForSelection(s, idx);
+    const isTarget = targetName && names.includes(targetName);
+    const isSelected = names.some(n => selectedNames.has(n));
+    // If this series was not considered as a selectable feature name at all, keep conservatively.
+    const considered = names.some(n => (n in columns) || rows.some(r => r.feature === n) || n === targetName);
+    if (!isSelected && !isTarget && considered) {
+      continue;
+    }
     if (s.date_features && typeof s.date_features === 'object') {
       const next = {};
       for (const [k,v] of Object.entries(s.date_features)) {
@@ -1918,7 +1971,9 @@ function featureSelect(context) {
       s.date_features = next;
     }
     s.metadata = { ...(s.metadata || {}), labels: { ...((s.metadata||{}).labels||{}), feature_selection_target: String(targetName), feature_selection_method: method } };
+    keptSeries.push(s);
   }
+  out.series = keptSeries;
   out.feature_ranking = rows;
   out.warnings = warnings;
 
@@ -2237,6 +2292,10 @@ function resampleNode(context) {
     }
     s.timestamps_ms = newTimes;
     s.values = newVals;
+    if (s.date_features && typeof s.date_features === 'object') {
+      // Resampling changes row alignment; existing date_features no longer match.
+      delete s.date_features;
+    }
   }
   return { data: out };
 }
@@ -2330,11 +2389,51 @@ function normalizeNode(context) {
 function rollingLagNode(context) {
   const input = ensureSeriesSet(context.inputs.data, context);
   const params = context.params || {};
-  const window = params.window === null || params.window === undefined ? null : Number(params.window);
-  const minPeriods = params.minPeriods === null || params.minPeriods === undefined ? 1 : Number(params.minPeriods);
+  const windowRaw = params.window;
+  const window = windowRaw === null || windowRaw === undefined ? null : Number(windowRaw);
+  if (window !== null && (!Number.isInteger(window) || window <= 0 || window > 100000)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'window must be a positive integer <= 100000', { window: windowRaw });
+  }
+  const minPeriodsRaw = params.minPeriods;
+  const minPeriods = minPeriodsRaw === null || minPeriodsRaw === undefined ? 1 : Number(minPeriodsRaw);
+  if (!Number.isInteger(minPeriods) || minPeriods < 1 || minPeriods > 100000) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'minPeriods must be a positive integer <= 100000', { minPeriods: minPeriodsRaw });
+  }
+  if (window !== null && minPeriods > window) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'minPeriods must be <= window', { minPeriods, window });
+  }
   const aggregations = Array.isArray(params.aggregations) ? params.aggregations : ['mean'];
-  const lags = Array.isArray(params.lags) ? params.lags.map(Number) : [];
-  const leads = Array.isArray(params.leads) ? params.leads.map(Number) : [];
+  const allowedAgg = new Set(['mean', 'sum', 'min', 'max', 'std']);
+  if (aggregations.length > 16) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'too many aggregations (max 16)', { count: aggregations.length });
+  }
+  for (const agg of aggregations) {
+    if (typeof agg !== 'string' || !allowedAgg.has(agg)) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported rolling aggregation "${agg}"`, { aggregation: agg });
+    }
+  }
+  const parseStepList = (name, arrRaw, maxCount = 256, maxValue = 100000) => {
+    const arr = Array.isArray(arrRaw) ? arrRaw : [];
+    if (arr.length > maxCount) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `${name} has too many entries (max ${maxCount})`, { count: arr.length });
+    }
+    const outList = [];
+    for (const v of arr) {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n <= 0 || n > maxValue) {
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, `${name} entries must be positive integers <= ${maxValue}`, { value: v });
+      }
+      outList.push(n);
+    }
+    return outList;
+  };
+  const lags = parseStepList('lags', params.lags);
+  const leads = parseStepList('leads', params.leads);
+  const columnsSel = params.columns ?? 'all-value';
+  if (columnsSel !== 'all-value' && !(Array.isArray(columnsSel) && columnsSel.every((c) => typeof c === 'string' && c.length > 0))) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'columns must be "all-value" or an array of non-empty strings', { columns: columnsSel });
+  }
+  const shouldApply = (name) => columnsSel === 'all-value' || (Array.isArray(columnsSel) && columnsSel.includes(name));
   const warnings = [];
   if (leads.length > 0) warnings.push({ code: WARN_LEAKAGE, message: 'Lead features use future values and may cause leakage; use only for analysis, not model inputs.' });
   const out = cloneSeriesSet(input);
@@ -2342,44 +2441,46 @@ function rollingLagNode(context) {
   for (const s of (out.series || [])) {
     const vals = (s.values || []).map(v => toNum(v));
     const nameBase = s?.metadata?.source_column || 'value';
+    if (!shouldApply(nameBase)) continue;
     if (!s.date_features) s.date_features = {};
     // lags
-    for (const lag of lags) {
-      const L = Math.trunc(lag);
-      if (L <= 0) continue;
+    for (const L of lags) {
       const arr = new Array(vals.length).fill(null);
-      for (let i=0;i<vals.length;i++){ const j=i-L; if (j>=0) arr[i]=vals[j]; }
+      for (let i = 0; i < vals.length; i++) { const j = i - L; if (j >= 0) arr[i] = vals[j]; }
       s.date_features[`${nameBase}_lag_${L}`] = arr;
     }
     // leads
-    for (const lead of leads) {
-      const L = Math.trunc(lead);
-      if (L <= 0) continue;
+    for (const L of leads) {
       const arr = new Array(vals.length).fill(null);
-      for (let i=0;i<vals.length;i++){ const j=i+L; if (j<vals.length) arr[i]=vals[j]; }
+      for (let i = 0; i < vals.length; i++) { const j = i + L; if (j < vals.length) arr[i] = vals[j]; }
       s.date_features[`${nameBase}_lead_${L}`] = arr;
     }
     // rolling
     if (window && window > 0) {
       for (const agg of aggregations) {
         const arr = new Array(vals.length).fill(null);
-        for (let i=0;i<vals.length;i++){
+        for (let i = 0; i < vals.length; i++) {
           const start = Math.max(0, i - window + 1);
-          const w = vals.slice(start, i+1).filter(v=>typeof v==='number' && Number.isFinite(v));
-          if (w.length < minPeriods) { arr[i]=null; continue; }
-          if (agg === 'mean') arr[i]=w.reduce((a,b)=>a+b,0)/w.length;
-          else if (agg === 'sum') arr[i]=w.reduce((a,b)=>a+b,0);
-          else if (agg === 'min') arr[i]=Math.min(...w);
-          else if (agg === 'max') arr[i]=Math.max(...w);
+          const w = [];
+          for (let j = start; j <= i; j++) {
+            const v = vals[j];
+            if (typeof v === 'number' && Number.isFinite(v)) w.push(v);
+          }
+          if (w.length < minPeriods) { arr[i] = null; continue; }
+          if (agg === 'mean') arr[i] = w.reduce((a, b) => a + b, 0) / w.length;
+          else if (agg === 'sum') arr[i] = w.reduce((a, b) => a + b, 0);
+          else if (agg === 'min') { let m = w[0]; for (let k = 1; k < w.length; k++) if (w[k] < m) m = w[k]; arr[i] = m; }
+          else if (agg === 'max') { let m = w[0]; for (let k = 1; k < w.length; k++) if (w[k] > m) m = w[k]; arr[i] = m; }
           else if (agg === 'std') {
-            const m=w.reduce((a,b)=>a+b,0)/w.length; arr[i]=Math.sqrt(w.reduce((a,b)=>a+(b-m)*(b-m),0)/w.length);
-          } else arr[i]=null;
+            const m = w.reduce((a, b) => a + b, 0) / w.length;
+            arr[i] = Math.sqrt(w.reduce((a, b) => a + (b - m) * (b - m), 0) / w.length);
+          }
         }
         s.date_features[`${nameBase}_roll_${agg}_${window}`] = arr;
       }
     }
   }
-  if (warnings.length) out.warnings = [...(out.warnings||[]), ...warnings];
+  if (warnings.length) out.warnings = [...(out.warnings || []), ...warnings];
   return { data: out };
 }
 const EXECUTORS = {
