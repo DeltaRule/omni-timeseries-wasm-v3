@@ -3149,7 +3149,9 @@ function temporalSplitNode(context) {
   }
 
   if (mode === 'kfold' || mode === 'rolling') {
-    // Produce fold_<i>_train/test. Also produce overall train/test as first/last convenience.
+    // Produce fold_<i>_train/test. Also produce overall train/test as last fold.
+    // Both modes are forward-chaining (no future leakage): train is strictly before test.
+    // rolling: expanding train window. kfold: expanding folds over K contiguous test blocks.
     const refN = seriesList[0] ? (seriesList[0].timestamps_ms || []).length : 0;
     if (refN === 0 && seriesList.length === 0) {
       allOutputs.train = makeOutput([]);
@@ -3163,31 +3165,23 @@ function temporalSplitNode(context) {
       for (const s of seriesList) {
         const n = (s.timestamps_ms || []).length;
         const foldSize = Math.max(1, Math.floor(n / (foldCount + 1)));
-        let testStart, testEnd, trainEnd;
+        let testStart, testEnd;
         if (mode === 'rolling') {
-          // expanding/rolling origin
+          // expanding/rolling origin: train grows, fixed-size test window slides forward
           testStart = foldSize * (f + 1);
           testEnd = Math.min(n, testStart + foldSize);
-          trainEnd = Math.max(0, testStart - gap);
         } else {
-          // kfold over time: contiguous blocks
-          testStart = foldSize * f;
+          // kfold (time-series): K forward-chaining folds, each test is a contiguous future block
+          // and train is only prior data (no leakage from after test block).
+          testStart = foldSize * (f + 1);
           testEnd = (f === foldCount - 1) ? n : Math.min(n, testStart + foldSize);
-          trainEnd = n; // for kfold, train is everything except test block (time-series kfold variant)
         }
+        const trainEnd = Math.max(0, testStart - gap);
         const trainMask = new Array(n).fill(false);
         const testMask = new Array(n).fill(false);
         for (let i = 0; i < n; i++) {
-          const inTest = i >= testStart && i < testEnd;
-          if (inTest) { testMask[i] = true; continue; }
-          if (mode === 'rolling') {
-            if (i < trainEnd) trainMask[i] = true;
-          } else {
-            // kfold: all non-test are train (except gap around test)
-            const beforeGap = i < (testStart - gap);
-            const afterGap = i >= (testEnd + gap);
-            if (beforeGap || afterGap) trainMask[i] = true;
-          }
+          if (i >= testStart && i < testEnd) { testMask[i] = true; continue; }
+          if (i < trainEnd) trainMask[i] = true; // only past data, never future
         }
         trainSeries.push(sliceSeriesByMask(s, trainMask, 'train'));
         testSeries.push(sliceSeriesByMask(s, testMask, 'test'));
@@ -3195,7 +3189,7 @@ function temporalSplitNode(context) {
       allOutputs[`fold_${f}_train`] = makeOutput(trainSeries);
       allOutputs[`fold_${f}_test`] = makeOutput(testSeries);
     }
-    // overall train/test = last fold (common convention) or first; use last fold
+    // overall train/test = last fold (common convention)
     const last = foldCount - 1;
     allOutputs.train = allOutputs[`fold_${last}_train`];
     allOutputs.test = allOutputs[`fold_${last}_test`];
@@ -3435,22 +3429,24 @@ function mergeNode(context) {
     throw nodeFailCode(context, ERROR_MERGE_SCHEMA_MISMATCH, 'join mode currently requires "time" in joinKeys', { joinKeys });
   }
 
-  // Group series by series key across inputs
+  // Group series by series key across inputs.
+  // Always group by series identity to keep multi-series datasets separate;
+  // joinKeys controls row alignment (time/seriesKey columns) within each group.
   const byKey = new Map(); // key -> array of {entryIndex, series}
   const keyOrder = [];
   const addSeries = (entryIndex, s) => {
-    const k = joinOnSeriesKey ? (seriesKeyOf(s) || `__idx_${entryIndex}`) : '__all__';
+    const k = seriesKeyOf(s) || `__idx_${entryIndex}`;
     if (!byKey.has(k)) { byKey.set(k, []); keyOrder.push(k); }
     byKey.get(k).push({ entryIndex, series: s });
   };
-  inputs.forEach((entry, i) => {
+  inputs.forEach((entry) => {
     const list = entry.value.series || [];
-    if (list.length === 0) {
-      // no series - ignore
-    }
     for (const s of list) addSeries(entry.index, s);
   });
-  if (keyOrder.length === 0) keyOrder.push('__all__');
+  if (keyOrder.length === 0) {
+    // No series at all - produce empty result.
+    keyOrder.push('__all__');
+  }
 
   const mergedSeries = [];
   const fillReports = [];

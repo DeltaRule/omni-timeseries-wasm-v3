@@ -29,7 +29,7 @@ test('v1 workflows parse, validate and round-trip canonically', () => {
   assert.deepEqual(topologicalOrder(workflow), ['c0', 'o0']);
   const text = workflowToJsonText(workflow);
   assert.equal(workflowToJsonText(migrateWorkflow(text)), text);
-  assert.deepEqual(validateWorkflow(text), { valid: true, errors: [], workflow });
+  assert.deepEqual(validateWorkflow(text), { valid: true, errors: [], warnings: [], workflow });
 });
 
 test('the foundation golden workflow JSON round-trips byte-for-byte', () => {

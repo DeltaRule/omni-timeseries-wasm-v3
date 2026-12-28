@@ -674,16 +674,151 @@ function validationEntry(error) {
   };
 }
 
+const FIT_DEPENDENT_KINDS = new Set([
+  'transform.normalize',
+  'feature.select',
+  'clean.impute',
+  'transform.impute',
+]);
+
+function isTrainPort(port) {
+  return port === 'train' || /^fold_\d+_train$/.test(port);
+}
+function isTestPort(port) {
+  return port === 'test' || /^fold_\d+_test$/.test(port);
+}
+
+/**
+ * Leakage lint: warn/error when fit-dependent nodes consume full/pre-split data
+ * or test-split data. Predict internal holdout is exempt.
+ * Returns array of {code, nodeId, message, details}.
+ */
+export function lintWorkflow(workflow) {
+  const warnings = [];
+  if (!workflow || !Array.isArray(workflow.nodes) || !Array.isArray(workflow.edges)) return warnings;
+  const nodes = new Map(workflow.nodes.map((n) => [n.id, n]));
+  const edgesByTo = new Map();
+  for (const e of workflow.edges) {
+    const key = e?.to?.node;
+    if (!key) continue;
+    if (!edgesByTo.has(key)) edgesByTo.set(key, []);
+    edgesByTo.get(key).push(e);
+  }
+  const hasTemporalSplit = workflow.nodes.some((n) => n && n.kind === 'transform.temporal_split');
+
+  // Determine provenance of a (node, port) value: 'train' | 'test' | 'full' | 'unknown'
+  const provenanceCache = new Map();
+  function provenance(nodeId, port, stack = new Set()) {
+    const cacheKey = `${nodeId}\u0000${port}`;
+    if (provenanceCache.has(cacheKey)) return provenanceCache.get(cacheKey);
+    if (stack.has(cacheKey)) return 'unknown';
+    stack.add(cacheKey);
+    const node = nodes.get(nodeId);
+    if (!node) return 'unknown';
+    if (node.kind === 'transform.temporal_split') {
+      const p = isTrainPort(port) ? 'train' : (isTestPort(port) ? 'test' : 'unknown');
+      provenanceCache.set(cacheKey, p);
+      return p;
+    }
+    // Trace upstream through edges into this node's inputs. If any upstream is test -> test.
+    // If all upstream are train -> train. If any full/pre-split source and no split boundary -> full.
+    const inEdges = edgesByTo.get(nodeId) || [];
+    if (inEdges.length === 0) {
+      // source/input node: if graph has a temporal split elsewhere, this is pre-split/full data
+      const p = hasTemporalSplit ? 'full' : 'unknown';
+      provenanceCache.set(cacheKey, p);
+      return p;
+    }
+    let sawTrain = false;
+    let sawTest = false;
+    let sawFull = false;
+    let sawUnknown = false;
+    for (const e of inEdges) {
+      const up = provenance(e.from.node, e.from.port, stack);
+      if (up === 'train') sawTrain = true;
+      else if (up === 'test') sawTest = true;
+      else if (up === 'full') sawFull = true;
+      else sawUnknown = true;
+    }
+    let p = 'unknown';
+    if (sawTest) p = 'test';
+    else if (sawFull) p = 'full';
+    else if (sawTrain && !sawUnknown) p = 'train';
+    else if (sawTrain) p = 'train'; // conservative
+    else p = hasTemporalSplit ? 'full' : 'unknown';
+    provenanceCache.set(cacheKey, p);
+    return p;
+  }
+
+  for (const node of workflow.nodes) {
+    if (!node || typeof node !== 'object') continue;
+    const kind = node.kind;
+    const isFitDependent = FIT_DEPENDENT_KINDS.has(kind) || /imput/i.test(String(kind));
+    if (!isFitDependent) continue;
+    // Predict internal holdout is exempt
+    if (kind === 'model.predict' || kind === 'predict' || kind === 'forecast.ar') continue;
+    // For normalize, fitOn=train is explicitly safe (no fit leakage)
+    if (kind === 'transform.normalize' && (node.params?.fitOn ?? 'full') === 'train') continue;
+
+    const inEdges = edgesByTo.get(node.id) || [];
+    // Find the data-bearing input edge(s)
+    const dataEdges = inEdges.filter((e) => e?.to?.port === 'data' || e?.to?.port === 'series' || e?.to?.port === 'input');
+    const edgesToCheck = dataEdges.length > 0 ? dataEdges : inEdges;
+    for (const e of edgesToCheck) {
+      const src = nodes.get(e.from.node);
+      const srcKind = src?.kind;
+      const prov = provenance(e.from.node, e.from.port);
+      if (prov === 'test') {
+        warnings.push({
+          code: 'LEAKAGE_RISK',
+          nodeId: node.id,
+          message: `${kind} node "${node.id}" consumes test-split data from ${e.from.node}:${e.from.port}; fit/selection must not use test data.`,
+          details: { nodeId: node.id, nodeType: kind, sourceNode: e.from.node, sourcePort: e.from.port, provenance: prov },
+        });
+      } else if (prov === 'full' && hasTemporalSplit) {
+        // Full/pre-split data feeds a fit-dependent node while a temporal split exists.
+        // This is leakage when the split is meant to separate train/test.
+        const isBeforeSplit = !isTrainPort(e.from.port) && srcKind !== 'transform.temporal_split';
+        if (isBeforeSplit) {
+          warnings.push({
+            code: 'LEAKAGE_RISK',
+            nodeId: node.id,
+            message: `${kind} node "${node.id}" consumes full/pre-split data while a temporal split exists; fit on train split only (or place before split only when intentional).`,
+            details: { nodeId: node.id, nodeType: kind, sourceNode: e.from.node, sourcePort: e.from.port, provenance: prov },
+          });
+        }
+      }
+    }
+
+    // Special case: normalize with fitOn=full and there is a temporal split in graph
+    if (kind === 'transform.normalize' && (node.params?.fitOn ?? 'full') === 'full' && hasTemporalSplit) {
+      // if it consumes train-only data it's still suspicious if fitOn=full? fitOn=full means compute stats on full.
+      // warn regardless when in a graph with a split.
+      const already = warnings.some((w) => w.nodeId === node.id);
+      if (!already) {
+        warnings.push({
+          code: 'LEAKAGE_RISK',
+          nodeId: node.id,
+          message: `transform.normalize node "${node.id}" uses fitOn=full in a workflow with temporal_split; prefer fitOn=train to avoid leakage.`,
+          details: { nodeId: node.id, nodeType: kind, fitOn: 'full' },
+        });
+      }
+    }
+  }
+  return warnings;
+}
+
 /**
  * Validate any workflow-shaped value without throwing.
  *
- * @returns {{valid:boolean, errors:Array<{code:string,path:string,message:string}>, workflow?:object}}
+ * @returns {{valid:boolean, errors:Array<{code:string,path:string,message:string}>, warnings?:Array<object>, workflow?:object}}
  */
 export function validateWorkflow(workflow) {
   try {
     const parsed = migrateWorkflow(workflow);
     validateWorkflowGraph(parsed);
-    return { valid: true, errors: [], workflow: parsed };
+    const warnings = lintWorkflow(parsed);
+    return { valid: true, errors: [], warnings, workflow: parsed };
   } catch (error) {
     return { valid: false, errors: [validationEntry(error)], workflow: undefined };
   }

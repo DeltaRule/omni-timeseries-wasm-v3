@@ -197,6 +197,55 @@ describe("graph reconciliation", () => {
       WORKFLOW_ERROR.NODE_TYPE_UNKNOWN,
     );
   });
+
+  it("invalidates removed dynamic ports on selection change but preserves edges for undo", () => {
+    const splitManifest: NodeManifest = {
+      name: "transform.split_columns",
+      category: "Transform",
+      description: "split",
+      inputs: [{ name: "data", type: "Table", optional: false, description: "" }],
+      outputs: [],
+      params: [],
+      source: { kind: "Curated" },
+      dynamicOutputs: [
+        { prefix: "out:col:", type: "TimeSeriesSet", optional: false, description: "col" },
+      ],
+    };
+    const sinkManifest = manifest("sink", [
+      { name: "series", type: "TimeSeriesSet", optional: false, description: "" },
+    ]);
+    const lookup = manifestMap([splitManifest, sinkManifest]);
+    const g: WorkflowGraph = {
+      nodes: [
+        { id: "s", kind: "transform.split_columns", params: { valueColumns: ["temp", "humidity"] }, position: { x: 0, y: 0 } },
+        { id: "t1", kind: "sink", params: {}, position: { x: 0, y: 0 } },
+        { id: "t2", kind: "sink", params: {}, position: { x: 0, y: 0 } },
+      ],
+      edges: [
+        { id: "e1", from: { node: "s", port: "out:col:temp" }, to: { node: "t1", port: "series" } },
+        { id: "e2", from: { node: "s", port: "out:col:humidity" }, to: { node: "t2", port: "series" } },
+      ],
+    };
+
+    // Selection changes: humidity removed, temp survives.
+    const changed: WorkflowGraph = {
+      ...g,
+      nodes: g.nodes.map((n) => n.id === "s" ? { ...n, params: { valueColumns: ["temp"] } } : n),
+    };
+    const reconciled = reconcileEdges(changed, lookup);
+    expect(reconciled.edges).toHaveLength(2); // preserved for undo
+    const e1 = reconciled.edges.find((e) => e.id === "e1")!;
+    const e2 = reconciled.edges.find((e) => e.id === "e2")!;
+    expect(e1.invalidReason ?? null).toBeNull(); // surviving port keeps id/edge valid
+    expect(e2.invalidReason).toContain(WORKFLOW_ERROR.PORT_INCOMPATIBLE); // removed port invalid
+
+    // Undo (restore selection) restores validity without recreating edge.
+    const restored = reconcileEdges(
+      { ...changed, nodes: g.nodes },
+      lookup,
+    );
+    expect(restored.edges.find((e) => e.id === "e2")!.invalidReason ?? null).toBeNull();
+  });
 });
 
 describe("ordering and reachability", () => {

@@ -43,6 +43,7 @@ function curated(
   inputs: PortSpec[],
   outputs: PortSpec[],
   params: ParamSpec[],
+  extra: Partial<Pick<NodeManifest, "dynamicInputs" | "dynamicOutputs">> = {},
 ): NodeManifest {
   return {
     name,
@@ -52,6 +53,7 @@ function curated(
     outputs,
     params,
     source: { kind: "Curated" },
+    ...extra,
   };
 }
 
@@ -404,6 +406,97 @@ export const CURATED_MANIFESTS: readonly NodeManifest[] = Object.freeze([
       param("leads", "JSON", false, [], "Lead steps (positive integers)"),
       param("columns", "JSON", false, "all-value", "Source columns"),
     ],
+  ),
+  curated(
+    "transform.split_columns",
+    "Transform",
+    "Split a series set into one output per selected value column, keeping shared columns.",
+    [port("data", "Table", "Input table or series set")],
+    [],
+    [
+      param("valueColumns", "JSON", false, [], "Value/feature columns to emit as separate outputs"),
+      param("sharedColumns", "JSON", false, null, "Columns to keep in every output (default: time + date_* columns)"),
+      param("includeSeriesMetadata", "Boolean", false, true, "Preserve series metadata on each output"),
+    ],
+    {
+      dynamicOutputs: [
+        { prefix: "out:col:", type: "TimeSeriesSet", optional: false, description: "One output per selected column (out:col:<encoded column>)" },
+      ],
+    },
+  ),
+  curated(
+    "transform.group_by_key",
+    "Transform",
+    "Partition a long-format series set by key columns into a partitioned dataset and optional per-key outputs.",
+    [port("data", "TimeSeriesSet", "Input long-format series set")],
+    [port("partitioned", "TimeSeriesSet", "Partitioned series set containing all groups")],
+    [
+      param("keyColumns", "JSON", false, ["series_id"], "Columns/labels that identify a series group"),
+      param("selectedKeys", "JSON", false, "all", "Keys to expose as dynamic outputs (\"all\" or array of key strings)"),
+      param("maxDynamicOutputs", "Integer", false, 50, "Maximum number of dynamic per-key outputs when selectedKeys=\"all\""),
+    ],
+    {
+      dynamicOutputs: [
+        { prefix: "out:series:", type: "TimeSeriesSet", optional: false, description: "One output per selected series key (out:series:<encoded key>)" },
+      ],
+    },
+  ),
+  curated(
+    "transform.temporal_split",
+    "Transform",
+    "Split a time series by time into train/test (and optional folds) with deterministic semantics.",
+    [port("data", "TimeSeriesSet", "Input series set")],
+    [
+      port("train", "TimeSeriesSet", "Training split"),
+      port("test", "TimeSeriesSet", "Test split"),
+    ],
+    [
+      param("mode", "Enum(cutoff|fraction|rolling|kfold|group)", false, "fraction", "Temporal split mode"),
+      param("cutoffTime", "JSON", false, null, "Cutoff timestamp (ms number/string/bigint) for cutoff mode"),
+      param("trainFraction", "Number", false, 0.8, "Train fraction for fraction mode"),
+      param("testHorizon", "JSON", false, null, "Test horizon (row count)"),
+      param("folds", "Integer", false, 5, "Number of folds for kfold/rolling modes"),
+      param("gap", "Integer", false, 0, "Gap (rows) between train and test"),
+      param("seriesMode", "Enum(global|perSeries)", false, "global", "Apply split globally or per series"),
+      param("seed", "Integer", false, 42, "Deterministic seed"),
+      param("shuffle", "Boolean", false, false, "Deterministic shuffle (only where allowed)"),
+      param("groupColumn", "JSON", false, null, "Group/date_feature column for group mode"),
+    ],
+    {
+      dynamicOutputs: [
+        { prefix: "fold_", type: "TimeSeriesSet", optional: true, description: "Fold outputs named fold_<i>_train / fold_<i>_test" },
+      ],
+    },
+  ),
+  curated(
+    "transform.merge",
+    "Transform",
+    "Merge or concatenate multiple series-set inputs with explicit join/fill/collision semantics.",
+    [
+      port("in_0", "TimeSeriesSet", "First input series set"),
+      port("in_1", "TimeSeriesSet", "Second input series set"),
+    ],
+    [port("data", "TimeSeriesSet", "Merged/concatenated series set")],
+    [
+      param("mode", "Enum(join|concat)", false, "join", "Merge mode"),
+      param("joinType", "Enum(outer|inner|left|right)", false, "outer", "Join type for join mode"),
+      param("joinKeys", "JSON", false, ["time"], "Join keys (time, seriesKey, ...)"),
+      param("fill", "Enum(none|ffill|bfill|linear|nearest|asof|extrapolate|resample)", false, "none", "Fill strategy for missing aligned values"),
+      param("ffillMaxGap", "JSON", false, null, "Max gap for forward fill"),
+      param("bfillMaxGap", "JSON", false, null, "Max gap for backward fill"),
+      param("linearMaxGap", "JSON", false, null, "Max gap for linear interpolation"),
+      param("asofToleranceMs", "JSON", false, null, "As-of tolerance in ms"),
+      param("extrapolateMaxGap", "JSON", false, null, "Max gap for extrapolation"),
+      param("resampleFrequency", "JSON", false, null, "Resample frequency when fill=resample"),
+      param("resampleAggregation", "Enum(mean|sum|min|max|count|last)", false, "mean", "Aggregation for resample fill"),
+      param("columnCollisionPolicy", "Enum(error|coalesce|suffix)", false, "coalesce", "Policy for same-name value columns"),
+      param("seriesKeyCollisionPolicy", "Enum(error|rename)", false, "error", "Policy for series key collisions in concat mode"),
+    ],
+    {
+      dynamicInputs: [
+        { prefix: "in_", type: "TimeSeriesSet", optional: true, description: "Additional merge inputs (in_0, in_1, ..., in_N)" },
+      ],
+    },
   ),
 ]);
 

@@ -26,6 +26,14 @@ export interface PortSpec {
   description: string;
 }
 
+/** Dynamic port template resolved from node params / runtime selection. */
+export interface DynamicPortSpec {
+  prefix: string;
+  type: PortType;
+  optional: boolean;
+  description: string;
+}
+
 /** Declarative parameter kinds accepted by a manifest. */
 export type ParamType =
   | "Number"
@@ -80,6 +88,10 @@ export interface NodeManifest {
     params: RawPortSpec[];
     returnType: string | null;
   };
+  /** Dynamic input port templates (e.g. merge in_0..in_N). */
+  dynamicInputs?: DynamicPortSpec[];
+  /** Dynamic output port templates (e.g. split out:col:*). */
+  dynamicOutputs?: DynamicPortSpec[];
 }
 
 /** JSON-safe parameter/document value. */

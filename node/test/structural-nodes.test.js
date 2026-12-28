@@ -2,7 +2,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runWorkflow, validateWorkflow } from '../src/index.js';
+import { runWorkflow, validateWorkflow, lintWorkflow } from '../src/index.js';
 import { baseWorkflow } from './helpers.js';
 
 function workflow(nodes, edges = []) {
@@ -343,5 +343,115 @@ test('temporal_split: invalid params produce TEMPORAL_SPLIT_INVALID', async () =
     assert.ok(['TEMPORAL_SPLIT_INVALID','INVALID_PARAM'].includes(bad.errors[0].code), bad.errors[0].code);
   } catch (e) {
     assert.ok(['TEMPORAL_SPLIT_INVALID','INVALID_PARAM','UNKNOWN_NODE_TYPE'].includes(e.code) || /expected one of/.test(String(e.message)));
+  }
+});
+
+
+test('temporal_split: kfold/rolling do not leak future data into train', async () => {
+  const ds = seriesSet([mkSeries('a', [0,1,2,3,4,5,6,7,8,9], [0,1,2,3,4,5,6,7,8,9])]);
+  for (const mode of ['kfold', 'rolling']) {
+    const res = await runOk(workflow([
+      { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'sp', kind: 'transform.temporal_split', params: { mode, folds: 3, gap: 0 }, position: null },
+    ], [edge('e1', 'in', 'series', 'sp', 'data')]), { raw0: ds });
+    for (let f = 0; f < 3; f++) {
+      const train = res.outputs.sp[`fold_${f}_train`].series[0].timestamps_ms;
+      const test = res.outputs.sp[`fold_${f}_test`].series[0].timestamps_ms;
+      if (train.length === 0 || test.length === 0) continue;
+      const maxTrain = Math.max(...train.map(Number));
+      const minTest = Math.min(...test.map(Number));
+      assert.ok(maxTrain < minTest, `${mode} fold ${f} leaks future into train: maxTrain=${maxTrain} minTest=${minTest}`);
+      // no overlap
+      const testSet = new Set(test.map(String));
+      for (const t of train) assert.ok(!testSet.has(String(t)), `${mode} fold ${f} overlaps at ${t}`);
+    }
+  }
+});
+
+test('temporal_split: gap is respected (no train samples inside gap before test)', async () => {
+  const ds = seriesSet([mkSeries('a', [0,1,2,3,4,5,6,7,8,9], [0,1,2,3,4,5,6,7,8,9])]);
+  const res = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.7, gap: 2 }, position: null },
+  ], [edge('e1', 'in', 'series', 'sp', 'data')]), { raw0: ds });
+  const train = res.outputs.sp.train.series[0].timestamps_ms.map(Number);
+  const test = res.outputs.sp.test.series[0].timestamps_ms.map(Number);
+  const minTest = Math.min(...test);
+  for (const t of train) {
+    assert.ok(t < minTest, `train sample ${t} is not before test start ${minTest}`);
+  }
+  // gap means last 2 before split boundary are excluded
+  assert.deepEqual(train, [0,1,2,3,4]);
+  assert.deepEqual(test, [7,8,9]);
+});
+
+test('leakage lint: warns when fit-dependent node consumes full data before temporal split or test data', async () => {
+  // Case 1: normalize consumes full data (upstream of split) while a temporal split exists.
+  const wf1 = workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'norm', kind: 'transform.normalize', params: { fitOn: 'full' }, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.8 }, position: null },
+  ], [
+    edge('e1', 'in', 'series', 'norm', 'data'),
+    edge('e2', 'norm', 'data', 'sp', 'data'),
+  ]);
+  const v1 = validateWorkflow(wf1);
+  assert.equal(v1.valid, true);
+  const warnings1 = (v1.warnings || []).filter(w => w.code === 'LEAKAGE_RISK');
+  assert.ok(warnings1.length >= 1, 'expected LEAKAGE_RISK warning for normalize before split');
+  assert.ok(warnings1.some(w => w.nodeId === 'norm' || w.details?.nodeId === 'norm'));
+
+  // Case 2: feature.select consumes test split output -> leakage.
+  const wf2 = workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.8 }, position: null },
+    { id: 'sel', kind: 'feature.select', params: { target: 'value' }, position: null },
+  ], [
+    edge('e1', 'in', 'series', 'sp', 'data'),
+    edge('e2', 'sp', 'test', 'sel', 'data'),
+  ]);
+  const v2 = validateWorkflow(wf2);
+  assert.equal(v2.valid, true);
+  const warnings2 = (v2.warnings || []).filter(w => w.code === 'LEAKAGE_RISK');
+  assert.ok(warnings2.some(w => w.nodeId === 'sel'), 'expected LEAKAGE_RISK for feature.select on test data');
+
+  // Case 3: normalize fitOn=train consuming train split is safe (no warning for that reason).
+  const wf3 = workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.8 }, position: null },
+    { id: 'norm', kind: 'transform.normalize', params: { fitOn: 'train' }, position: null },
+  ], [
+    edge('e1', 'in', 'series', 'sp', 'data'),
+    edge('e2', 'sp', 'train', 'norm', 'data'),
+  ]);
+  const v3 = validateWorkflow(wf3);
+  const warnings3 = (v3.warnings || []).filter(w => w.code === 'LEAKAGE_RISK' && w.nodeId === 'norm');
+  assert.equal(warnings3.length, 0, 'fitOn=train on train split should not be flagged');
+});
+
+test('merge/join determinism property: same inputs produce identical outputs across random cases', async () => {
+  // small deterministic PRNG (mulberry32)
+  function rng(seed) {
+    let t = seed >>> 0;
+    return () => { t += 0x6D2B79F5; let x = Math.imul(t ^ (t >>> 15), 1 | t); x ^= x + Math.imul(x ^ (x >>> 7), 61 | x); return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
+  }
+  const rand = rng(42);
+  for (let i = 0; i < 25; i++) {
+    const n = 5 + Math.floor(rand() * 10);
+    const mk = (offset, name) => {
+      const ts=[]; const vs=[];
+      for (let j=0;j<n;j++){ ts.push(j*1000); const v = rand() < 0.2 ? null : Math.round((rand()*100 + offset)*100)/100; vs.push(v); }
+      return seriesSet([mkSeries('s', ts, vs, { source_column: name })]);
+    };
+    const left = mk(0,'v');
+    const right = mk(10,'w');
+    const wf = workflow([
+      { id: 'l', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'r', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'outer', columnCollisionPolicy: 'suffix', fill: i % 2 === 0 ? 'ffill' : 'linear' }, position: null },
+    ], [edge('e1','l','series','m','in_0'), edge('e2','r','series','m','in_1')]);
+    const r1 = await runOk(wf, { l: left, r: right });
+    const r2 = await runOk(wf, { l: left, r: right });
+    assert.deepEqual(r1.outputs.m.data, r2.outputs.m.data);
   }
 });
