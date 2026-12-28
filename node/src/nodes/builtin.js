@@ -738,9 +738,9 @@ function coerceCellValue(raw, missingMarkers) {
   if (raw === null || raw === undefined) return null;
   if (typeof raw === 'number') {
     if (Number.isNaN(raw)) {
-      // A numeric NaN is a valid NaN value (distinct from missing) only when explicitly marked/configured.
-      // If not configured, treat as missing to avoid silent coercion.
-      return markers.includes('NaN') ? 'NaN' : null;
+      // IEEE NaN is a valid float64 distinct from null/missing. Preserve it.
+      // Use string sentinel 'NaN' to survive JSON cloning/transport used by the runtime.
+      return 'NaN';
     }
     if (!Number.isFinite(raw)) return null;
     return raw;
@@ -748,6 +748,8 @@ function coerceCellValue(raw, missingMarkers) {
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
     if (markers.includes(trimmed)) {
+      // Missing markers become null (validity 0), except explicit 'NaN' marker
+      // may become a valid NaN when configured.
       if (trimmed === 'NaN') return 'NaN';
       return null;
     }
@@ -755,7 +757,7 @@ function coerceCellValue(raw, missingMarkers) {
     // Do not silently coerce: parse numbers only when the full string is numeric.
     const n = Number(trimmed);
     if (Number.isFinite(n) && /^[-+]?(?:\d+\.?\d*|\d*\.?\d+)(?:[eE][-+]?\d+)?$/.test(trimmed)) return n;
-    // 'NaN' literal is only a NaN value when configured as a missing marker meaning NaN; otherwise keep as string.
+    // 'NaN' literal when not configured as a marker: keep as string (no silent coercion).
     if (trimmed === 'NaN' && !markers.includes('NaN')) return trimmed;
     return raw;
   }
@@ -836,20 +838,24 @@ function asTable(value) {
   return null;
 }
 
-function tableToSeriesSet(table, context) {
-  // Convert a table with time/value/series columns into TimeSeriesSet payload
+function tableToSeriesSet(table, context, options = {}) {
+  // Convert a table with time/value/series columns into TimeSeriesSet payload.
+  // Respects explicit timeColumn/timeFormat when provided; otherwise uses safe heuristics.
   const cols = table.columns || [];
   const byName = new Map(cols.map(c => [c.name, c]));
-  // find time column
-  const timeCol = byName.get('time') || byName.get('timestamp') || byName.get('timestamps_ms') || cols.find(c => c.type === 'Int64' && /time|date/i.test(c.name));
+  const explicitTimeColumn = options.timeColumn ?? options.time_column ?? null;
+  const timeFormat = options.timeFormat ?? options.time_format ?? 'auto';
+  let timeCol = null;
+  if (explicitTimeColumn) {
+    timeCol = byName.get(explicitTimeColumn) || null;
+    if (!timeCol) {
+      throw nodeFailCode(context || { node: { id: 'input.table' } }, ERROR_TIME_COLUMN_MISSING, `time column "${explicitTimeColumn}" not found`, { column: explicitTimeColumn });
+    }
+  } else {
+    timeCol = byName.get('time') || byName.get('timestamp') || byName.get('timestamps_ms') || cols.find(c => c.type === 'Int64' && /time|date/i.test(c.name)) || null;
+  }
   const seriesCol = byName.get('series_id') || byName.get('series') || byName.get('key');
   const valueCol = byName.get('value') || cols.find(c => c.type === 'Float64' && c.name !== (timeCol||{}).name);
-  if (!timeCol) {
-    // try to use first column as time
-    // but better error
-    // If no time, synthesize index-based timestamps? No.
-    // Return a single series using row index as time if possible
-  }
   const n = table.row_count ?? (cols[0]?.values?.length ?? 0);
   const extraCols = cols.filter(c => c !== timeCol && c !== seriesCol && c !== valueCol);
   const groups = new Map();
@@ -857,8 +863,19 @@ function tableToSeriesSet(table, context) {
     const key = seriesCol ? String(seriesCol.values[i] ?? 'series=0') : 'series=0';
     if (!groups.has(key)) groups.set(key, { timestamps_ms: [], values: [], extras: new Map(extraCols.map(c => [c.name, []])) });
     const g = groups.get(key);
-    const t = timeCol ? timeCol.values[i] : i;
-    g.timestamps_ms.push(typeof t === 'bigint' ? Number(t) : (typeof t === 'number' ? t : Number(t)));
+    let t;
+    if (timeCol) {
+      const rawT = timeCol.values[i];
+      try {
+        t = parseTimestampValue(rawT, timeFormat, context || { node: { id: 'input.table' } }, i + 2, timeCol.name);
+      } catch (e) {
+        if (e instanceof WorkflowError) throw e;
+        throw nodeFailCode(context || { node: { id: 'input.table' } }, ERROR_INVALID_TIMESTAMP, String(e?.message || e), { line: i + 2, column: timeCol.name });
+      }
+    } else {
+      t = i;
+    }
+    g.timestamps_ms.push(t);
     const v = valueCol ? valueCol.values[i] : (cols.find(c => c !== timeCol && c !== seriesCol)?.values[i] ?? null);
     g.values.push(v === undefined ? null : v);
     for (const c of extraCols) {
@@ -1323,7 +1340,7 @@ function addDates(context) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported parseMode "${parseMode}"`, { parseMode });
   }
   const timezone = params.timezone || 'UTC';
-  const features = Array.isArray(params.features) ? params.features : ['year','month','week','day','hour','minute','second','dayOfWeek','dayOfYear','isWeekend','isBusinessDay'];
+  const features = Array.isArray(params.features) ? params.features : ['year','month','week','day','hour','minute','second','dayOfWeek','dayOfYear','isWeekend','isBusinessDay','fourier','holiday'];
   const fourierPeriodsRaw = params.fourierPeriods ?? [];
   if (!Array.isArray(fourierPeriodsRaw)) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'fourierPeriods must be an array of positive numbers', { fourierPeriods: fourierPeriodsRaw });
@@ -1728,9 +1745,9 @@ function removeNans(context) {
 
   out.series = keptSeries;
   const report = { affectedCount, droppedRowCount, droppedSeriesCount, filledCount, missingCount, nanCount, policy };
-  out.cleaning_report = report;
-  out.metadata = { ...(out.metadata || {}), cleaning_report: report };
   if (reportCounts) {
+    out.cleaning_report = report;
+    out.metadata = { ...(out.metadata || {}), cleaning_report: report };
     warnings.push({ code: 'CLEANING_REPORT', message: `remove_nans: affected=${affectedCount} filled=${filledCount} droppedRows=${droppedRowCount} droppedSeries=${droppedSeriesCount} missing=${missingCount} nan=${nanCount}`, ...report });
   }
   out.warnings = [...(out.warnings || []), ...warnings];
@@ -2340,8 +2357,7 @@ function normalizeNode(context) {
         }
         if (trainVals.length > 0) return trainVals;
       }
-      warnings.push({ code: WARN_LEAKAGE, message: `normalize fitOn=train requested but no train split found for series ${seriesKeyOf(s)}; falling back to full data` });
-      return arr.filter(v => typeof v === 'number' && Number.isFinite(v));
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `normalize fitOn=train requested but no train split found for series ${seriesKeyOf(s)}`, { fitOn, series: seriesKeyOf(s) });
     };
 
     const scaleArray = (arr) => {

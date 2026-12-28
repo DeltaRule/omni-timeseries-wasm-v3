@@ -197,7 +197,7 @@ test('resample is bounded and supports mean/sum/max/min/count/last', async () =>
   assert.equal(bad.errors[0].code === 'RESAMPLE_FREQUENCY_INVALID' || /buckets/.test(bad.errors[0].message), true);
 });
 
-test('normalize respects columns and fitOn=train fallback warning', async () => {
+test('normalize respects columns and fitOn=train requires train split', async () => {
   const ds = { kind:'Dataset', dataset:{timezone:null,frequency:null,source:null,labels:{}}, series:[{
     metadata:{key:[['series','a']],unit:null,timezone:null,frequency:null,source_column:'value',labels:{}},
     timestamps_ms:[0,1,2,3], values:[10,20,30,40],
@@ -210,12 +210,13 @@ test('normalize respects columns and fitOn=train fallback warning', async () => 
   const s = r.outputs.n.data.series[0];
   assert.deepEqual(s.values, [0, 1/3, 2/3, 1]);
 
-  // fitOn=train with no split emits warning
-  const r2 = await run(workflow([
+  // fitOn=train with no split must fail loudly (no silent full-data leakage)
+  const r2 = await runWorkflow(workflow([
     { id:'in', kind:'input.timeseries', params:{}, position:null },
     { id:'n', kind:'transform.normalize', params:{ method:'zscore', fitOn:'train', lintLeakage:true }, position:null },
-  ], [edge('e1','in','series','n','data')]), { raw0: ds });
-  assert.ok((r2.outputs.n.data.warnings || []).some(w => /train split|fitOn=train/i.test(w.message)));
+  ], [edge('e1','in','series','n','data')]), { raw0: ds }, { backend: 'inline' });
+  assert.equal(r2.status, 'error');
+  assert.match(r2.errors[0].message, /train split/i);
 });
 
 test('add_dates synthesize supports monthly/quarterly/yearly and parse respects timeFormat', async () => {
@@ -283,6 +284,27 @@ test('dirty weather fixture: irregular gap preserved and no silent coercion', as
   assert.equal(humidity.values[1], null); // NA marker
   const wind = out.series.find((s) => s?.metadata?.source_column === 'wind_kph');
   assert.ok(wind.values[2] === 'NaN' || Number.isNaN(wind.values[2])); // NaN marker
+});
+
+test('input.table preserves IEEE NaN as valid NaN distinct from missing', async () => {
+  // Numeric NaN in JSON should remain NaN (valid), not become missing/null.
+  const json = JSON.stringify([{ time: '2024-01-01T00:00:00Z', v: 1 }, { time: '2024-01-01T01:00:00Z', v: null }, { time: '2024-01-01T02:00:00Z', v: 'NaN' }]);
+  const r = await run(workflow([
+    { id: 'in', kind: 'input.table', params: { format: 'json', timeColumn: 'time', timeFormat: 'iso' }, position: null },
+  ]), { raw0: json });
+  const s = r.outputs.in.data.series[0];
+  assert.equal(s.values[0], 1);
+  assert.equal(s.values[1], null); // explicit null/missing marker
+  assert.ok(s.values[2] === 'NaN' || Number.isNaN(s.values[2])); // NaN marker preserved as NaN
+
+  // When 'NaN' is NOT configured as a missing marker, string "NaN" should not be coerced to missing.
+  const csv = 'time,v\n2024-01-01T00:00:00Z,NaN\n2024-01-01T01:00:00Z,\n';
+  const r2 = await run(workflow([
+    { id: 'in', kind: 'input.table', params: { timeColumn: 'time', timeFormat: 'iso', missingMarkers: ['', 'NA', 'null'] }, position: null },
+  ]), { raw0: csv });
+  const s2 = r2.outputs.in.data.series[0];
+  assert.equal(s2.values[0], 'NaN'); // not a configured marker -> preserved (no silent coercion to missing)
+  assert.equal(s2.values[1], null); // empty is configured marker
 });
 
 test('input.table applies params to pre-parsed Table/Dataset inputs (no bypass)', async () => {

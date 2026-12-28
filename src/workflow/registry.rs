@@ -844,7 +844,11 @@ fn curated_nodes() -> Vec<NodeManifest> {
             Input,
             "Load a table from local input and emit a dataset or series set.",
             Vec::new(),
-            vec![port("data", Table, "Loaded table (or detected series set)")],
+            vec![port(
+                "data",
+                TimeSeriesSet,
+                "Loaded series set (or table when no time column is detected)",
+            )],
             vec![
                 param(
                     "format",
@@ -955,6 +959,19 @@ fn curated_nodes() -> Vec<NodeManifest> {
                     false,
                     None,
                     "Existing time column to parse",
+                ),
+                param(
+                    "timeFormat",
+                    ParamType::Enum(vec![
+                        "auto".into(),
+                        "iso".into(),
+                        "epoch_ms".into(),
+                        "epoch_s".into(),
+                        "custom".into(),
+                    ]),
+                    false,
+                    Some(JsonValue::from("auto")),
+                    "Timestamp parse mode when parsing",
                 ),
                 param(
                     "timezone",

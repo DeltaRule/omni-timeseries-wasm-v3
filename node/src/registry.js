@@ -258,7 +258,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     'Input',
     'Load a table from local upload/paste/drop/sample input and emit a dataset or series set.',
     [],
-    [port('data', 'Table', 'Loaded table (or detected series set)')],
+    [port('data', 'TimeSeriesSet', 'Loaded series set (or table when no time column is detected)')],
     [
       param('format', 'Enum(auto|csv|tsv|json)', false, 'auto', 'Input format'),
       param('delimiter', 'Enum(auto|,|\\t|;)', false, 'auto', 'Field delimiter'),
