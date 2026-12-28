@@ -9,12 +9,18 @@ import {
 } from '../src/registry.js';
 
 test('the registry lists the curated catalogue with filters', () => {
-  assert.equal(listNodes().length, 28);
+  assert.equal(listNodes().length, 32);
   // New core data/date/cleaning/feature nodes
   for (const name of [
     'input.table','transform.add_dates','clean.remove_nans','feature.select',
     'transform.select_rename_role','transform.sort_dedupe','transform.filter_rows',
     'transform.resample','transform.normalize','transform.rolling_lag',
+  ]) {
+    assert.ok(getNodeManifest(name), name);
+  }
+  // Structural nodes
+  for (const name of [
+    'transform.split_columns','transform.group_by_key','transform.temporal_split','transform.merge',
   ]) {
     assert.ok(getNodeManifest(name), name);
   }

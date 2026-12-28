@@ -86,6 +86,18 @@ const PASSTHROUGH_CODES = new Set([
   'FEATURE_METHOD_UNSUPPORTED',
   'LEAKAGE_WARNING',
   'RESAMPLE_FREQUENCY_INVALID',
+  // Structural node error codes (ticket f4fac82c)
+  'COLUMN_MISSING',
+  'DUPLICATE_COLUMN',
+  'TOO_MANY_SERIES',
+  'TEMPORAL_SPLIT_INVALID',
+  'LEAKAGE_RISK',
+  'MERGE_SCHEMA_MISMATCH',
+  'FREQUENCY_MISMATCH',
+  'UNIT_MISMATCH',
+  'TIMEZONE_MISMATCH',
+  'SERIES_KEY_COLLISION',
+  'FILL_INVALID',
 ]);
 
 // Foundation codes raised while decoding an --input value (CSV/TSV/JSON
@@ -101,7 +113,6 @@ const INPUT_PARSE_CODES = new Set([
   'INVALID_SERIES_KEY',
   'DUPLICATE_SERIES_KEY',
   'METADATA_COLLISION',
-  'DUPLICATE_COLUMN',
   'MISSING_COLUMN',
   'COLUMN_TYPE_MISMATCH',
   'COLUMN_LENGTH_MISMATCH',
@@ -580,9 +591,11 @@ export class Engine {
           continue;
         }
         const result = settled.result ?? {};
+        const dynOut = Array.isArray(manifest.dynamicOutputs) ? manifest.dynamicOutputs : [];
+        const isDynOut = (port) => dynOut.some((spec) => typeof spec?.prefix === 'string' && port.startsWith(spec.prefix) && port.length > spec.prefix.length);
         let invalidPort = null;
         for (const port of Object.keys(result)) {
-          if (!manifest.outputs.some((item) => item.name === port)) invalidPort = port;
+          if (!manifest.outputs.some((item) => item.name === port) && !isDynOut(port)) invalidPort = port;
         }
         if (invalidPort !== null) {
           errors.push({

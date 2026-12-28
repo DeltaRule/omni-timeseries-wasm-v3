@@ -114,6 +114,19 @@ pub(crate) struct PortSpec {
     pub(crate) description: String,
 }
 
+/// One dynamic port pattern on a node (name prefix match).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DynamicPortSpec {
+    /// Required port-name prefix.
+    pub(crate) prefix: String,
+    /// Strict port type for matching ports.
+    pub(crate) ty: PortType,
+    /// Whether an edge may omit this input.
+    pub(crate) optional: bool,
+    /// Human description.
+    pub(crate) description: String,
+}
+
 /// Parameter value kinds accepted by a manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParamType {
@@ -257,17 +270,49 @@ pub(crate) struct NodeManifest {
     pub(crate) docs_link: String,
     /// Provenance.
     pub(crate) source: NodeSource,
+    /// Dynamic input port patterns (prefix-matched).
+    pub(crate) dynamic_inputs: Vec<DynamicPortSpec>,
+    /// Dynamic output port patterns (prefix-matched).
+    pub(crate) dynamic_outputs: Vec<DynamicPortSpec>,
 }
 
 impl NodeManifest {
     /// Look up an input port.
-    pub(crate) fn input(&self, name: &str) -> Option<&PortSpec> {
-        self.inputs.iter().find(|port| port.name == name)
+    pub(crate) fn input(&self, name: &str) -> Option<PortSpec> {
+        if let Some(port) = self.inputs.iter().find(|port| port.name == name) {
+            return Some(port.clone());
+        }
+        self.dynamic_inputs.iter().find_map(|spec| {
+            if name.starts_with(&spec.prefix) && name.len() > spec.prefix.len() {
+                Some(PortSpec {
+                    name: name.to_owned(),
+                    ty: spec.ty,
+                    optional: spec.optional,
+                    description: spec.description.clone(),
+                })
+            } else {
+                None
+            }
+        })
     }
 
     /// Look up an output port.
-    pub(crate) fn output(&self, name: &str) -> Option<&PortSpec> {
-        self.outputs.iter().find(|port| port.name == name)
+    pub(crate) fn output(&self, name: &str) -> Option<PortSpec> {
+        if let Some(port) = self.outputs.iter().find(|port| port.name == name) {
+            return Some(port.clone());
+        }
+        self.dynamic_outputs.iter().find_map(|spec| {
+            if name.starts_with(&spec.prefix) && name.len() > spec.prefix.len() {
+                Some(PortSpec {
+                    name: name.to_owned(),
+                    ty: spec.ty,
+                    optional: spec.optional,
+                    description: spec.description.clone(),
+                })
+            } else {
+                None
+            }
+        })
     }
 
     /// Look up a parameter declaration.
@@ -478,6 +523,8 @@ fn raw_manifest(spec: &RawNodeSpec) -> Result<NodeManifest, WorkflowError> {
         source: NodeSource::RawWasm {
             export: spec.name.to_owned(),
         },
+        dynamic_inputs: Vec::new(),
+        dynamic_outputs: Vec::new(),
     })
 }
 
@@ -538,6 +585,49 @@ fn curated(
         cancellation,
         docs_link: "docs/workflow-foundation.md".to_owned(),
         source: NodeSource::Curated,
+        dynamic_inputs: Vec::new(),
+        dynamic_outputs: Vec::new(),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a manifest has exactly these declarative fields; a builder struct would hide the registry contract"
+)]
+fn curated_dynamic(
+    name: &str,
+    category: NodeCategory,
+    description: &str,
+    inputs: Vec<PortSpec>,
+    outputs: Vec<PortSpec>,
+    params: Vec<ParamSpec>,
+    work_budget: WorkBudget,
+    cancellation: CancellationSupport,
+    dynamic_inputs: Vec<DynamicPortSpec>,
+    dynamic_outputs: Vec<DynamicPortSpec>,
+) -> NodeManifest {
+    NodeManifest {
+        name: name.to_owned(),
+        category,
+        description: description.to_owned(),
+        inputs,
+        outputs,
+        params,
+        work_budget,
+        cancellation,
+        docs_link: "docs/workflow-foundation.md".to_owned(),
+        source: NodeSource::Curated,
+        dynamic_inputs,
+        dynamic_outputs,
+    }
+}
+
+fn dyn_port(prefix: &str, ty: PortType, description: &str) -> DynamicPortSpec {
+    DynamicPortSpec {
+        prefix: prefix.to_owned(),
+        ty,
+        optional: true,
+        description: description.to_owned(),
     }
 }
 
@@ -1421,6 +1511,93 @@ fn curated_nodes() -> Vec<NodeManifest> {
             ],
             crate_limits(),
             compute_cancellation(),
+        ),
+        curated_dynamic(
+            "transform.split_columns",
+            Transform,
+            "Split a series set into one output per selected value column, keeping shared columns.",
+            vec![port("data", Table, "Input table or series set")],
+            vec![],
+            vec![
+                param("valueColumns", ParamType::Json, false, Some(JsonValue::Array(Vec::new())), "Value/feature columns to emit as separate outputs"),
+                param("sharedColumns", ParamType::Json, false, Some(JsonValue::Null), "Columns to keep in every output (default: time + date_* columns)"),
+                param("includeSeriesMetadata", ParamType::Boolean, false, Some(JsonValue::Bool(true)), "Preserve series metadata on each output"),
+            ],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported { reason: "column split is a bounded in-memory projection".to_owned() },
+            vec![],
+            vec![dyn_port("out:col:", TimeSeriesSet, "One output per selected column (out:col:<encoded column>)")],
+        ),
+        curated_dynamic(
+            "transform.group_by_key",
+            Transform,
+            "Partition a long-format series set by key columns into a partitioned dataset and optional per-key outputs.",
+            vec![port("data", TimeSeriesSet, "Input long-format series set")],
+            vec![port("partitioned", TimeSeriesSet, "Partitioned series set containing all groups")],
+            vec![
+                param("keyColumns", ParamType::Json, false, Some(JsonValue::Array(vec![JsonValue::from("series_id")])), "Columns/labels that identify a series group"),
+                param("selectedKeys", ParamType::Json, false, Some(JsonValue::from("all")), "Keys to expose as dynamic outputs (\"all\" or array of key strings)"),
+                param("maxDynamicOutputs", ParamType::Integer, false, Some(JsonValue::from(50_i64)), "Maximum number of dynamic per-key outputs when selectedKeys=\"all\""),
+            ],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported { reason: "grouping is a bounded in-memory partition".to_owned() },
+            vec![],
+            vec![dyn_port("out:series:", TimeSeriesSet, "One output per selected series key (out:series:<encoded key>)")],
+        ),
+        curated_dynamic(
+            "transform.temporal_split",
+            Transform,
+            "Split a time series by time into train/test (and optional folds) with deterministic semantics.",
+            vec![port("data", TimeSeriesSet, "Input series set")],
+            vec![
+                port("train", TimeSeriesSet, "Training split"),
+                port("test", TimeSeriesSet, "Test split"),
+            ],
+            vec![
+                param("mode", ParamType::Enum(vec!["cutoff".into(),"fraction".into(),"rolling".into(),"kfold".into(),"group".into()]), false, Some(JsonValue::from("fraction")), "Temporal split mode"),
+                param("cutoffTime", ParamType::Json, false, Some(JsonValue::Null), "Cutoff timestamp for cutoff mode"),
+                param("trainFraction", ParamType::Number, false, Some(JsonValue::from(0.8_f64)), "Train fraction for fraction mode"),
+                param("testHorizon", ParamType::Json, false, Some(JsonValue::Null), "Test horizon (row count)"),
+                param("folds", ParamType::Integer, false, Some(JsonValue::from(5_i64)), "Number of folds for kfold/rolling modes"),
+                param("gap", ParamType::Integer, false, Some(JsonValue::from(0_i64)), "Gap (rows) between train and test"),
+                param("seriesMode", ParamType::Enum(vec!["global".into(),"perSeries".into()]), false, Some(JsonValue::from("global")), "Apply split globally or per series"),
+                param("seed", ParamType::Integer, false, Some(JsonValue::from(42_i64)), "Deterministic seed"),
+                param("shuffle", ParamType::Boolean, false, Some(JsonValue::Bool(false)), "Deterministic shuffle (only where allowed)"),
+                param("groupColumn", ParamType::Json, false, Some(JsonValue::Null), "Group/date_feature column for group mode"),
+            ],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported { reason: "temporal split is a bounded in-memory partition".to_owned() },
+            vec![],
+            vec![dyn_port("fold_", TimeSeriesSet, "Fold outputs named fold_<i>_train / fold_<i>_test")],
+        ),
+        curated_dynamic(
+            "transform.merge",
+            Transform,
+            "Merge or concatenate multiple series-set inputs with explicit join/fill/collision semantics.",
+            vec![
+                port("in_0", TimeSeriesSet, "First input series set"),
+                port("in_1", TimeSeriesSet, "Second input series set"),
+            ],
+            vec![port("data", TimeSeriesSet, "Merged/concatenated series set")],
+            vec![
+                param("mode", ParamType::Enum(vec!["join".into(),"concat".into()]), false, Some(JsonValue::from("join")), "Merge mode"),
+                param("joinType", ParamType::Enum(vec!["outer".into(),"inner".into(),"left".into(),"right".into()]), false, Some(JsonValue::from("outer")), "Join type for join mode"),
+                param("joinKeys", ParamType::Json, false, Some(JsonValue::Array(vec![JsonValue::from("time")])), "Join keys"),
+                param("fill", ParamType::Enum(vec!["none".into(),"ffill".into(),"bfill".into(),"linear".into(),"nearest".into(),"asof".into(),"extrapolate".into(),"resample".into()]), false, Some(JsonValue::from("none")), "Fill strategy for missing aligned values"),
+                param("ffillMaxGap", ParamType::Json, false, Some(JsonValue::Null), "Max gap for forward fill"),
+                param("bfillMaxGap", ParamType::Json, false, Some(JsonValue::Null), "Max gap for backward fill"),
+                param("linearMaxGap", ParamType::Json, false, Some(JsonValue::Null), "Max gap for linear interpolation"),
+                param("asofToleranceMs", ParamType::Json, false, Some(JsonValue::Null), "As-of tolerance in ms"),
+                param("extrapolateMaxGap", ParamType::Json, false, Some(JsonValue::Null), "Max gap for extrapolation"),
+                param("resampleFrequency", ParamType::Json, false, Some(JsonValue::Null), "Resample frequency when fill=resample"),
+                param("resampleAggregation", ParamType::Enum(vec!["mean".into(),"sum".into(),"min".into(),"max".into(),"count".into(),"last".into()]), false, Some(JsonValue::from("mean")), "Aggregation for resample fill"),
+                param("columnCollisionPolicy", ParamType::Enum(vec!["error".into(),"coalesce".into(),"suffix".into()]), false, Some(JsonValue::from("coalesce")), "Policy for same-name value columns"),
+                param("seriesKeyCollisionPolicy", ParamType::Enum(vec!["error".into(),"rename".into()]), false, Some(JsonValue::from("error")), "Policy for series key collisions in concat mode"),
+            ],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported { reason: "merge is a bounded in-memory operation".to_owned() },
+            vec![dyn_port("in_", TimeSeriesSet, "Additional merge inputs (in_0, in_1, ..., in_N)")],
+            vec![],
         ),
     ]
 }

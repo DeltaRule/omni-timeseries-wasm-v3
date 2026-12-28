@@ -18,7 +18,7 @@ import {
 } from './json.js';
 import { DEFAULT_SEED, validateId, validatePortName } from './ids.js';
 import { portTypeAccepts } from './ports.js';
-import { getRegistry, getNodeManifest, effectiveParams } from './registry.js';
+import { getRegistry, getNodeManifest, effectiveParams, resolvePortSpec } from './registry.js';
 import { ERROR_CODES, WorkflowError } from './errors.js';
 import * as core from './wasm/core.js';
 
@@ -435,8 +435,7 @@ function nodeMap(workflow) {
 }
 
 function findPort(manifest, direction, port) {
-  const ports = direction === 'input' ? manifest.inputs : manifest.outputs;
-  return ports.find((item) => item.name === port);
+  return resolvePortSpec(manifest, direction, port);
 }
 
 /** Validate one connection, without requiring the edge to exist yet. */

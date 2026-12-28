@@ -40,7 +40,7 @@ const computeCancellation = {
 };
 const noCancellation = (reason) => ({ kind: 'Unsupported', reason });
 
-function curated(name, category, description, inputs, outputs, params, workBudget, cancellation) {
+function curated(name, category, description, inputs, outputs, params, workBudget, cancellation, extra = {}) {
   return {
     name,
     version: 1,
@@ -53,6 +53,7 @@ function curated(name, category, description, inputs, outputs, params, workBudge
     cancellation,
     docs_link: 'docs/workflow-foundation.md',
     source: { kind: 'Curated' },
+    ...extra,
   };
 }
 
@@ -64,7 +65,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     "Raw input: one time series from the workflow's raw input reference.",
     [],
     [port('series', 'TimeSeriesSet', 'Loaded time series')],
-    [],
+    [param('reference', 'String', false, undefined, 'Raw input id (defaults to workflow raw_input)')],
     unbounded,
     noCancellation('input loading is a single bounded read'),
   ),
@@ -74,7 +75,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     "Raw input: a partitioned multi-series dataset.",
     [],
     [port('dataset', 'Dataset', 'Loaded dataset')],
-    [],
+    [param('reference', 'String', false, undefined, 'Raw input id (defaults to workflow raw_input)')],
     unbounded,
     noCancellation('input loading is a single bounded read'),
   ),
@@ -415,6 +416,102 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     crateLimits,
     computeCancellation,
   ),
+  curated(
+    'transform.split_columns',
+    'Transform',
+    'Split a series set into one output per selected value column, keeping shared columns.',
+    [port('data', 'Table', 'Input table or series set')],
+    [],
+    [
+      param('valueColumns', 'JSON', false, [], 'Value/feature columns to emit as separate outputs'),
+      param('sharedColumns', 'JSON', false, null, 'Columns to keep in every output (default: time + date_* columns)'),
+      param('includeSeriesMetadata', 'Boolean', false, true, 'Preserve series metadata on each output'),
+    ],
+    unbounded,
+    noCancellation('column split is a bounded in-memory projection'),
+    {
+      dynamicOutputs: [
+        { prefix: 'out:col:', type: 'TimeSeriesSet', optional: false, description: 'One output per selected column (out:col:<encoded column>)' },
+      ],
+    },
+  ),
+  curated(
+    'transform.group_by_key',
+    'Transform',
+    'Partition a long-format series set by key columns into a partitioned dataset and optional per-key outputs.',
+    [port('data', 'TimeSeriesSet', 'Input long-format series set')],
+    [port('partitioned', 'TimeSeriesSet', 'Partitioned series set containing all groups')],
+    [
+      param('keyColumns', 'JSON', false, ['series_id'], 'Columns/labels that identify a series group'),
+      param('selectedKeys', 'JSON', false, 'all', 'Keys to expose as dynamic outputs ("all" or array of key strings)'),
+      param('maxDynamicOutputs', 'Integer', false, 50, 'Maximum number of dynamic per-key outputs when selectedKeys="all"'),
+    ],
+    unbounded,
+    noCancellation('grouping is a bounded in-memory partition'),
+    {
+      dynamicOutputs: [
+        { prefix: 'out:series:', type: 'TimeSeriesSet', optional: false, description: 'One output per selected series key (out:series:<encoded key>)' },
+      ],
+    },
+  ),
+  curated(
+    'transform.temporal_split',
+    'Transform',
+    'Split a time series by time into train/test (and optional folds) with deterministic semantics.',
+    [port('data', 'TimeSeriesSet', 'Input series set')],
+    [
+      port('train', 'TimeSeriesSet', 'Training split'),
+      port('test', 'TimeSeriesSet', 'Test split'),
+    ],
+    [
+      param('mode', 'Enum(cutoff|fraction|rolling|kfold|group)', false, 'fraction', 'Temporal split mode'),
+      param('cutoffTime', 'JSON', false, null, 'Cutoff timestamp (ms number/string/bigint) for cutoff mode'),
+      param('trainFraction', 'Number', false, 0.8, 'Train fraction for fraction mode'),
+      param('testHorizon', 'JSON', false, null, 'Test horizon (row count) for rolling/fraction helpers'),
+      param('folds', 'Integer', false, 5, 'Number of folds for kfold/rolling modes'),
+      param('gap', 'Integer', false, 0, 'Gap (rows) between train and test'),
+      param('seriesMode', 'Enum(global|perSeries)', false, 'global', 'Apply split globally or per series'),
+      param('seed', 'Integer', false, 42, 'Deterministic seed'),
+      param('shuffle', 'Boolean', false, false, 'Deterministic shuffle (only where allowed)'),
+      param('groupColumn', 'JSON', false, null, 'Group/date_feature column for group mode'),
+    ],
+    unbounded,
+    noCancellation('temporal split is a bounded in-memory partition'),
+    {
+      dynamicOutputs: [
+        { prefix: 'fold_', type: 'TimeSeriesSet', optional: true, description: 'Fold outputs named fold_<i>_train / fold_<i>_test' },
+      ],
+    },
+  ),
+  curated(
+    'transform.merge',
+    'Transform',
+    'Merge or concatenate multiple series-set inputs with explicit join/fill/collision semantics.',
+    [port('in_0', 'TimeSeriesSet', 'First input series set'), port('in_1', 'TimeSeriesSet', 'Second input series set')],
+    [port('data', 'TimeSeriesSet', 'Merged/concatenated series set')],
+    [
+      param('mode', 'Enum(join|concat)', false, 'join', 'Merge mode'),
+      param('joinType', 'Enum(outer|inner|left|right)', false, 'outer', 'Join type for join mode'),
+      param('joinKeys', 'JSON', false, ['time'], 'Join keys (time, seriesKey, ...)'),
+      param('fill', 'Enum(none|ffill|bfill|linear|nearest|asof|extrapolate|resample)', false, 'none', 'Fill strategy for missing aligned values'),
+      param('ffillMaxGap', 'JSON', false, null, 'Max gap for forward fill'),
+      param('bfillMaxGap', 'JSON', false, null, 'Max gap for backward fill'),
+      param('linearMaxGap', 'JSON', false, null, 'Max gap for linear interpolation'),
+      param('asofToleranceMs', 'JSON', false, null, 'As-of tolerance in ms'),
+      param('extrapolateMaxGap', 'JSON', false, null, 'Max gap for extrapolation'),
+      param('resampleFrequency', 'JSON', false, null, 'Resample frequency when fill=resample'),
+      param('resampleAggregation', 'Enum(mean|sum|min|max|count|last)', false, 'mean', 'Aggregation for resample fill'),
+      param('columnCollisionPolicy', 'Enum(error|coalesce|suffix)', false, 'coalesce', 'Policy for same-name value columns'),
+      param('seriesKeyCollisionPolicy', 'Enum(error|rename)', false, 'error', 'Policy for series key collisions in concat mode'),
+    ],
+    unbounded,
+    noCancellation('merge is a bounded in-memory operation'),
+    {
+      dynamicInputs: [
+        { prefix: 'in_', type: 'TimeSeriesSet', optional: true, description: 'Additional merge inputs (in_0, in_1, ..., in_N)' },
+      ],
+    },
+  ),
 ]);
 
 function failManifest(name, message) {
@@ -497,6 +594,8 @@ export function validateManifest(manifest) {
         'cancellation',
         'docs_link',
         'source',
+        'dynamicInputs',
+        'dynamicOutputs',
       ].includes(key)
     ) {
       throw failManifest(name, `unknown field ${key}`);
@@ -532,6 +631,16 @@ export function validateManifest(manifest) {
       }
       if (seen.has(item.name)) throw failManifest(name, `duplicate ${direction} port ${item.name}`);
       seen.add(item.name);
+    }
+  }
+  for (const key of ['dynamicInputs', 'dynamicOutputs']) {
+    if (manifest[key] === undefined) continue;
+    if (!Array.isArray(manifest[key])) throw failManifest(name, `${key} must be an array`);
+    for (const item of manifest[key]) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw failManifest(name, `${key} entries must be objects`);
+      if (typeof item.prefix !== 'string' || item.prefix.length === 0) throw failManifest(name, `${key} entry prefix must be a non-empty string`);
+      if (!isPortType(item.type)) throw failManifest(name, `${key} entry has unknown type ${item.type}`);
+      if (item.optional !== undefined && typeof item.optional !== 'boolean') throw failManifest(name, `${key} entry optional must be a boolean`);
     }
   }
   if (!Array.isArray(manifest.params)) throw failManifest(name, 'params must be an array');
@@ -758,6 +867,33 @@ export function listNodes(filter = {}) {
     .sort((left, right) =>
       left.name === right.name ? left.version - right.version : left.name < right.name ? -1 : 1,
     );
+}
+
+function matchDynamicPort(dynamicSpecs, name) {
+  if (!Array.isArray(dynamicSpecs)) return undefined;
+  for (const spec of dynamicSpecs) {
+    if (!spec || typeof spec.prefix !== 'string') continue;
+    if (name.startsWith(spec.prefix) && name.length > spec.prefix.length) {
+      return {
+        name,
+        type: spec.type,
+        optional: Boolean(spec.optional),
+        description: spec.description ?? `Dynamic port matching ${spec.prefix}*`,
+        dynamic: true,
+        dynamicPrefix: spec.prefix,
+      };
+    }
+  }
+  return undefined;
+}
+
+export function resolvePortSpec(manifest, direction, name) {
+  if (!manifest) return undefined;
+  const ports = direction === 'input' ? manifest.inputs : manifest.outputs;
+  const found = (ports || []).find((item) => item.name === name);
+  if (found) return found;
+  const dynamic = direction === 'input' ? manifest.dynamicInputs : manifest.dynamicOutputs;
+  return matchDynamicPort(dynamic, name);
 }
 
 /** One manifest by name; the highest version when `version` is omitted. */
