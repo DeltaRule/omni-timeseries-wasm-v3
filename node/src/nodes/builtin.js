@@ -75,6 +75,15 @@ function compareTimestamps(left, right) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function safeClone(value) {
+  if (value === null || value === undefined) return value;
+  try { return structuredClone(value); } catch (e) {}
+  try { return JSON.parse(JSON.stringify(value)); } catch (e) {}
+  if (Array.isArray(value)) return value.slice();
+  if (typeof value === 'object') return { ...value };
+  return value;
+}
+
 function checkSeries(series, context, { requireOrder = true } = {}) {
   for (const item of series) {
     if (!Array.isArray(item.timestamps_ms) || !Array.isArray(item.values)) {
@@ -774,7 +783,7 @@ function normalizeTableMarkers(table, missingMarkers) {
       ...col,
       values: Array.isArray(col.values) ? col.values.map((v) => coerceCellValue(v, missingMarkers)) : [],
     })),
-    metadata: table.metadata ? JSON.parse(JSON.stringify(table.metadata)) : {},
+    metadata: table.metadata ? safeClone(table.metadata) : {},
   };
 }
 
@@ -898,7 +907,7 @@ function tableToSeriesSet(table, context, options = {}) {
   }
   const series = [];
   for (const [key, g] of groups) {
-    const dateFeatures = {};
+    const dateFeatures = Object.create(null);
     for (const [name, vals] of g.extras.entries()) dateFeatures[name] = vals;
     series.push({
       metadata: { key: key.includes('=') ? key.split('|').map(p => { const idx=p.indexOf('='); return idx>=0?[p.slice(0,idx), p.slice(idx+1)]:['series',p]; }) : [['series', key]], unit: null, timezone: null, frequency: null, source_column: valueCol?.name ?? null, labels: {} },
@@ -976,9 +985,15 @@ function inputTable(context) {
       try {
         const rows = source;
         if (rows.length === 0) return { data: { kind: 'Table', row_count: 0, columns: [], metadata: {} } };
-        const headers = Object.keys(rows[0]);
+        const headerSet = new Set();
+        for (const r of rows) {
+          if (r && typeof r === 'object' && !Array.isArray(r)) {
+            for (const k of Object.keys(r)) headerSet.add(k);
+          }
+        }
+        const headers = [...headerSet];
         const missingMarkers = context.params.missingMarkers ?? ['', 'NA', 'NaN', 'null'];
-        const outRows = rows.map(r => headers.map(h => coerceCellValue(r[h], missingMarkers)));
+        const outRows = rows.map(r => headers.map(h => (r && typeof r === 'object' && Object.prototype.hasOwnProperty.call(r, h)) ? coerceCellValue(r[h], missingMarkers) : null));
         const table = tableFromRowsObjects(headers, outRows);
         return { data: maybeSeriesFromTable(table, context.params || {}, context) };
       } catch (e) {
@@ -1066,12 +1081,18 @@ function inputTable(context) {
         if (first === null || typeof first !== 'object' || Array.isArray(first)) {
           throw nodeFailCode(context, ERROR_INPUT_PARSE, 'JSON array input must contain row objects', { line: 1, column: 1 });
         }
-        const headers = Object.keys(first);
+        const headerSet = new Set();
+        for (const r of parsed) {
+          if (r && typeof r === 'object' && !Array.isArray(r)) {
+            for (const k of Object.keys(r)) headerSet.add(k);
+          }
+        }
+        const headers = [...headerSet];
         const outRows = parsed.map((r, idx) => {
           if (r === null || typeof r !== 'object' || Array.isArray(r)) {
             throw nodeFailCode(context, ERROR_INPUT_PARSE, `JSON row ${idx + 1} must be an object`, { line: idx + 1, column: 1 });
           }
-          return headers.map(h => coerceCellValue(r[h], missingMarkers));
+          return headers.map(h => Object.prototype.hasOwnProperty.call(r, h) ? coerceCellValue(r[h], missingMarkers) : null);
         });
         const table = tableFromRowsObjects(headers, outRows);
         return { data: maybeSeriesFromTable(table, params, context) };
@@ -1084,7 +1105,7 @@ function inputTable(context) {
         if (Array.isArray(parsed.columns)) {
           const params = context.params || {};
           const missingMarkers = params.missingMarkers ?? ['', 'NA', 'NaN', 'null'];
-          const table = { kind: 'Table', row_count: parsed.row_count ?? parsed.columns[0]?.values?.length ?? 0, columns: parsed.columns, metadata: parsed.metadata ?? {} };
+          const table = { kind: 'Table', row_count: parsed.row_count ?? parsed.columns[0]?.values?.length ?? 0, columns: parsed.columns, metadata: safeClone(parsed.metadata ?? {}) };
           const normalized = normalizeTableMarkers(table, missingMarkers);
           return { data: maybeSeriesFromTable(normalized, params, context) };
         }
@@ -1193,7 +1214,7 @@ function maybeSeriesFromTable(table, params, context) {
     }
     const series = [];
     for (const g of groups.values()) {
-      const dateFeatures = {};
+      const dateFeatures = Object.create(null);
       for (const [name, vals] of g.extras.entries()) dateFeatures[name] = vals;
       series.push({
         metadata: { key: g.keyParts, unit: null, timezone: params.timezone || 'UTC', frequency: null, source_column: g.valueName, labels: {} },
@@ -1228,7 +1249,7 @@ function maybeSeriesFromTable(table, params, context) {
         extras.get(c.name).push(c.values[i] === undefined ? null : c.values[i]);
       }
     }
-    const dateFeatures = {};
+    const dateFeatures = Object.create(null);
     for (const [k, vals] of extras.entries()) dateFeatures[k] = vals;
     series.push({
       metadata: { key: [['series', name]], unit: null, timezone: params.timezone || 'UTC', frequency: null, source_column: name, labels: {} },
@@ -1326,82 +1347,46 @@ function addDates(context) {
   if (rawInput && rawInput.kind === 'Table') {
     const timeColumn = params.timeColumn ?? params.time_column ?? undefined;
     if (parseMode === 'synthesize') {
-      // In synthesize mode, do not require parseable existing timestamps.
-      try {
-        input = maybeSeriesFromTable(rawInput, { ...params, timeColumn, timeFormat: params.timeFormat ?? params.time_format ?? 'auto' }, context);
-      } catch (e) {
-        // Fall back to tolerant conversion: keep raw timestamps as placeholders; synthesize will replace them.
-        const table = rawInput;
-        const cols = table.columns || [];
-        const byName = new Map(cols.map(c => [c.name, c]));
-        const n = table.row_count ?? (cols[0]?.values?.length ?? 0);
-        if (timeColumn && !byName.has(timeColumn)) {
-          throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${timeColumn}" not found`, { column: timeColumn });
-        }
-        const timeCol = timeColumn ? byName.get(timeColumn) : (byName.get('time') || byName.get('timestamp') || byName.get('timestamps_ms') || cols.find(c => c.type === 'Int64' && /time|date/i.test(c.name)));
-        const seriesCol = byName.get('series_id') || byName.get('series') || byName.get('key');
-        const valueCols = (Array.isArray(params.valueColumns) && params.valueColumns.length > 0)
-          ? params.valueColumns.map(name => byName.get(name)).filter(Boolean)
-          : cols.filter(c => c !== timeCol && c !== seriesCol);
-        const groups = new Map();
-        for (let i = 0; i < n; i++) {
-          const key = seriesCol ? String(seriesCol.values[i] ?? 'series=0') : 'series=0';
-          for (const vc of (valueCols.length ? valueCols : [null])) {
-            const gkey = key + '||' + (vc ? vc.name : 'value');
-            if (!groups.has(gkey)) groups.set(gkey, { key, valueName: vc?.name ?? 'value', timestamps_ms: [], values: [] });
-            const g = groups.get(gkey);
-            const t = timeCol ? timeCol.values[i] : i;
-            g.timestamps_ms.push(t === undefined ? null : t);
-            g.values.push(vc ? (vc.values[i] === undefined ? null : vc.values[i]) : null);
-          }
-        }
-        input = {
-          kind: 'TimeSeriesSet',
-          series: Array.from(groups.values()).map(g => ({
-            metadata: { key: g.key.includes('=') ? g.key.split('|').map(p => { const idx=p.indexOf('='); return idx>=0?[p.slice(0,idx), p.slice(idx+1)]:['series',p]; }) : [['series', g.key]], unit: null, timezone: params.timezone || 'UTC', frequency: null, source_column: g.valueName, labels: {} },
-            timestamps_ms: g.timestamps_ms,
-            values: g.values,
-          })),
-        };
+      // Synthesize mode: build a series set preserving raw timestamps (if present)
+      // and value columns; invalid/missing timestamps are handled by synthesize.
+      const table = rawInput;
+      const cols = table.columns || [];
+      const byName = new Map(cols.map(c => [c.name, c]));
+      const n = table.row_count ?? (cols[0]?.values?.length ?? 0);
+      if (timeColumn && !byName.has(timeColumn)) {
+        throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${timeColumn}" not found`, { column: timeColumn });
       }
-      if (input && input.kind === 'Table') {
-        // Synthesize mode: no existing time column required. Build a series set using row indices as placeholders.
-        const table = rawInput;
-        const cols = table.columns || [];
-        const byName = new Map(cols.map(c => [c.name, c]));
-        const tc = timeColumn;
-        if (tc && !byName.has(tc)) throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${tc}" not found`, { column: tc });
-        const n = table.row_count ?? (cols[0]?.values?.length ?? 0);
-        const seriesCol = byName.get('series_id') || byName.get('series') || byName.get('key');
-        const valueCols = (Array.isArray(params.valueColumns) && params.valueColumns.length > 0)
-          ? params.valueColumns.map(name => byName.get(name)).filter(Boolean)
-          : cols.filter(c => c !== seriesCol);
-        const groups = new Map();
-        for (let i = 0; i < n; i++) {
-          const key = seriesCol ? String(seriesCol.values[i] ?? 'series=0') : 'series=0';
-          for (const vc of (valueCols.length ? valueCols : [null])) {
-            const gkey = key + '||' + (vc ? vc.name : 'value');
-            if (!groups.has(gkey)) groups.set(gkey, { key, valueName: vc?.name ?? 'value', timestamps_ms: [], values: [] });
-            const g = groups.get(gkey);
-            g.timestamps_ms.push(i);
-            g.values.push(vc ? (vc.values[i] === undefined ? null : vc.values[i]) : null);
-          }
+      const timeCol = timeColumn
+        ? byName.get(timeColumn)
+        : (byName.get('time') || byName.get('timestamp') || byName.get('timestamps_ms') || cols.find(c => c.type === 'Int64' && /time|date/i.test(c.name)));
+      const seriesCol = byName.get('series_id') || byName.get('series') || byName.get('key');
+      const valueCols = (Array.isArray(params.valueColumns) && params.valueColumns.length > 0)
+        ? params.valueColumns.map(name => byName.get(name)).filter(Boolean)
+        : cols.filter(c => c !== timeCol && c !== seriesCol);
+      const groups = new Map();
+      for (let i = 0; i < n; i++) {
+        const key = seriesCol ? String(seriesCol.values[i] ?? 'series=0') : 'series=0';
+        for (const vc of (valueCols.length ? valueCols : [null])) {
+          const gkey = key + '||' + (vc ? vc.name : 'value');
+          if (!groups.has(gkey)) groups.set(gkey, { key, valueName: vc?.name ?? 'value', timestamps_ms: [], values: [] });
+          const g = groups.get(gkey);
+          const t = timeCol ? timeCol.values[i] : i;
+          g.timestamps_ms.push(t === undefined ? null : t);
+          g.values.push(vc ? (vc.values[i] === undefined ? null : vc.values[i]) : null);
         }
-        input = {
-          kind: 'TimeSeriesSet',
-          series: Array.from(groups.values()).map(g => ({
-            metadata: { key: g.key.includes('=') ? g.key.split('|').map(p => { const idx=p.indexOf('='); return idx>=0?[p.slice(0,idx), p.slice(idx+1)]:['series',p]; }) : [['series', g.key]], unit: null, timezone: params.timezone || 'UTC', frequency: null, source_column: g.valueName, labels: {} },
-            timestamps_ms: g.timestamps_ms,
-            values: g.values,
-          })),
-        };
       }
+      input = {
+        kind: 'TimeSeriesSet',
+        series: Array.from(groups.values()).map(g => ({
+          metadata: { key: g.key.includes('=') ? g.key.split('|').map(p => { const idx=p.indexOf('='); return idx>=0?[p.slice(0,idx), p.slice(idx+1)]:['series',p]; }) : [['series', g.key]], unit: null, timezone: params.timezone || 'UTC', frequency: null, source_column: g.valueName, labels: {} },
+          timestamps_ms: g.timestamps_ms,
+          values: g.values,
+        })),
+      };
       input = ensureSeriesSet(input, context);
     } else {
-      // Respect timeColumn/timeFormat when parsing a table into series.
-      input = maybeSeriesFromTable(rawInput, { ...params, timeColumn: timeColumn, timeFormat: params.timeFormat ?? params.time_format ?? 'auto' }, context);
+      input = maybeSeriesFromTable(rawInput, { ...params, timeColumn, timeFormat: params.timeFormat ?? params.time_format ?? 'auto' }, context);
       if (input && input.kind === 'Table') {
-        // No time column detected/provided: cannot add dates.
         const tc = timeColumn;
         if (tc) throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${tc}" not found`, { column: tc });
         throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, 'timeColumn is required when adding dates to a table without detected timestamps', { column: 'timeColumn' });
@@ -1533,7 +1518,7 @@ function addDates(context) {
     }
 
     const values = (item.values || []).slice();
-    const dateFeatures = {};
+    const dateFeatures = Object.create(null);
     const want = new Set(features);
     const n = times.length;
     const get = (name) => { if (!dateFeatures[name]) dateFeatures[name] = new Array(n).fill(null); return dateFeatures[name]; };
@@ -1699,25 +1684,36 @@ function removeNans(context) {
     }
 
     // Count bads and build row-union mask across all selected columns.
+    // affectedCount is row-based (unique rows with any bad value in selected columns)
+    // to avoid double-counting when multiple selected columns are bad on the same row.
     const rowBad = new Array(n).fill(false);
-    let seriesBadCount = 0;
+    const rowHasMissing = new Array(n).fill(false);
+    const rowHasNan = new Array(n).fill(false);
+    let seriesBadRowCount = 0;
+    let seriesBadCellCount = 0;
+    let seriesMissingCount = 0;
+    let seriesNanCount = 0;
     for (const col of selectedCols) {
       const arr = col.get();
       for (let i = 0; i < n; i++) {
         const v = arr[i];
         if (!isBadValue(v)) continue;
         const k = badKind(v);
-        if (k === 'nan') nanCount++; else missingCount++;
-        rowBad[i] = true;
-        seriesBadCount++;
+        if (k === 'nan') {
+          if (!rowHasNan[i]) { rowHasNan[i] = true; nanCount++; seriesNanCount++; }
+        } else {
+          if (!rowHasMissing[i]) { rowHasMissing[i] = true; missingCount++; seriesMissingCount++; }
+        }
+        seriesBadCellCount++;
+        if (!rowBad[i]) { rowBad[i] = true; seriesBadRowCount++; }
       }
     }
 
-    if (seriesBadCount === 0) { keptSeries.push(item); continue; }
-    affectedCount += seriesBadCount;
+    if (seriesBadRowCount === 0) { keptSeries.push(item); continue; }
+    affectedCount += seriesBadRowCount;
 
     if (policy === 'error') {
-      throw nodeFailCode(context, ERROR_NAN_POLICY, `found ${seriesBadCount} missing/NaN values`, { count: seriesBadCount, missingCount, nanCount });
+      throw nodeFailCode(context, ERROR_NAN_POLICY, `found ${seriesBadCellCount} missing/NaN values`, { count: seriesBadCellCount, affectedCount: seriesBadRowCount, missingCount: seriesMissingCount, nanCount: seriesNanCount });
     }
     if (policy === 'dropSeries') {
       droppedSeriesCount += 1;
@@ -1726,7 +1722,7 @@ function removeNans(context) {
     }
     if (policy === 'dropRows') {
       const nv = []; const nt = [];
-      const newFeatures = {};
+      const newFeatures = Object.create(null);
       for (const fname of featureNames) newFeatures[fname] = [];
       let newValue = [];
       for (let i = 0; i < n; i++) {
@@ -1910,6 +1906,21 @@ function featureSelect(context) {
   if (mode === 'supervised' && !target) {
     throw nodeFailCode(context, ERROR_FEATURE_TARGET_MISSING, 'target is required in supervised mode');
   }
+  if (target !== undefined && target !== null && typeof target !== 'string') {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'target must be a string or null', { target });
+  }
+  if (topK !== null && (!Number.isInteger(topK) || topK < 0)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'topK must be a non-negative integer or null', { topK: params.topK });
+  }
+  if (threshold !== null && !Number.isFinite(threshold)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'threshold must be a finite number or null', { threshold: params.threshold });
+  }
+  if (maxLag !== null && (!Number.isInteger(maxLag) || maxLag < 0)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'maxLag must be a non-negative integer or null', { maxLag: params.maxLag });
+  }
+  if (params.features !== undefined && !(Array.isArray(params.features) && params.features.every((x) => typeof x === 'string'))) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'features must be an array of strings', { features: params.features });
+  }
 
   // Build a columnar view over the (first) series. For multi-series, use series 0 as reference.
   const series = (input.series || []);
@@ -1918,7 +1929,7 @@ function featureSelect(context) {
   }
   // collect numeric columns: value columns from series + date_features
   const base = series[0];
-  const columns = {};
+  const columns = Object.create(null);
   // value
   const valName = base?.metadata?.source_column || 'value';
   columns[valName] = (base.values || []).map(v => toNum(v));
@@ -2046,7 +2057,7 @@ function featureSelect(context) {
   for (let idx = 0; idx < (out.series || []).length; idx++) {
     const s = out.series[idx];
     if (s.date_features && typeof s.date_features === 'object') {
-      const next = {};
+      const next = Object.create(null);
       for (const [k,v] of Object.entries(s.date_features)) {
         // Keep selected features, target, and any feature not part of the ranking (conservative).
         const ranked = rows.some(r => r.feature === k);
@@ -2054,7 +2065,7 @@ function featureSelect(context) {
       }
       s.date_features = next;
     }
-    s.metadata = { ...(s.metadata || {}), labels: { ...((s.metadata||{}).labels||{}), feature_selection_target: String(targetName), feature_selection_method: method } };
+    s.metadata = { ...(s.metadata || {}), labels: { ...((s.metadata||{}).labels||{}), feature_selection_target: targetName === null ? null : String(targetName), feature_selection_method: method } };
     keptSeries.push(s);
   }
   out.series = keptSeries;
@@ -2069,7 +2080,7 @@ function cloneTable(table) {
     kind: 'Table',
     row_count: table.row_count ?? (table.columns?.[0]?.values?.length ?? 0),
     columns: (table.columns || []).map(c => ({ ...c, values: Array.isArray(c.values) ? c.values.slice() : [] })),
-    metadata: JSON.parse(JSON.stringify(table.metadata ?? {})),
+    metadata: safeClone(table.metadata ?? {}),
   };
 }
 
@@ -2527,20 +2538,21 @@ function rollingLagNode(context) {
   const out = cloneSeriesSet(input);
 
   for (const s of (out.series || [])) {
-    const vals = (s.values || []).map(v => toNum(v));
+    const rawVals = (s.values || []).slice();
+    const vals = rawVals.map(v => toNum(v));
     const nameBase = s?.metadata?.source_column || 'value';
     if (!shouldApply(nameBase)) continue;
     if (!s.date_features) s.date_features = {};
-    // lags
+    // lags (preserve NaN sentinels as 'NaN', not numeric NaN)
     for (const L of lags) {
-      const arr = new Array(vals.length).fill(null);
-      for (let i = 0; i < vals.length; i++) { const j = i - L; if (j >= 0) arr[i] = vals[j]; }
+      const arr = new Array(rawVals.length).fill(null);
+      for (let i = 0; i < rawVals.length; i++) { const j = i - L; if (j >= 0) arr[i] = rawVals[j] === undefined ? null : rawVals[j]; }
       s.date_features[`${nameBase}_lag_${L}`] = arr;
     }
     // leads
     for (const L of leads) {
-      const arr = new Array(vals.length).fill(null);
-      for (let i = 0; i < vals.length; i++) { const j = i + L; if (j < vals.length) arr[i] = vals[j]; }
+      const arr = new Array(rawVals.length).fill(null);
+      for (let i = 0; i < rawVals.length; i++) { const j = i + L; if (j < rawVals.length) arr[i] = rawVals[j] === undefined ? null : rawVals[j]; }
       s.date_features[`${nameBase}_lead_${L}`] = arr;
     }
     // rolling
