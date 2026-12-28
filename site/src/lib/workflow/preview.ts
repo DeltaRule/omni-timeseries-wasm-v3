@@ -264,13 +264,15 @@ function payloadToTableImpl(payload: unknown, maxPoints?: number): PreviewTable 
       fitted: (f.fitted as unknown[])?.[i] ?? null,
       actual: (f.actual as unknown[])?.[i] ?? null,
     }));
-    const sliced = typeof maxPoints === "number" ? rows.slice(0, maxPoints) : rows;
+    // Compute columns from the full payload so preview and full download
+    // agree on schema even when non-null values appear after the sample window.
     const keys = ["timestamp", "mean", "lower", "upper", "fitted", "actual"].filter((k) =>
-      sliced.some((r) => (r as Record<string, unknown>)[k] !== null && (r as Record<string, unknown>)[k] !== undefined),
+      rows.some((r) => (r as Record<string, unknown>)[k] !== null && (r as Record<string, unknown>)[k] !== undefined),
     );
     // ensure timestamp+mean
     if (!keys.includes("timestamp")) keys.unshift("timestamp");
     if (!keys.includes("mean")) keys.push("mean");
+    const sliced = typeof maxPoints === "number" ? rows.slice(0, maxPoints) : rows;
     return { columns: keys.map((k) => ({ key: k, label: k })), rows: sliced };
   }
 

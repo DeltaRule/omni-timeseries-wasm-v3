@@ -517,9 +517,9 @@ export function WorkflowInspector({
   const primaryNode = selectedNodes.length === 1 ? selectedNodes[0] : null;
   const primaryManifest = primaryNode ? manifests.get(primaryNode.kind) : undefined;
   const primaryNodeOutput = primaryNode ? outputs[primaryNode.id] : undefined;
-  const primaryOutputEntries = useMemo<{ name: string; type: string | null }[]>(() => {
+  const allPrimaryOutputEntries = useMemo<{ name: string; type: string | null }[]>(() => {
     if (!primaryNode) return [];
-    const entries = [
+    return [
       ...(primaryManifest?.outputs ?? []).map((port) => ({
         name: port.name,
         type: port.type as string,
@@ -528,13 +528,20 @@ export function WorkflowInspector({
         .filter((name) => !(primaryManifest?.outputs ?? []).some((port) => port.name === name))
         .map((name) => ({ name, type: null })),
     ];
-    const visibility = primaryNode.ui?.outputVisibility;
-    if (!visibility) return entries;
-    return entries.filter((e) => visibility[e.name] !== false);
   }, [primaryManifest, primaryNode, primaryNodeOutput]);
+  const primaryOutputEntries = useMemo<{ name: string; type: string | null }[]>(() => {
+    if (!primaryNode) return [];
+    const visibility = primaryNode.ui?.outputVisibility;
+    if (!visibility) return allPrimaryOutputEntries;
+    return allPrimaryOutputEntries.filter((e) => visibility[e.name] !== false);
+  }, [allPrimaryOutputEntries, primaryNode]);
   const primaryOutputPortNames = useMemo(
     () => primaryOutputEntries.map((e) => e.name),
     [primaryOutputEntries],
+  );
+  const allPrimaryOutputPortNames = useMemo(
+    () => allPrimaryOutputEntries.map((e) => e.name),
+    [allPrimaryOutputEntries],
   );
 
   if (selectedNodes.length === 0 && selectedEdges.length === 0) {
@@ -801,12 +808,12 @@ export function WorkflowInspector({
         </section>
       ) : null}
 
-      {manifest && (manifest.outputs?.length ?? 0) > 0 ? (
+      {allPrimaryOutputEntries.length > 0 ? (
         <section aria-label="Output visibility" className="space-y-1">
           <h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
             Output visibility
           </h3>
-          {manifest.outputs.map((port) => {
+          {allPrimaryOutputEntries.map((port) => {
             const visible = node.ui?.outputVisibility?.[port.name] !== false;
             return (
               <label key={port.name} className="flex items-center gap-1.5 text-[10px]">
@@ -863,6 +870,7 @@ export function WorkflowInspector({
       <WorkflowOutputPreview
         outputs={nodeOutput ?? {}}
         ports={outputPortNames}
+        downloadPorts={allPrimaryOutputPortNames}
         workflowName={workflowName}
         nodeId={node.id}
         node={node}

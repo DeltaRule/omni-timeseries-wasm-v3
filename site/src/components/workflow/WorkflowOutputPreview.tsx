@@ -26,6 +26,8 @@ export interface WorkflowOutputPreviewProps {
   value?: unknown;
   data?: unknown;
   ports?: string[];
+  /** Ports available to "Download all" (defaults to ports/all outputs). */
+  downloadPorts?: string[];
   selectedPort?: string;
   onPortChange?: (port: string) => void;
   maxPoints?: number;
@@ -136,6 +138,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     value,
     data,
     ports: portsProp,
+    downloadPorts: downloadPortsProp,
     selectedPort: selectedPortProp,
     onPortChange,
     maxPoints,
@@ -267,6 +270,10 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
       return;
     }
     try {
+      if (!Object.prototype.hasOwnProperty.call(resolvedOutputs, selectedPort) || resolvedOutputs[selectedPort] === undefined) {
+        if (typeof window !== "undefined") window.alert("PORT_NOT_FOUND: output not produced");
+        return;
+      }
       const text = serializePayload(currentPayload, format);
       const mime = format === "json" ? "application/json" : "text/plain";
       const filename = `${workflowName}__${resolvedNodeId}__${selectedPort}.${format}`;
@@ -288,9 +295,21 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
       return;
     }
     try {
-      const targets = portsProp !== undefined ? ports : (ports.length > 0 ? ports : Object.keys(resolvedOutputs));
+      const targets =
+        downloadPortsProp !== undefined
+          ? downloadPortsProp
+          : portsProp !== undefined
+            ? ports
+            : (ports.length > 0 ? ports : Object.keys(resolvedOutputs));
       if (targets.length === 0) {
         if (typeof window !== "undefined") window.alert("PORT_NOT_FOUND");
+        return;
+      }
+      const missing = targets.filter(
+        (port) => !Object.prototype.hasOwnProperty.call(resolvedOutputs, port) || resolvedOutputs[port] === undefined,
+      );
+      if (missing.length > 0) {
+        if (typeof window !== "undefined") window.alert(`PORT_NOT_FOUND: output not produced (${missing.join(", ")})`);
         return;
       }
       const files = targets.map((port) => {
@@ -465,7 +484,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
         <button type="button" onClick={() => handleDownload("json")} className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-medium">
           <Download className="h-3 w-3" aria-hidden /> Download JSON
         </button>
-        {downloadAll && ports.length > 0 ? (
+        {downloadAll && (downloadPortsProp ?? ports).length > 0 ? (
           <>
             <button type="button" onClick={() => handleDownloadAll("csv")} className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-medium">
               <Download className="h-3 w-3" aria-hidden /> Download all CSV

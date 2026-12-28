@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { WorkflowOutputPreview } from "./WorkflowOutputPreview";
 import { isGraphablePayload, payloadToSeries, serializePayload, payloadToTable, buildGraphChartData } from "@/lib/workflow/preview";
@@ -472,6 +472,98 @@ describe("WorkflowOutputPreview", () => {
     expect(alert.textContent).toContain("DOWNLOAD_FAILED");
     const pre = screen.queryByRole("tabpanel", { name: "JSON preview" })?.querySelector("pre");
     expect(pre).toBeNull();
+  });
+
+  it("does not silently download an empty file for a declared-but-unproduced port", () => {
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const alerts: string[] = [];
+    const origAlert = window.alert;
+    window.alert = (msg?: any) => { alerts.push(String(msg)); };
+    try {
+      render(<WorkflowOutputPreview outputs={{}} ports={["out"]} />);
+      fireEvent.click(screen.getByRole("button", { name: /Download CSV/ }));
+      expect(alerts.join(" ")).toMatch(/PORT_NOT_FOUND/);
+      expect(click).not.toHaveBeenCalled();
+    } finally {
+      window.alert = origAlert;
+      click.mockRestore();
+    }
+  });
+
+  it("download-all fails explicitly when any declared output is not produced (no silent empty files)", () => {
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const alerts: string[] = [];
+    const origAlert = window.alert;
+    window.alert = (msg?: any) => { alerts.push(String(msg)); };
+    try {
+      render(
+        <WorkflowOutputPreview
+          outputs={{ a: [{ v: 1 }] }}
+          ports={["a", "b"]}
+          workflowName="wf"
+          nodeId="n1"
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Download all CSV/ }));
+      expect(alerts.join(" ")).toMatch(/PORT_NOT_FOUND/);
+      expect(alerts.join(" ")).toMatch(/b/);
+      expect(click).not.toHaveBeenCalled();
+    } finally {
+      window.alert = origAlert;
+      click.mockRestore();
+    }
+  });
+
+  it("keeps forecast preview columns aligned with full download when values appear after sample window", () => {
+    // lower/upper only become non-null after the preview window.
+    const timestamps = [1, 2, 3, 4, 5];
+    const mean = [10, 20, 30, 40, 50];
+    const lower = [null, null, null, 35, 45];
+    const upper = [null, null, null, 45, 55];
+    const payload = { timestamps, mean, lower, upper };
+
+    const preview = payloadToTable(payload, 2);
+    expect(preview.columns.map((c) => c.key)).toEqual(["timestamp", "mean", "lower", "upper"]);
+    expect(preview.rows).toHaveLength(2);
+
+    const full = payloadToTable(payload);
+    expect(full.columns.map((c) => c.key)).toEqual(["timestamp", "mean", "lower", "upper"]);
+    expect(full.rows).toHaveLength(5);
+
+    // Download (full) and preview must agree on schema/columns.
+    const previewJson = JSON.parse(serializePayload(payload, "json", 2));
+    const fullJson = JSON.parse(serializePayload(payload, "json"));
+    expect(Object.keys(previewJson[0])).toEqual(Object.keys(fullJson[0]));
+  });
+
+  it("download-all can target all outputs including hidden ports via downloadPorts", () => {
+    const clicks: string[] = [];
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const origClick = HTMLAnchorElement.prototype.click;
+    // @ts-ignore
+    URL.createObjectURL = () => "blob:test";
+    // @ts-ignore
+    URL.revokeObjectURL = () => {};
+    HTMLAnchorElement.prototype.click = function () { clicks.push((this as HTMLAnchorElement).download); };
+    try {
+      render(
+        <WorkflowOutputPreview
+          outputs={{ visible: [{ v: 1 }], hidden: [{ v: 2 }] }}
+          ports={["visible"]}
+          downloadPorts={["visible", "hidden"]}
+          workflowName="wf"
+          nodeId="n1"
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Download all JSON/ }));
+      expect(clicks).toContain("wf__n1__visible.json");
+      expect(clicks).toContain("wf__n1__hidden.json");
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      HTMLAnchorElement.prototype.click = origClick;
+    }
   });
 
   it("samples graph preview data to previewMaxPoints", () => {

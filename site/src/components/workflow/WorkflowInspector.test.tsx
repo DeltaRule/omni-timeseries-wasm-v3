@@ -306,6 +306,30 @@ describe("WorkflowInspector", () => {
     );
   });
 
+  it("shows ADVANCED_JSON_INVALID for malformed/non-object/non-finite JSON", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByText("add scaler"));
+    fireEvent.click(screen.getByRole("tab", { name: "Advanced JSON" }));
+    const advanced = screen.getByLabelText("Advanced JSON") as HTMLTextAreaElement;
+
+    // malformed JSON
+    fireEvent.change(advanced, { target: { value: "{" } });
+    fireEvent.blur(advanced);
+    expect(screen.getByRole("alert").textContent).toContain("ADVANCED_JSON_INVALID");
+
+    // non-object
+    fireEvent.change(advanced, { target: { value: "[]" } });
+    fireEvent.blur(advanced);
+    expect(screen.getByRole("alert").textContent).toContain("ADVANCED_JSON_INVALID");
+    expect(screen.getByRole("alert").textContent).toContain("JSON object");
+
+    // non-finite number
+    fireEvent.change(advanced, { target: { value: '{"factor": 1e309}' } });
+    fireEvent.blur(advanced);
+    expect(screen.getByRole("alert").textContent).toContain("ADVANCED_JSON_INVALID");
+    expect(screen.getByRole("alert").textContent).toContain("non-finite");
+  });
+
   it("shows node duration/timings after a run", async () => {
     render(<Harness />);
     fireEvent.click(screen.getByText("add producer"));

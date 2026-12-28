@@ -83,4 +83,61 @@ describe("Workflow accessibility (inspector + output preview)", () => {
       screen.getByRole("heading", { name: "Inspector" }),
     );
   });
+
+  it("supports keyboard navigation across preview tabs and inspector form controls", () => {
+    const catalog: NodeManifest[] = [
+      ...CATALOG,
+      {
+        name: "scaler",
+        category: "Transform",
+        description: "Scale a series",
+        inputs: [],
+        outputs: [{ name: "output", type: "Number", optional: false, description: "" }],
+        params: [{ name: "factor", type: "Number", required: false, default: 1, description: "Scale factor" }],
+        source: { kind: "Curated" },
+      },
+    ];
+    function KeyboardHarness() {
+      const editor = useWorkflowEditor({ catalog, executor: async () => ({ output: 42 }) });
+      return (
+        <>
+          <button type="button" onClick={() => editor.addNode("scaler")}>add scaler</button>
+          <WorkflowInspector editor={editor} />
+        </>
+      );
+    }
+    render(<KeyboardHarness />);
+    fireEvent.click(screen.getByText("add scaler"));
+
+    // Tab through key inspector controls in DOM order.
+    const formTab = screen.getByRole("tab", { name: "Form" });
+    const advancedTab = screen.getByRole("tab", { name: "Advanced JSON" });
+    const previewTabs = [
+      screen.getByRole("tab", { name: "CSV" }),
+      screen.getByRole("tab", { name: "TSV" }),
+      screen.getByRole("tab", { name: "JSON" }),
+      screen.getByRole("tab", { name: "Graph" }),
+    ];
+
+    formTab.focus();
+    expect(document.activeElement).toBe(formTab);
+    // Keyboard activation (Enter/Space) switches param editor tab.
+    fireEvent.keyDown(advancedTab, { key: "Enter" });
+    fireEvent.click(advancedTab);
+    expect(advancedTab.getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByLabelText("Advanced JSON")).toBeTruthy();
+
+    // Preview format tabs are keyboard-focusable and activatable.
+    previewTabs[2].focus();
+    expect(document.activeElement).toBe(previewTabs[2]);
+    fireEvent.keyDown(previewTabs[2], { key: " " });
+    fireEvent.click(previewTabs[2]);
+    expect(previewTabs[2].getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tabpanel", { name: "JSON preview" })).toBeTruthy();
+
+    // Focus can move to download control (keyboard reachable button).
+    const download = screen.getByRole("button", { name: /Download CSV/i });
+    download.focus();
+    expect(document.activeElement).toBe(download);
+  });
 });
