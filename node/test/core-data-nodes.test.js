@@ -20,7 +20,7 @@ async function run(input, inputs = {}) {
 
 const dirtyWeatherCsv = fs.readFileSync(new URL('./fixtures/dirty-weather.csv', import.meta.url), 'utf8');
 
-test('dirty weather fixture: input.table reports parse issues with line/column and no silent coercion', async () => {
+test('input.table reports parse issues with line/column and no silent coercion', async () => {
   // "not_a_number" in a numeric-ish column must not be silently coerced to number
   const csv = 'timestamp,value\n2024-01-01T00:00:00Z,1\n2024-01-01T01:00:00Z,not_a_number\n';
   const result = await run(workflow([

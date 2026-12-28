@@ -945,15 +945,20 @@ function inputTable(context) {
         const headers = Object.keys(rows[0]);
         const missingMarkers = context.params.missingMarkers ?? ['', 'NA', 'NaN', 'null'];
         const outRows = rows.map(r => headers.map(h => coerceCellValue(r[h], missingMarkers)));
-        return { data: tableFromRowsObjects(headers, outRows) };
+        const table = tableFromRowsObjects(headers, outRows);
+        return { data: maybeSeriesFromTable(table, context.params || {}, context) };
       } catch (e) {
+        if (e instanceof WorkflowError) throw e;
         throw nodeFailCode(context, ERROR_INPUT_PARSE, e.message);
       }
     }
     if (source.kind === 'Table' || source.kind === 'Dataset' || source.kind === 'TimeSeriesSet') {
       return { data: source };
     }
-    if (source.columns && Array.isArray(source.columns)) return { data: { kind: 'Table', row_count: source.row_count ?? source.columns[0]?.values?.length ?? 0, columns: source.columns, metadata: source.metadata ?? {} } };
+    if (source.columns && Array.isArray(source.columns)) {
+      const table = { kind: 'Table', row_count: source.row_count ?? source.columns[0]?.values?.length ?? 0, columns: source.columns, metadata: source.metadata ?? {} };
+      return { data: maybeSeriesFromTable(table, context.params || {}, context) };
+    }
     // try as dataset payload
     try {
       const ds = normalizeDatasetPayload(source, `inputs.${context.node.id}`);
@@ -1119,7 +1124,9 @@ function maybeSeriesFromTable(table, params, context) {
         const g = groups.get(gkey);
         g.timestamps_ms.push(t);
         const v = vc.values[i];
-        g.values.push(v === '' ? null : (v === undefined ? null : v));
+        // Values were already normalized by coerceCellValue() using missingMarkers.
+        // Do not re-coerce empty strings here (would silently override marker config).
+        g.values.push(v === undefined ? null : v);
       }
     }
     const series = [];
@@ -1147,7 +1154,8 @@ function maybeSeriesFromTable(table, params, context) {
       catch (e) { throw e; }
       timestamps_ms.push(t);
       const v = vc.values[i];
-      values.push(v === '' ? null : (v === undefined ? null : v));
+      // Values were already normalized by coerceCellValue() using missingMarkers.
+      values.push(v === undefined ? null : v);
     }
     series.push({
       metadata: { key: [['series', name]], unit: null, timezone: params.timezone || 'UTC', frequency: null, source_column: name, labels: {} },
