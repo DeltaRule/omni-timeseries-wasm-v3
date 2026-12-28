@@ -14,6 +14,7 @@ import {
   payloadRowCount,
   serializePayload,
   downloadText,
+  buildDownloadFilename,
   isGraphablePayload,
   buildGraphChartData,
 } from "@/lib/workflow/preview";
@@ -281,7 +282,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
       }
       const text = serializePayload(currentPayload, format);
       const mime = format === "json" ? "application/json" : "text/plain";
-      const filename = `${workflowName}__${resolvedNodeId}__${selectedPort}.${format}`;
+      const filename = buildDownloadFilename(workflowName, resolvedNodeId, selectedPort, format);
       downloadText(filename, text, mime);
     } catch {
       if (typeof window !== "undefined") {
@@ -322,7 +323,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
       }
       const files = available.map((port) => {
         const text = serializePayload(resolvedOutputs[port], format);
-        const filename = `${workflowName}__${resolvedNodeId}__${port}.${format}`;
+        const filename = buildDownloadFilename(workflowName, resolvedNodeId, port, format);
         const mime = format === "json" ? "application/json" : "text/plain";
         return { filename, text, mime };
       });
@@ -458,7 +459,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
               </div>
               {series.length > 0 && (series.length > 1 || hasBand) ? (
                 <ChartContainer config={{}} className="aspect-auto h-40 w-full">
-                  <ComposedChart data={chartData}>
+                  <ComposedChart width={400} height={160} data={chartData}>
                     <CartesianGrid vertical={false} />
                     <XAxis dataKey="t" minTickGap={40} />
                     <YAxis width={48} />
@@ -473,7 +474,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
                 </ChartContainer>
               ) : (
                 <ChartContainer config={{}} className="aspect-auto h-40 w-full">
-                  <LineChart data={chartData}>
+                  <LineChart width={400} height={160} data={chartData}>
                     <CartesianGrid vertical={false} />
                     <XAxis dataKey="t" minTickGap={40} />
                     <YAxis width={48} />

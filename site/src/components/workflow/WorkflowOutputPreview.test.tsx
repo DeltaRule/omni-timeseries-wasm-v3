@@ -1,6 +1,17 @@
 // @vitest-environment jsdom
+import React from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("recharts", async () => {
+  const actual = await vi.importActual<typeof import("recharts")>("recharts");
+  return {
+    ...actual,
+    ResponsiveContainer: ({ children }: { children: React.ReactNode }) => (
+      <div style={{ width: 400, height: 200 }}>{children}</div>
+    ),
+  };
+});
 
 import { WorkflowOutputPreview } from "./WorkflowOutputPreview";
 import { isGraphablePayload, payloadToSeries, serializePayload, payloadToTable, buildGraphChartData } from "@/lib/workflow/preview";
@@ -86,6 +97,27 @@ describe("WorkflowOutputPreview", () => {
     expect(screen.getByText(/Zoom\/pan: not supported/)).toBeTruthy();
   });
 
+  it("treats structurally series-shaped payloads with non-numeric values as not graphable", () => {
+    const payload = {
+      series: [
+        { name: "s1", timestamps: [1, 2, 3], values: ["a", "b", "c"] },
+      ],
+    };
+    expect(isGraphablePayload(payload)).toBe(false);
+    const { container } = render(<WorkflowOutputPreview outputs={{ out: payload }} ports={["out"]} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Graph" }));
+    expect(screen.getByText("Graph not supported for this output")).toBeTruthy();
+    expect(container.querySelector(".recharts-line")).toBeNull();
+  });
+
+  it("treats forecast-shaped payloads with non-numeric mean as not graphable", () => {
+    const payload = { timestamps: [1, 2], mean: ["x", "y"], lower: ["a", "b"], upper: ["c", "d"] };
+    expect(isGraphablePayload(payload)).toBe(false);
+    render(<WorkflowOutputPreview outputs={{ out: payload }} ports={["out"]} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Graph" }));
+    expect(screen.getByText("Graph not supported for this output")).toBeTruthy();
+  });
+
   it("renders forecast band and legend toggle", () => {
     const payload = {
       timestamps: [1, 2, 3],
@@ -93,18 +125,49 @@ describe("WorkflowOutputPreview", () => {
       lower: [0, 1, 2],
       upper: [2, 3, 4],
     };
-    render(<WorkflowOutputPreview outputs={{ out: payload }} ports={["out"]} />);
+    // Data-level: chart rows include the forecast interval band.
+    const chartRows = buildGraphChartData(payloadToSeries(payload), 2000);
+    expect(chartRows.map((r) => r.band)).toEqual([
+      [0, 2],
+      [1, 3],
+      [2, 4],
+    ]);
+
+    const { container } = render(<WorkflowOutputPreview outputs={{ out: payload }} ports={["out"]} />);
     fireEvent.click(screen.getByRole("tab", { name: "Graph" }));
     expect(screen.getByText(/Zoom\/pan: not supported/)).toBeTruthy();
     expect(screen.getByRole("button", { name: /Hide legend/ })).toBeTruthy();
+    // Forecast shaded band is actually rendered (Area for interval band).
+    expect(container.querySelector(".recharts-area")).toBeTruthy();
+    // Mean line is rendered.
+    expect(container.querySelectorAll(".recharts-line").length).toBeGreaterThan(0);
   });
 
-  it("shows stale badge while running", () => {
+  it("shows stale badge while running and still shows last successful preview data", () => {
     render(
       <WorkflowOutputPreview outputs={{ out: [{ a: 1 }] }} ports={["out"]} state="running" stale />,
     );
     expect(screen.getByLabelText("stale")).toBeTruthy();
     expect(screen.getByText(/Running/)).toBeTruthy();
+    // stale-while-running must still show last successful preview data
+    expect(screen.getByText("1")).toBeTruthy();
+    expect(screen.queryByText("No rows")).toBeNull();
+    expect(screen.queryByText("No preview available.")).toBeNull();
+  });
+
+  it("cancel action click in preview calls onCancel", () => {
+    const onCancel = vi.fn();
+    render(
+      <WorkflowOutputPreview
+        outputs={{ out: [{ a: 1 }] }}
+        ports={["out"]}
+        state="running"
+        stale
+        onCancel={onCancel}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
   it("shows PORT_NOT_FOUND for an invalid controlled selectedPort without coercion", () => {
@@ -381,6 +444,50 @@ describe("WorkflowOutputPreview", () => {
       fireEvent.click(screen.getByRole("button", { name: /Download all TSV/ }));
       expect(clicks).toContain("wf__n1__a.tsv");
       expect(clicks).toContain("wf__n1__b.tsv");
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      HTMLAnchorElement.prototype.click = origClick;
+    }
+  });
+
+  it("sanitizes path/control chars in download filenames", () => {
+    const clicks: string[] = [];
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const origClick = HTMLAnchorElement.prototype.click;
+    // @ts-ignore
+    URL.createObjectURL = () => "blob:test";
+    // @ts-ignore
+    URL.revokeObjectURL = () => {};
+    HTMLAnchorElement.prototype.click = function () { clicks.push((this as HTMLAnchorElement).download); };
+    try {
+      render(
+        <WorkflowOutputPreview
+          outputs={{ "po/rt\u0000id": [{ a: 1 }], "b": [{ v: 2 }] }}
+          ports={["po/rt\u0000id", "b"]}
+          workflowName={"my flow/../evil"}
+          nodeId={"no\nde\tid"}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Download CSV" }));
+      expect(clicks.length).toBe(1);
+      const name = clicks[0];
+      expect(name).toMatch(/\.csv$/);
+      expect(name).not.toMatch(/[\/\\\n\r\t]/);
+      expect(name).not.toContain("\0");
+      expect(name).not.toContain("..");
+      expect(name).toContain("__");
+
+      fireEvent.click(screen.getByRole("button", { name: /Download all JSON/ }));
+      // Both produced ports downloaded with sanitized names.
+      const allNames = clicks.slice(1);
+      expect(allNames.length).toBe(2);
+      for (const n of allNames) {
+        expect(n).toMatch(/\.json$/);
+        expect(n).not.toMatch(/[\/\\\n\r\t]/);
+        expect(n).not.toContain("\0");
+      }
     } finally {
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;

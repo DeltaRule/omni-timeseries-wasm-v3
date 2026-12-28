@@ -390,11 +390,27 @@ export function payloadRowCount(payload: unknown): number {
   }
 }
 
+function hasNumericValues(arr: unknown): boolean {
+  return Array.isArray(arr) && arr.some((v) => typeof v === "number" && Number.isFinite(v));
+}
+
 export function isGraphablePayload(payload: unknown): boolean {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
-  const p = payload as { series?: unknown; mean?: unknown; timestamps?: unknown };
-  if (Array.isArray(p.series)) return true;
-  if (Array.isArray(p.mean) && Array.isArray(p.timestamps)) return true;
+  const p = payload as { series?: unknown; mean?: unknown; timestamps?: unknown; lower?: unknown; upper?: unknown };
+  if (Array.isArray(p.series)) {
+    // TimeSeriesSet/Dataset: graphable only when at least one series has
+    // timestamps and numeric values (not just structural shape).
+    return p.series.some((s) => {
+      if (!s || typeof s !== "object" || Array.isArray(s)) return false;
+      const entry = s as { values?: unknown; timestamps?: unknown; timestamps_ms?: unknown };
+      const hasTs = Array.isArray(entry.timestamps) || Array.isArray(entry.timestamps_ms);
+      return hasTs && hasNumericValues(entry.values);
+    });
+  }
+  if (Array.isArray(p.mean) && Array.isArray(p.timestamps)) {
+    // Forecast: graphable only when numeric series data is present.
+    return hasNumericValues(p.mean) || hasNumericValues(p.lower) || hasNumericValues(p.upper);
+  }
   return false;
 }
 
@@ -638,6 +654,28 @@ export function buildGraphChartData(series: PreviewSeries[], limit?: number): Re
   return rows;
 }
 
+export function sanitizeFilenameSegment(value: string, fallback = "unnamed"): string {
+  // Remove control chars and path separators; keep readable chars.
+  const cleaned = String(value ?? "")
+    .replace(/[\u0000-\u001f\u007f]/g, "_")
+    .replace(/[\\/<>:"|?*]/g, "_")
+    .replace(/\.\./g, "_")
+    .trim();
+  // Avoid empty / dot-only segments.
+  const dotted = cleaned.replace(/^\.+$/, "_");
+  const safe = dotted.slice(0, 120) || fallback;
+  return safe;
+}
+
+export function buildDownloadFilename(
+  workflowName: string,
+  nodeId: string,
+  port: string,
+  format: "csv" | "tsv" | "json",
+): string {
+  return `${sanitizeFilenameSegment(workflowName, "workflow")}__${sanitizeFilenameSegment(nodeId, "node")}__${sanitizeFilenameSegment(port, "output")}.${format}`;
+}
+
 export function downloadText(filename: string, text: string, mime = "text/plain"): void {
   if (typeof document === "undefined") return;
   let url: string | null = null;
@@ -647,7 +685,8 @@ export function downloadText(filename: string, text: string, mime = "text/plain"
     const anchor = document.createElement("a");
     try {
       anchor.href = url;
-      anchor.download = filename;
+      // Defense-in-depth: never allow path/control chars in download names.
+      anchor.download = filename.replace(/[\u0000-\u001f\u007f]/g, "_").replace(/[\\/<>:"|?*]/g, "_");
       document.body.appendChild(anchor);
       anchor.click();
     } finally {
