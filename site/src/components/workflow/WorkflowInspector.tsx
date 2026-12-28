@@ -443,6 +443,12 @@ function ParamTabs({
           role="tab"
           aria-selected={tab === "form"}
           onClick={() => setTab("form")}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setTab("form");
+            }
+          }}
           className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold"
         >
           Form
@@ -452,6 +458,12 @@ function ParamTabs({
           role="tab"
           aria-selected={tab === "advanced"}
           onClick={() => setTab("advanced")}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setTab("advanced");
+            }
+          }}
           className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold"
         >
           Advanced JSON

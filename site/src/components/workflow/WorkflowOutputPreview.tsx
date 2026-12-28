@@ -396,6 +396,12 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
             aria-controls={`preview-panel-${t}`}
             aria-selected={tab === t}
             onClick={() => setTab(t)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setTab(t);
+              }
+            }}
             className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${tab === t ? "border-sky-500 bg-sky-50 text-sky-800" : "border-slate-300 bg-white text-slate-600"}`}
           >
             {t}
@@ -456,11 +462,11 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
                 </ChartContainer>
               ) : (
                 <ChartContainer config={{}} className="aspect-auto h-40 w-full">
-                  <LineChart data={chartData.map((r) => ({ t: r.t, value: series[0] ? (r[series[0].name] ?? null) : null }))}>
+                  <LineChart data={chartData}>
                     <CartesianGrid vertical={false} />
                     <XAxis dataKey="t" minTickGap={40} />
                     <YAxis width={48} />
-                    <Line dataKey="value" type="monotone" dot={false} />
+                    <Line dataKey={series[0]?.name ?? "value"} type="monotone" dot={false} stroke={SERIES_COLORS[0]} />
                     {legendVisible ? <Legend /> : null}
                   </LineChart>
                 </ChartContainer>
