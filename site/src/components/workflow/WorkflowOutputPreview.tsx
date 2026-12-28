@@ -308,11 +308,14 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
       const missing = targets.filter(
         (port) => !Object.prototype.hasOwnProperty.call(resolvedOutputs, port) || resolvedOutputs[port] === undefined,
       );
-      if (missing.length > 0) {
+      const available = targets.filter(
+        (port) => Object.prototype.hasOwnProperty.call(resolvedOutputs, port) && resolvedOutputs[port] !== undefined,
+      );
+      if (available.length === 0) {
         if (typeof window !== "undefined") window.alert(`PORT_NOT_FOUND: output not produced (${missing.join(", ")})`);
         return;
       }
-      const files = targets.map((port) => {
+      const files = available.map((port) => {
         const text = serializePayload(resolvedOutputs[port], format);
         const filename = `${workflowName}__${resolvedNodeId}__${port}.${format}`;
         const mime = format === "json" ? "application/json" : "text/plain";
@@ -320,6 +323,9 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
       });
       for (const file of files) {
         downloadText(file.filename, file.text, file.mime);
+      }
+      if (missing.length > 0) {
+        if (typeof window !== "undefined") window.alert(`PORT_NOT_FOUND: output not produced (${missing.join(", ")})`);
       }
     } catch {
       if (typeof window !== "undefined") window.alert("DOWNLOAD_FAILED");

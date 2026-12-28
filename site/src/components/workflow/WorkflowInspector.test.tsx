@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { NodeManifest } from "@/lib/workflow/types";
@@ -304,6 +304,48 @@ describe("WorkflowInspector", () => {
     await waitFor(() =>
       expect((screen.getByLabelText(/factor/) as HTMLInputElement).value).toBe("3"),
     );
+  });
+
+  it("does not overwrite newer external param changes with a stale focused Advanced JSON draft on blur", async () => {
+    let editorRef: ReturnType<typeof useWorkflowEditor> | null = null;
+    function ExternalHarness() {
+      const editor = useWorkflowEditor({ catalog: CATALOG, executor: async () => ({ output: 42 }) });
+      editorRef = editor;
+      return (
+        <>
+          <button type="button" onClick={() => editor.addNode("scaler")}>add scaler</button>
+          <output aria-label="params">{JSON.stringify(editor.graph.nodes[0]?.params ?? null)}</output>
+          <WorkflowInspector editor={editor} />
+        </>
+      );
+    }
+    render(<ExternalHarness />);
+    fireEvent.click(screen.getByText("add scaler"));
+    fireEvent.click(screen.getByRole("tab", { name: "Advanced JSON" }));
+    const advanced = screen.getByLabelText("Advanced JSON") as HTMLTextAreaElement;
+
+    // Focus with a stale draft, then change params externally while focused.
+    advanced.focus();
+    expect(document.activeElement).toBe(advanced);
+    await waitFor(() => {
+      expect(editorRef).not.toBeNull();
+    });
+    // External update without moving focus away from the textarea.
+    act(() => {
+      editorRef!.updateParams(editorRef!.graph.nodes[0]!.id, { factor: 99 });
+    });
+    await waitFor(() =>
+      expect(screen.getByLabelText("params").textContent).toBe('{"factor":99}'),
+    );
+    expect(document.activeElement).toBe(advanced);
+
+    // Blurring the stale draft must NOT overwrite the newer external params.
+    fireEvent.blur(advanced);
+    await waitFor(() =>
+      expect(screen.getByLabelText("params").textContent).toBe('{"factor":99}'),
+    );
+    // Editor should reflect the external value (synced on blur).
+    expect((screen.getByLabelText("Advanced JSON") as HTMLTextAreaElement).value).toContain('"factor": 99');
   });
 
   it("shows ADVANCED_JSON_INVALID for malformed/non-object/non-finite JSON", () => {

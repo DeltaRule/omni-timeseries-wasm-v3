@@ -490,8 +490,16 @@ describe("WorkflowOutputPreview", () => {
     }
   });
 
-  it("download-all fails explicitly when any declared output is not produced (no silent empty files)", () => {
-    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  it("download-all downloads produced outputs and reports missing ports (no silent empty files)", () => {
+    const clicks: string[] = [];
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const origClick = HTMLAnchorElement.prototype.click;
+    // @ts-ignore
+    URL.createObjectURL = () => "blob:test";
+    // @ts-ignore
+    URL.revokeObjectURL = () => {};
+    HTMLAnchorElement.prototype.click = function () { clicks.push((this as HTMLAnchorElement).download); };
     const alerts: string[] = [];
     const origAlert = window.alert;
     window.alert = (msg?: any) => { alerts.push(String(msg)); };
@@ -505,12 +513,17 @@ describe("WorkflowOutputPreview", () => {
         />,
       );
       fireEvent.click(screen.getByRole("button", { name: /Download all CSV/ }));
+      // Produced output is still downloaded.
+      expect(clicks).toContain("wf__n1__a.csv");
+      // Missing output is reported explicitly (no silent empty file).
       expect(alerts.join(" ")).toMatch(/PORT_NOT_FOUND/);
       expect(alerts.join(" ")).toMatch(/b/);
-      expect(click).not.toHaveBeenCalled();
+      expect(clicks.some((name) => name.includes("__b."))).toBe(false);
     } finally {
       window.alert = origAlert;
-      click.mockRestore();
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      HTMLAnchorElement.prototype.click = origClick;
     }
   });
 

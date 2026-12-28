@@ -363,6 +363,19 @@ function AdvancedJsonEditor({
         rows={6}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={() => {
+          // Never overwrite newer external param changes with a stale focused draft.
+          if (!Object.is(params, lastParamsRef.current)) {
+            const lastSynced = JSON.stringify(lastParamsRef.current ?? {}, null, 2);
+            const userEdited = draft !== lastSynced;
+            lastParamsRef.current = params;
+            setDraft(JSON.stringify(params ?? {}, null, 2));
+            setError(
+              userEdited
+                ? "ADVANCED_JSON_INVALID: parameters changed externally; re-apply your edits"
+                : null,
+            );
+            return;
+          }
           try {
             const parsed = JSON.parse(draft);
             if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {

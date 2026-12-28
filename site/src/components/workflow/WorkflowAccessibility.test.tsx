@@ -121,17 +121,17 @@ describe("Workflow accessibility (inspector + output preview)", () => {
 
     formTab.focus();
     expect(document.activeElement).toBe(formTab);
-    // Keyboard activation (Enter/Space) switches param editor tab.
+    // Keyboard activation (Enter/Space) switches param editor tab without mouse click.
+    advancedTab.focus();
+    expect(document.activeElement).toBe(advancedTab);
     fireEvent.keyDown(advancedTab, { key: "Enter" });
-    fireEvent.click(advancedTab);
     expect(advancedTab.getAttribute("aria-selected")).toBe("true");
     expect(screen.getByLabelText("Advanced JSON")).toBeTruthy();
 
-    // Preview format tabs are keyboard-focusable and activatable.
+    // Preview format tabs are keyboard-focusable and activatable via Space.
     previewTabs[2].focus();
     expect(document.activeElement).toBe(previewTabs[2]);
     fireEvent.keyDown(previewTabs[2], { key: " " });
-    fireEvent.click(previewTabs[2]);
     expect(previewTabs[2].getAttribute("aria-selected")).toBe("true");
     expect(screen.getByRole("tabpanel", { name: "JSON preview" })).toBeTruthy();
 
