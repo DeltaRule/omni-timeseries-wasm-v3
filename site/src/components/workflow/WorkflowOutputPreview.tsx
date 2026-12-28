@@ -11,10 +11,11 @@ import type { GraphNode } from "@/lib/workflow/types";
 import {
   payloadToSeries,
   payloadToTable,
+  payloadRowCount,
   serializePayload,
   downloadText,
   isGraphablePayload,
-  isoTimestamp,
+  buildGraphChartData,
 } from "@/lib/workflow/preview";
 
 export interface WorkflowOutputPreviewProps {
@@ -221,19 +222,25 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
       return { columns: [], rows: [] };
     }
   }, [currentPayload, limit]);
-  const fullTable = useMemo(() => {
+  const totalRowCount = useMemo(() => {
     try {
-      return payloadToTable(currentPayload);
+      return payloadRowCount(currentPayload);
     } catch {
-      return { columns: [], rows: [] };
+      return table.rows.length;
     }
-  }, [currentPayload]);
-  const sampled = fullTable.rows.length > table.rows.length;
+  }, [currentPayload, table.rows.length]);
+  const sampled = totalRowCount > table.rows.length;
   const graphable = isGraphablePayload(currentPayload);
   const series = useMemo(() => payloadToSeries(currentPayload), [currentPayload]);
 
   const initialTab = (defaultOutputFormat?.toUpperCase() as Tab | undefined);
   const [tab, setTab] = useState<Tab>(initialTab && TABS.includes(initialTab) ? initialTab : "CSV");
+  useEffect(() => {
+    const next = (defaultOutputFormat?.toUpperCase() as Tab | undefined);
+    if (next && TABS.includes(next)) {
+      setTab(next);
+    }
+  }, [defaultOutputFormat]);
   const running = state === "running";
   const stale = staleProp || state === "stale";
   const hasError = state === "error" || !!error;
@@ -304,6 +311,8 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     Array.isArray(arr) && (arr as unknown[]).some((v) => v !== null && v !== undefined);
   const hasBand = hasNonNullable(series[0]?.lower) && hasNonNullable(series[0]?.upper);
 
+  const chartData = useMemo(() => buildGraphChartData(series, limit), [series, limit]);
+
   return (
     <section aria-label="Output preview" className="space-y-2">
       <div className="flex items-center justify-between gap-2">
@@ -354,7 +363,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
 
       {sampled ? (
         <div className="rounded border border-amber-200 bg-amber-50 px-1.5 py-1 text-[10px] text-amber-800" role="status">
-          PREVIEW_TOO_LARGE: showing {table.rows.length} of {fullTable.rows.length} rows
+          PREVIEW_TOO_LARGE: showing {table.rows.length} of {totalRowCount} rows
         </div>
       ) : null}
 
@@ -413,14 +422,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
               </div>
               {series.length > 0 && (series.length > 1 || hasBand) ? (
                 <ChartContainer config={{}} className="aspect-auto h-40 w-full">
-                  <ComposedChart data={(series[0]?.timestamps ?? []).slice(0, limit).map((ts, i) => {
-                    const row: Record<string, unknown> = { t: isoTimestamp(ts) };
-                    series.forEach((s) => { row[s.name] = s.values[i] ?? null; });
-                    if (hasBand) {
-                      row.band = [series[0].lower?.[i] ?? null, series[0].upper?.[i] ?? null];
-                    }
-                    return row;
-                  })}>
+                  <ComposedChart data={chartData}>
                     <CartesianGrid vertical={false} />
                     <XAxis dataKey="t" minTickGap={40} />
                     <YAxis width={48} />
@@ -435,7 +437,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
                 </ChartContainer>
               ) : (
                 <ChartContainer config={{}} className="aspect-auto h-40 w-full">
-                  <LineChart data={(series[0]?.timestamps ?? []).slice(0, limit).map((ts, i) => ({ t: isoTimestamp(ts), value: series[0].values[i] ?? null }))}>
+                  <LineChart data={chartData.map((r) => ({ t: r.t, value: series[0] ? (r[series[0].name] ?? null) : null }))}>
                     <CartesianGrid vertical={false} />
                     <XAxis dataKey="t" minTickGap={40} />
                     <YAxis width={48} />

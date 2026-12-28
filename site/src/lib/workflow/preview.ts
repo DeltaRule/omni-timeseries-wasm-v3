@@ -296,6 +296,48 @@ export function previewRowCount(table: PreviewTable): number {
   return table.rows.length;
 }
 
+/** Count rows a payload would produce without materializing full row objects. */
+export function payloadRowCount(payload: unknown): number {
+  try {
+    if (payload === undefined || payload === null) return 0;
+    if (Array.isArray(payload)) return payload.length;
+    if (typeof payload !== 'object') return 1;
+
+    const record = payload as Record<string, unknown>;
+
+    // Columnar table payload.
+    if (Array.isArray(record.columns)) {
+      const columns = record.columns as Array<{ values?: unknown[] }>;
+      return columns.reduce((m, c) => Math.max(m, Array.isArray(c?.values) ? c.values.length : 0), 0);
+    }
+
+    // Row-based table payload.
+    if (Array.isArray(record.rows)) return (record.rows as unknown[]).length;
+
+    // TimeSeriesSet / Dataset.
+    if (Array.isArray(record.series)) {
+      const series = asSeriesEntries(payload);
+      if (series.length > 0) return series[0]?.timestamps.length ?? 0;
+      return 0;
+    }
+
+    // Forecast.
+    const f = record as { timestamps?: unknown[]; mean?: unknown[] };
+    if (Array.isArray(f.mean) && Array.isArray(f.timestamps)) return f.timestamps.length;
+
+    // Metrics.
+    const m = record as { values?: unknown };
+    if (m?.values && typeof m.values === 'object' && !Array.isArray(m.values)) {
+      return Object.keys(m.values as Record<string, unknown>).length;
+    }
+
+    // Generic object.
+    return Object.keys(record).length;
+  } catch {
+    return 0;
+  }
+}
+
 export function isGraphablePayload(payload: unknown): boolean {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
   const p = payload as { series?: unknown; mean?: unknown; timestamps?: unknown };
@@ -443,6 +485,86 @@ export function samplePayload(payload: unknown, maxPoints: number): unknown {
   }
 
   return payload;
+}
+
+/**
+ * Build merged chart rows for multi-series/forecast graph rendering.
+ * Aligns series by timestamp (not by array index) so series with different
+ * timestamp grids don't get misaligned. Returns rows shaped as:
+ *   { t: <iso label>, [seriesName]: value, band?: [lower, upper] }
+ */
+export function buildGraphChartData(series: PreviewSeries[], limit?: number): Record<string, unknown>[] {
+  if (!Array.isArray(series) || series.length === 0) return [];
+  const keyOf = (ts: unknown) => {
+    if (typeof ts === 'bigint') return `b:${ts.toString()}`;
+    if (typeof ts === 'number') return `n:${String(ts)}`;
+    return `s:${String(ts ?? '')}`;
+  };
+  const seen = new Map<string, { label: string; sortTs: unknown }>();
+  for (const s of series) {
+    const tsArr = Array.isArray(s?.timestamps) ? s.timestamps : [];
+    for (let i = 0; i < tsArr.length; i++) {
+      const ts = tsArr[i];
+      const k = keyOf(ts);
+      if (!seen.has(k)) {
+        seen.set(k, { label: isoTimestamp(ts), sortTs: ts });
+      }
+    }
+  }
+  const entries = Array.from(seen.entries()).map(([k, v]) => ({ k, ...v }));
+  entries.sort((a, b) => {
+    const av = a.sortTs;
+    const bv = b.sortTs;
+    if (typeof av === 'bigint' && typeof bv === 'bigint') return av < bv ? -1 : av > bv ? 1 : 0;
+    if (typeof av === 'number' && typeof bv === 'number') return (av as number) - (bv as number);
+    if (typeof av === 'bigint' && typeof bv === 'number') {
+      const bn = Number(av);
+      if (Number.isFinite(bn)) return bn - (bv as number);
+    }
+    if (typeof av === 'number' && typeof bv === 'bigint') {
+      const bn = Number(bv);
+      if (Number.isFinite(bn)) return (av as number) - bn;
+    }
+    return a.label < b.label ? -1 : a.label > b.label ? 1 : 0;
+  });
+  const selected = typeof limit === 'number' && limit >= 0 ? entries.slice(0, limit) : entries;
+  const indexByKey = new Map(selected.map((e, idx) => [e.k, idx]));
+
+  // Forecast band lives on series[0].
+  const s0 = series[0];
+  const hasBand = Array.isArray(s0?.lower) && Array.isArray(s0?.upper)
+    && (s0.lower as unknown[]).some((v) => v !== null && v !== undefined)
+    && (s0.upper as unknown[]).some((v) => v !== null && v !== undefined);
+
+  const rows: Record<string, unknown>[] = selected.map((e) => {
+    const row: Record<string, unknown> = { t: e.label };
+    for (const s of series) row[s.name] = null;
+    if (hasBand) row.band = null;
+    return row;
+  });
+
+  for (const s of series) {
+    const tsArr = Array.isArray(s?.timestamps) ? s.timestamps : [];
+    const vals = Array.isArray(s?.values) ? s.values : [];
+    const len = Math.min(tsArr.length, vals.length);
+    for (let i = 0; i < len; i++) {
+      const idx = indexByKey.get(keyOf(tsArr[i]));
+      if (idx === undefined) continue;
+      rows[idx][s.name] = vals[i] ?? null;
+    }
+  }
+  if (hasBand && s0) {
+    const tsArr = Array.isArray(s0.timestamps) ? s0.timestamps : [];
+    const lowers = Array.isArray(s0.lower) ? s0.lower : [];
+    const uppers = Array.isArray(s0.upper) ? s0.upper : [];
+    const len = Math.min(tsArr.length, lowers.length, uppers.length);
+    for (let i = 0; i < len; i++) {
+      const idx = indexByKey.get(keyOf(tsArr[i]));
+      if (idx === undefined) continue;
+      rows[idx].band = [lowers[i] ?? null, uppers[i] ?? null];
+    }
+  }
+  return rows;
 }
 
 export function downloadText(filename: string, text: string, mime = "text/plain"): void {

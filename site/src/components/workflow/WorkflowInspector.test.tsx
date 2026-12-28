@@ -313,11 +313,13 @@ describe("WorkflowInspector", () => {
     await waitFor(() =>
       expect(screen.getByLabelText("Output output").textContent).toBe("42"),
     );
-    // Duration label is always shown; after a run it should render a timing value.
+    // Duration label is always shown; after a run it should render a real timing value.
     expect(screen.getByText("Duration")).toBeTruthy();
-    // formatDuration renders values like "0 ms" / "12 ms" / "1.2 s" / "—"
-    const durationDt = screen.getByText("Duration").closest("dl") ?? document.body;
-    expect(durationDt.textContent).toMatch(/(\d+\s*ms|\d+(?:\.\d+)?\s*s|—)/);
+    const durationDt = screen.getByText("Duration");
+    const durationDd = durationDt.nextElementSibling as HTMLElement | null;
+    expect(durationDd).toBeTruthy();
+    // Must be an actual timing (e.g. "0 ms", "12 ms", "1.2 s"), not the "—" placeholder.
+    expect(durationDd?.textContent?.trim()).toMatch(/^\d+(?:\.\d+)?\s*(ms|s)$/);
   });
 
   it("hides hidden output ports from preview/output rendering", async () => {

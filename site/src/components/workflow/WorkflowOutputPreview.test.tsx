@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { WorkflowOutputPreview } from "./WorkflowOutputPreview";
-import { isGraphablePayload, payloadToSeries, serializePayload, payloadToTable } from "@/lib/workflow/preview";
+import { isGraphablePayload, payloadToSeries, serializePayload, payloadToTable, buildGraphChartData } from "@/lib/workflow/preview";
 
 afterEach(cleanup);
 
@@ -243,10 +243,59 @@ describe("WorkflowOutputPreview", () => {
     expect(screen.getByText(/Zoom\/pan: not supported/)).toBeTruthy();
     const toggle = screen.getByRole("button", { name: /Hide legend/ });
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
-    // chart container rendered
-    expect(container.querySelector('[data-chart]') || container.querySelector('svg') || screen.getByText(/Zoom\/pan/)).toBeTruthy();
+    // chart container rendered (real chart, not the "not supported" fallback)
+    expect(screen.queryByText("Graph not supported for this output")).toBeNull();
+    expect(container.querySelector('[data-chart]')).toBeTruthy();
     fireEvent.click(toggle);
     expect(screen.getByRole("button", { name: /Show legend/ }).getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("aligns multi-series graph rows by timestamp (not by index)", () => {
+    // s2 is missing t=2 and has an extra t=4; index alignment would wrongly pair s2's t=3 value with t=2.
+    const series = [
+      { name: "s1", timestamps: [1, 2, 3], values: [10, 20, 30] },
+      { name: "s2", timestamps: [1, 3, 4], values: [100, 300, 400] },
+    ];
+    const rows = buildGraphChartData(series);
+    expect(rows.map((r) => r.t)).toEqual([
+      "1970-01-01T00:00:00.001Z",
+      "1970-01-01T00:00:00.002Z",
+      "1970-01-01T00:00:00.003Z",
+      "1970-01-01T00:00:00.004Z",
+    ]);
+    const byT = Object.fromEntries(rows.map((r) => [r.t, r]));
+    expect(byT["1970-01-01T00:00:00.001Z"]).toMatchObject({ s1: 10, s2: 100 });
+    expect(byT["1970-01-01T00:00:00.002Z"]).toMatchObject({ s1: 20 });
+    expect(byT["1970-01-01T00:00:00.002Z"].s2).toBeNull();
+    expect(byT["1970-01-01T00:00:00.003Z"]).toMatchObject({ s1: 30, s2: 300 });
+    expect(byT["1970-01-01T00:00:00.004Z"].s2).toBe(400);
+    expect(byT["1970-01-01T00:00:00.004Z"].s1).toBeNull();
+
+    // Render through component too: graph tab should show real chart for misaligned series.
+    const payload = {
+      series: [
+        { name: "s1", timestamps: [1, 2, 3], values: [10, 20, 30] },
+        { name: "s2", timestamps: [1, 3, 4], values: [100, 300, 400] },
+      ],
+    };
+    const { container } = render(<WorkflowOutputPreview outputs={{ out: payload }} ports={["out"]} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Graph" }));
+    expect(screen.queryByText("Graph not supported for this output")).toBeNull();
+    expect(container.querySelector('[data-chart]')).toBeTruthy();
+  });
+
+  it("reacts when defaultOutputFormat changes", () => {
+    const { rerender } = render(
+      <WorkflowOutputPreview outputs={{ out: [{ a: 1 }] }} ports={["out"]} defaultOutputFormat="json" />,
+    );
+    expect(screen.getByRole("tab", { name: "JSON" }).getAttribute("aria-selected")).toBe("true");
+
+    rerender(<WorkflowOutputPreview outputs={{ out: [{ a: 1 }] }} ports={["out"]} defaultOutputFormat="csv" />);
+    expect(screen.getByRole("tab", { name: "CSV" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: "JSON" }).getAttribute("aria-selected")).toBe("false");
+
+    rerender(<WorkflowOutputPreview outputs={{ out: [{ a: 1 }] }} ports={["out"]} defaultOutputFormat="tsv" />);
+    expect(screen.getByRole("tab", { name: "TSV" }).getAttribute("aria-selected")).toBe("true");
   });
 
   it("downloads full data with real filename and no auto-download on render", async () => {
