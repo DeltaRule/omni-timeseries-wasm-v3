@@ -88,6 +88,7 @@ export interface WorkflowEditor {
   moveNodes: (positions: Record<string, Point>) => void;
   endNodeDrag: () => void;
   updateParams: (nodeId: string, params: Record<string, unknown>) => void;
+  updateNodeUi: (nodeId: string, ui: Record<string, unknown>) => void;
   undo: () => void;
   redo: () => void;
   copySelection: () => void;
@@ -402,9 +403,30 @@ export function useWorkflowEditor(
             : node,
         ),
       };
-      commit(reconcileEdges(next, manifests));
+      const reconciled = reconcileEdges(next, manifests);
+      if (sameGraph(reconciled, current)) return;
+      commit(reconciled);
     },
     [commit, manifests],
+  );
+
+  const updateNodeUi = useCallback(
+    (nodeId: string, ui: Record<string, unknown>) => {
+      const current = graphRef.current;
+      const next: WorkflowGraph = {
+        ...current,
+        nodes: current.nodes.map((node) =>
+          node.id === nodeId
+            ? { ...node, ui: { ...(node.ui ?? {}), ...ui } as GraphNode["ui"] }
+            : node,
+        ),
+      };
+      // UI-only state (such as output visibility) must not pollute the undo stack.
+      const reconciled = reconcileEdges(next, manifests);
+      if (sameGraph(reconciled, current)) return;
+      applyGraph(reconciled);
+    },
+    [applyGraph, manifests],
   );
 
   const undo = useCallback(() => {
@@ -586,6 +608,7 @@ export function useWorkflowEditor(
     moveNodes,
     endNodeDrag,
     updateParams,
+    updateNodeUi,
     undo,
     redo,
     copySelection: copy,

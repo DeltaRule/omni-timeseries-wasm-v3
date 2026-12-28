@@ -176,4 +176,20 @@ describe("WorkflowTab", () => {
       within(screen.getByTestId("workflow-canvas")).getByText("Difference"),
     ).toBeTruthy();
   });
+
+  it("exposes logs and per-node timings after a run", async () => {
+    render(<WorkflowTab wasm={null} sampleSeries={SAMPLE} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add starter workflow example" }));
+    const toolbar = screen.getByRole("toolbar", { name: "Workflow toolbar" });
+    fireEvent.click(within(toolbar).getByRole("button", { name: "Run workflow once" }));
+    const canvas = screen.getByTestId("workflow-canvas");
+    await waitFor(() =>
+      expect(within(canvas).getAllByLabelText("Status: success")).toHaveLength(3),
+    );
+    // Logs panel is accessible and shows run entries/timings.
+    expect(screen.getByText("Logs & timings")).toBeTruthy();
+    const log = screen.getByRole("log", { name: "Workflow run log" });
+    await waitFor(() => expect(log.textContent).toMatch(/\d+\s*ms|\d+(?:\.\d+)?\s*s/));
+    expect(log.textContent).toMatch(/completed|Running|success/i);
+  });
 });

@@ -2,14 +2,14 @@
 // accessible graph list, logs/timings and live states. Existing tabs are
 // untouched; this component owns all of its own state.
 
-import { useEffect, useMemo, useRef, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Info, X } from "lucide-react";
 import { ReactFlowProvider } from "@xyflow/react";
 
 import { createLocalExecutor, type SampleSeries } from "@/lib/workflow/executors";
 import type { NodeExecutor } from "@/lib/workflow/runtime";
 import { useReducedMotion } from "@/lib/workflow/use-reduced-motion";
-import type { WorkflowGraph } from "@/lib/workflow/types";
+import { DEFAULT_ENGINE_SETTINGS, type EngineSettings, type WorkflowGraph } from "@/lib/workflow/types";
 import { useWorkflowEditor } from "@/lib/workflow/use-workflow-editor";
 import type { TimeSeriesWasm } from "@/lib/wasm";
 
@@ -19,13 +19,30 @@ import { WorkflowLogs } from "./WorkflowLogs";
 import { WorkflowPalette } from "./WorkflowPalette";
 import { WorkflowToolbar } from "./WorkflowToolbar";
 import { WorkflowTreeFallback } from "./WorkflowTreeFallback";
+import { isEngineSettings, WorkflowSettings } from "./WorkflowSettings";
 import { useWorkflowShortcuts } from "./useWorkflowShortcuts";
+
+const SETTINGS_STORAGE_KEY = "omni:engineSettings";
+
+function loadEngineSettings(): EngineSettings {
+  if (typeof localStorage === "undefined") return { ...DEFAULT_ENGINE_SETTINGS };
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_ENGINE_SETTINGS };
+    const parsed = JSON.parse(raw);
+    return isEngineSettings(parsed) ? { ...DEFAULT_ENGINE_SETTINGS, ...parsed } : { ...DEFAULT_ENGINE_SETTINGS };
+  } catch {
+    return { ...DEFAULT_ENGINE_SETTINGS };
+  }
+}
 
 export interface WorkflowTabProps {
   wasm: TimeSeriesWasm | null;
   sampleSeries: SampleSeries | null;
   /** Shown next to the toolbar so users know which data feeds the graph. */
   dataLabel?: string;
+  /** Workflow name used for output download filenames. */
+  workflowName?: string;
   /** When false, global keyboard shortcuts are disabled (e.g. tab hidden). */
   active?: boolean;
   /** Optional graph to open with (persistence/tests); empty by default. */
@@ -86,12 +103,18 @@ function WorkflowWorkspace({
   editor,
   reduceMotion,
   dataLabel,
+  workflowName,
   shortcutScopeRef,
+  settings,
+  onSettingsChange,
 }: {
   editor: ReturnType<typeof useWorkflowEditor>;
   reduceMotion: boolean;
   dataLabel: string;
+  workflowName: string;
   shortcutScopeRef: RefObject<HTMLDivElement | null>;
+  settings: EngineSettings;
+  onSettingsChange: (settings: EngineSettings) => void;
 }) {
   return (
     <div ref={shortcutScopeRef} className="flex flex-col gap-2">
@@ -110,15 +133,16 @@ function WorkflowWorkspace({
       ) : null}
 
       <div className="grid gap-2 xl:grid-cols-[260px_minmax(0,1fr)_300px]">
-        <div className="flex min-h-0 flex-col xl:max-h-[calc(100vh-260px)]">
+        <div className="flex min-h-0 flex-col gap-2 xl:max-h-[calc(100vh-260px)]">
           <WorkflowPalette catalog={editor.catalog} onAdd={editor.addNode} />
+          <WorkflowSettings settings={settings} value={settings} onChange={onSettingsChange} onSave={onSettingsChange} />
         </div>
         <div className="flex min-w-0 flex-col gap-2">
           <WorkflowCanvas editor={editor} reduceMotion={reduceMotion} />
           <WorkflowLogs logs={editor.logs} running={editor.running} />
           <WorkflowTreeFallback editor={editor} catalog={editor.catalog} />
         </div>
-        <WorkflowInspector editor={editor} />
+        <WorkflowInspector editor={editor} workflowName={workflowName} settings={settings} />
       </div>
     </div>
   );
@@ -128,13 +152,24 @@ export function WorkflowTab({
   wasm,
   sampleSeries,
   dataLabel,
+  workflowName,
   active = true,
   initialGraph,
   executor: executorOverride,
   rawInput,
 }: WorkflowTabProps) {
-  const reduceMotion = useReducedMotion();
+  const systemReduceMotion = useReducedMotion();
   const shortcutScopeRef = useRef<HTMLDivElement>(null);
+  const [settings, setSettings] = useState<EngineSettings>(() => loadEngineSettings());
+  const reduceMotion = systemReduceMotion || settings.reduceMotion;
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const root = document.documentElement;
+    const theme = settings.theme;
+    if (theme === "dark") root.classList.add("dark");
+    else if (theme === "light") root.classList.remove("dark");
+    else root.classList.toggle("dark", window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ?? false);
+  }, [settings.theme]);
   const localExecutor = useMemo(
     () => createLocalExecutor({ wasm, sampleSeries, rawInput }),
     [wasm, sampleSeries, rawInput],
@@ -158,13 +193,17 @@ export function WorkflowTab({
     (sampleSeries
       ? `${sampleSeries.label ?? "series"} (${sampleSeries.values.length} samples)`
       : "no dataset loaded");
+  const resolvedWorkflowName = workflowName ?? sampleSeries?.label ?? "workflow";
   return (
     <ReactFlowProvider>
       <WorkflowWorkspace
         editor={editor}
         reduceMotion={reduceMotion}
         dataLabel={label}
+        workflowName={resolvedWorkflowName}
         shortcutScopeRef={shortcutScopeRef}
+        settings={settings}
+        onSettingsChange={setSettings}
       />
     </ReactFlowProvider>
   );

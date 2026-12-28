@@ -1,7 +1,7 @@
 // Inspector: selected node/edge details, parameter editing, live state,
 // timings, errors and per-node force-rerun/cancel controls.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Play,
   Square,
@@ -12,6 +12,8 @@ import { enumOptions } from "@/lib/workflow/catalog";
 import { edgeColorLabel, nodeStatusMeta } from "@/lib/workflow/state";
 import type { JsonValue, ParamSpec, ParamType } from "@/lib/workflow/types";
 import type { WorkflowEditor } from "@/lib/workflow/use-workflow-editor";
+
+import { WorkflowOutputPreview } from "./WorkflowOutputPreview";
 
 import {
   EDGE_DOT_CLASSES,
@@ -86,8 +88,11 @@ function JsonParamField({
   const [draft, setDraft] = useState(
     value === undefined ? "" : JSON.stringify(value, null, 2),
   );
+  const lastValueRef = useRef(value);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
+    if (Object.is(value, lastValueRef.current)) return;
+    lastValueRef.current = value;
     setDraft(value === undefined ? "" : JSON.stringify(value, null, 2));
     setError(null);
   }, [value]);
@@ -112,20 +117,26 @@ function JsonParamField({
         onChange={(event) => setDraft(event.target.value)}
         onBlur={() => {
           if (draft.trim() === "") {
+            if (spec.required) {
+              setError("FORM_VALIDATION_FAILED: required");
+              return;
+            }
             setError(null);
+            lastValueRef.current = undefined;
             onChange(undefined);
             return;
           }
           try {
             const parsed: unknown = JSON.parse(draft);
             if (!isJsonValue(parsed)) {
-              setError("JSON numbers must be finite");
+              setError("FORM_VALIDATION_FAILED: JSON numbers must be finite");
               return;
             }
             setError(null);
+            lastValueRef.current = parsed;
             onChange(parsed);
           } catch {
-            setError("Invalid JSON");
+            setError("FORM_VALIDATION_FAILED: Invalid JSON");
           }
         }}
         aria-invalid={error !== null}
@@ -169,11 +180,13 @@ function ScalarParamField({
 }) {
   const [draft, setDraft] = useState(() => formatParamValue(value));
   const lastValueRef = useRef(value);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!Object.is(value, lastValueRef.current)) {
       lastValueRef.current = value;
       setDraft(formatParamValue(value));
+      setError(null);
     }
   }, [value]);
 
@@ -181,6 +194,11 @@ function ScalarParamField({
   const commit = (text: string, final: boolean): boolean => {
     if (text.trim() === "") {
       if (final) {
+        if (spec.required) {
+          setError("FORM_VALIDATION_FAILED: required");
+          return false;
+        }
+        setError(null);
         lastValueRef.current = undefined;
         onChange(undefined);
       }
@@ -188,8 +206,10 @@ function ScalarParamField({
     }
     const parsed = parseParamValue(spec, text);
     if (parsed === undefined) {
+      if (final) setError(`FORM_VALIDATION_FAILED: invalid value for ${spec.name}`);
       return false;
     }
+    setError(null);
     lastValueRef.current = parsed;
     onChange(parsed);
     return true;
@@ -228,10 +248,17 @@ function ScalarParamField({
             setDraft(formatParamValue(lastValueRef.current));
           }
         }}
+        aria-invalid={error !== null}
+        aria-describedby={error ? `param-${spec.name}-error` : spec.description ? `param-${spec.name}-help` : undefined}
         className="h-7 w-full rounded border border-slate-300 bg-white px-1.5 text-[11px] focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-200"
       />
+      {error ? (
+        <p id={`param-${spec.name}-error`} className="mt-0.5 text-[10px] text-red-700" role="alert">
+          {error}
+        </p>
+      ) : null}
       {spec.description ? (
-        <p className="mt-0.5 text-[10px] text-slate-500">{spec.description}</p>
+        <p id={`param-${spec.name}-help`} className="mt-0.5 text-[10px] text-slate-500">{spec.description}</p>
       ) : null}
     </div>
   );
@@ -268,6 +295,7 @@ function ParamField({
       {options ? (
         <select
           id={id}
+          aria-describedby={spec.description ? `${id}-help` : undefined}
           value={typeof value === "string" ? value : ""}
           onChange={(event) =>
             // "(default)" removes the override instead of storing "".
@@ -286,6 +314,7 @@ function ParamField({
         <input
           id={id}
           type="checkbox"
+          aria-describedby={spec.description ? `${id}-help` : undefined}
           checked={value === true}
           onChange={(event) => onChange(event.target.checked)}
           className="h-3.5 w-3.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
@@ -294,13 +323,198 @@ function ParamField({
         <ScalarParamField spec={spec} value={value} onChange={onChange} />
       )}
       {spec.description ? (
-        <p className="mt-0.5 text-[10px] text-slate-500">{spec.description}</p>
+        <p id={`param-${spec.name}-help`} className="mt-0.5 text-[10px] text-slate-500">{spec.description}</p>
       ) : null}
     </div>
   );
 }
 
-export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
+function AdvancedJsonEditor({
+  params,
+  specs = [],
+  onChange,
+}: {
+  params: Record<string, unknown>;
+  specs?: ParamSpec[];
+  onChange: (next: Record<string, unknown>) => void;
+}) {
+  const [draft, setDraft] = useState(() =>
+    JSON.stringify(params ?? {}, null, 2),
+  );
+  const lastParamsRef = useRef(params);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (document.activeElement === textareaRef.current) return;
+    if (Object.is(params, lastParamsRef.current)) return;
+    lastParamsRef.current = params;
+    setDraft(JSON.stringify(params ?? {}, null, 2));
+    setError(null);
+  }, [params]);
+  return (
+    <div className="space-y-1">
+      <label className="text-[10px] font-semibold text-slate-700" htmlFor="advanced-json">
+        Advanced JSON
+      </label>
+      <textarea
+        id="advanced-json"
+        ref={textareaRef}
+        value={draft}
+        rows={6}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={() => {
+          // Never overwrite newer external param changes with a stale focused draft.
+          if (!Object.is(params, lastParamsRef.current)) {
+            const lastSynced = JSON.stringify(lastParamsRef.current ?? {}, null, 2);
+            const userEdited = draft !== lastSynced;
+            lastParamsRef.current = params;
+            setDraft(JSON.stringify(params ?? {}, null, 2));
+            setError(
+              userEdited
+                ? "ADVANCED_JSON_INVALID: parameters changed externally; re-apply your edits"
+                : null,
+            );
+            return;
+          }
+          try {
+            const parsed = JSON.parse(draft);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("params must be a JSON object");
+            }
+            // Validate finite numbers
+            const check = (v: unknown, path: string): string | null => {
+              if (v === null) return null;
+              if (typeof v === "number") {
+                return Number.isFinite(v) ? null : `${path}: non-finite number`;
+              }
+              if (Array.isArray(v)) {
+                for (let i = 0; i < v.length; i += 1) {
+                  const r = check(v[i], `${path}[${i}]`);
+                  if (r) return r;
+                }
+                return null;
+              }
+              if (typeof v === "object") {
+                for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+                  const r = check(val, `${path}.${k}`);
+                  if (r) return r;
+                }
+                return null;
+              }
+              return null;
+            };
+            const err = check(parsed, "$");
+            if (err) {
+              setError(`ADVANCED_JSON_INVALID: ${err}`);
+              return;
+            }
+            for (const spec of specs) {
+              if (spec.required && (parsed as Record<string, unknown>)[spec.name] === undefined) {
+                setError(`ADVANCED_JSON_INVALID: missing required ${spec.name}`);
+                return;
+              }
+            }
+            setError(null);
+            lastParamsRef.current = parsed as Record<string, unknown>;
+            onChange(parsed as Record<string, unknown>);
+          } catch (e) {
+            setError(`ADVANCED_JSON_INVALID: ${(e as Error).message}`);
+          }
+        }}
+        aria-invalid={error !== null}
+        className="w-full rounded border border-slate-300 bg-white px-1.5 py-1 font-mono text-[11px] focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-200"
+      />
+      {error ? (
+        <p className="text-[10px] text-red-700" role="alert">
+          {error}
+        </p>
+      ) : (
+        <p className="text-[10px] text-slate-500">Edit all parameters as JSON.</p>
+      )}
+    </div>
+  );
+}
+
+
+function ParamTabs({
+  specs,
+  params,
+  onParamChange,
+  onAdvancedChange,
+}: {
+  specs: ParamSpec[];
+  params: Record<string, unknown>;
+  onParamChange: (name: string, value: unknown) => void;
+  onAdvancedChange: (next: Record<string, unknown>) => void;
+}) {
+  const [tab, setTab] = useState<"form" | "advanced">("form");
+  return (
+    <div className="space-y-2">
+      <div role="tablist" aria-label="Parameter editor" className="flex gap-1">
+        <button
+          type="button"
+          role="tab"
+          id="param-tab-form"
+          aria-controls="param-panel-form"
+          aria-selected={tab === "form"}
+          onClick={() => setTab("form")}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setTab("form");
+            }
+          }}
+          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold"
+        >
+          Form
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="param-tab-advanced"
+          aria-controls="param-panel-advanced"
+          aria-selected={tab === "advanced"}
+          onClick={() => setTab("advanced")}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setTab("advanced");
+            }
+          }}
+          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold"
+        >
+          Advanced JSON
+        </button>
+      </div>
+      {tab === "form" ? (
+        <div role="tabpanel" id="param-panel-form" aria-labelledby="param-tab-form" className="space-y-2">
+          {specs.map((spec) => (
+            <ParamField
+              key={spec.name}
+              spec={spec}
+              value={params[spec.name]}
+              onChange={(value) => onParamChange(spec.name, value)}
+            />
+          ))}
+        </div>
+      ) : (
+        <div role="tabpanel" id="param-panel-advanced" aria-label="Advanced JSON editor">
+          <AdvancedJsonEditor params={params} specs={specs} onChange={onAdvancedChange} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function WorkflowInspector({
+  editor,
+  workflowName = "workflow",
+  settings,
+}: {
+  editor: WorkflowEditor;
+  workflowName?: string;
+  settings?: { previewMaxPoints?: number; defaultOutputFormat?: "csv" | "tsv" | "json" };
+}) {
   const {
     graph,
     manifests,
@@ -328,6 +542,38 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
     restoreFocusRef.current = false;
     headingRef.current?.focus();
   }, [selectedEdgeIds, selectedNodeIds]);
+
+  // Memoise output port names even though they are only meaningful for a
+  // single selected node: hooks must run unconditionally.
+  const primaryNode = selectedNodes.length === 1 ? selectedNodes[0] : null;
+  const primaryManifest = primaryNode ? manifests.get(primaryNode.kind) : undefined;
+  const primaryNodeOutput = primaryNode ? outputs[primaryNode.id] : undefined;
+  const allPrimaryOutputEntries = useMemo<{ name: string; type: string | null }[]>(() => {
+    if (!primaryNode) return [];
+    return [
+      ...(primaryManifest?.outputs ?? []).map((port) => ({
+        name: port.name,
+        type: port.type as string,
+      })),
+      ...Object.keys(primaryNodeOutput ?? {})
+        .filter((name) => !(primaryManifest?.outputs ?? []).some((port) => port.name === name))
+        .map((name) => ({ name, type: null })),
+    ];
+  }, [primaryManifest, primaryNode, primaryNodeOutput]);
+  const primaryOutputEntries = useMemo<{ name: string; type: string | null }[]>(() => {
+    if (!primaryNode) return [];
+    const visibility = primaryNode.ui?.outputVisibility;
+    if (!visibility) return allPrimaryOutputEntries;
+    return allPrimaryOutputEntries.filter((e) => visibility[e.name] !== false);
+  }, [allPrimaryOutputEntries, primaryNode]);
+  const primaryOutputPortNames = useMemo(
+    () => primaryOutputEntries.map((e) => e.name),
+    [primaryOutputEntries],
+  );
+  const allPrimaryOutputPortNames = useMemo(
+    () => allPrimaryOutputEntries.map((e) => e.name),
+    [allPrimaryOutputEntries],
+  );
 
   if (selectedNodes.length === 0 && selectedEdges.length === 0) {
     return (
@@ -406,7 +652,7 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
   }
 
   const node = selectedNodes[0];
-  const manifest = manifests.get(node.kind);
+  const manifest = primaryManifest;
   const runtime = nodeStates[node.id];
   const state = runtime?.state ?? "unconfigured";
   const StatusIcon = STATUS_ICONS[state];
@@ -425,18 +671,11 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
     (port) =>
       SCALAR_INPUT_TYPES.has(port.type) &&
       !connectedInputs.has(port.name) &&
-      !manifest?.params.some((spec) => spec.name === port.name),
+      !(manifest?.params ?? []).some((spec) => spec.name === port.name),
   );
-  const nodeOutput = outputs[node.id];
-  const outputEntries: { name: string; type: string | null }[] = [
-    ...(manifest?.outputs ?? []).map((port) => ({
-      name: port.name,
-      type: port.type as string,
-    })),
-    ...Object.keys(nodeOutput ?? {})
-      .filter((name) => !manifest?.outputs.some((port) => port.name === name))
-      .map((name) => ({ name, type: null })),
-  ];
+  const nodeOutput = primaryNodeOutput;
+  const outputEntries = primaryOutputEntries;
+  const outputPortNames = primaryOutputPortNames;
   const setNodeParam = (name: string, value: unknown) => {
     const next = { ...node.params };
     if (value === undefined) {
@@ -537,14 +776,12 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
           <h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
             Parameters
           </h3>
-          {manifest.params.map((spec) => (
-            <ParamField
-              key={spec.name}
-              spec={spec}
-              value={node.params[spec.name]}
-              onChange={(value) => setNodeParam(spec.name, value)}
-            />
-          ))}
+          <ParamTabs
+            specs={manifest.params}
+            params={node.params}
+            onParamChange={(name, value) => setNodeParam(name, value)}
+            onAdvancedChange={(next) => editor.updateParams(node.id, next)}
+          />
         </section>
       ) : null}
 
@@ -602,6 +839,32 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
         </section>
       ) : null}
 
+      {allPrimaryOutputEntries.length > 0 ? (
+        <section aria-label="Output visibility" className="space-y-1">
+          <h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+            Output visibility
+          </h3>
+          {allPrimaryOutputEntries.map((port) => {
+            const visible = node.ui?.outputVisibility?.[port.name] !== false;
+            return (
+              <label key={port.name} className="flex items-center gap-1.5 text-[10px]">
+                <input
+                  type="checkbox"
+                  aria-label={`output visibility ${port.name}`}
+                  checked={visible}
+                  onChange={(e) => {
+                    const next = { ...(node.ui?.outputVisibility ?? {}) };
+                    next[port.name] = e.target.checked;
+                    editor.updateNodeUi(node.id, { outputVisibility: next });
+                  }}
+                />
+                <span>{port.name}</span>
+              </label>
+            );
+          })}
+        </section>
+      ) : null}
+
       <section aria-label="Node outputs" className="space-y-1">
         <h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
           Outputs
@@ -634,6 +897,21 @@ export function WorkflowInspector({ editor }: { editor: WorkflowEditor }) {
           ))
         )}
       </section>
+
+      <WorkflowOutputPreview
+        outputs={nodeOutput ?? {}}
+        ports={outputPortNames}
+        downloadPorts={allPrimaryOutputPortNames}
+        workflowName={workflowName}
+        nodeId={node.id}
+        node={node}
+        state={state === "running" ? "running" : state === "error" ? "error" : state === "stale" ? "stale" : undefined}
+        stale={state === "stale" || (state === "running" && !!nodeOutput && Object.keys(nodeOutput).length > 0)}
+        error={state === "error" ? runtime?.error : undefined}
+        onCancel={() => editor.cancelNode(node.id)}
+        previewMaxPoints={settings?.previewMaxPoints}
+        defaultOutputFormat={settings?.defaultOutputFormat}
+      />
 
       <section aria-label="Connections" className="space-y-1">
         <h3 className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
