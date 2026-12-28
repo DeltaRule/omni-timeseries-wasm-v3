@@ -148,6 +148,31 @@ describe("WorkflowOutputPreview", () => {
     expect(screen.getByRole("alert").textContent).toContain("missing");
   });
 
+  it("hides stale payload when explicit port list becomes empty (all outputs hidden)", () => {
+    const { rerender, container } = render(
+      <WorkflowOutputPreview
+        outputs={{ out: [{ a: 1 }] }}
+        ports={["out"]}
+        workflowName="wf"
+        nodeId="n1"
+      />,
+    );
+    expect(container.textContent).toContain("1");
+
+    rerender(
+      <WorkflowOutputPreview
+        outputs={{ out: [{ a: 1 }] }}
+        ports={[]}
+        workflowName="wf"
+        nodeId="n1"
+      />,
+    );
+    // The hidden port's data must not be rendered.
+    expect(screen.queryByText("1")).toBeNull();
+    expect(screen.getByText("No rows")).toBeTruthy();
+    expect(screen.queryByText(/PORT_NOT_FOUND/)).toBeNull();
+  });
+
   it("shows explicit No rows for stale-without-data and hides stale data on error", () => {
     const { rerender } = render(
       <WorkflowOutputPreview outputs={{ out: [] }} ports={["out"]} state="stale" stale />,

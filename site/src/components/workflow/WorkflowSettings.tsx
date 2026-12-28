@@ -47,17 +47,22 @@ function loadStored(key: string = STORAGE_KEY): WorkflowSettingsValue {
   }
 }
 
-function calculateStorageUsage(storage: Storage = (typeof localStorage !== "undefined" ? localStorage : undefined as unknown as Storage)): number {
-  if (!storage) return 0;
-  let total = 0;
-  for (let i = 0; i < storage.length; i += 1) {
-    const key = storage.key(i);
-    if (key === null) continue;
-    const value = storage.getItem(key) ?? "";
-    // UTF-16 storage: 2 bytes per char for key and value.
-    total += (key.length + value.length) * 2;
+function calculateStorageUsage(storage?: Storage): number {
+  const target = storage ?? (typeof localStorage !== "undefined" ? localStorage : undefined);
+  if (!target) return 0;
+  try {
+    let total = 0;
+    for (let i = 0; i < target.length; i += 1) {
+      const key = target.key(i);
+      if (key === null) continue;
+      const value = target.getItem(key) ?? "";
+      // UTF-16 storage: 2 bytes per char for key and value.
+      total += (key.length + value.length) * 2;
+    }
+    return total;
+  } catch {
+    return 0;
   }
-  return total;
 }
 
 

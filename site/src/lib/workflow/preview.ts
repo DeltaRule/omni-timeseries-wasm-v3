@@ -251,7 +251,16 @@ function payloadToTableImpl(payload: unknown, maxPoints?: number): PreviewTable 
   // Scalar / object
   if (payload !== null && typeof payload === "object" && !Array.isArray(payload)) {
     const entries = Object.entries(payload as Record<string, unknown>);
-    const rows = entries.map(([k, v]) => ({ key: k, value: typeof v === "object" && v !== null ? JSON.stringify(v) : v }));
+    const rows = entries.map(([k, v]) => {
+      if (typeof v === "object" && v !== null) {
+        try {
+          return { key: k, value: JSON.stringify(v, (_kk, vv) => (typeof vv === "bigint" ? vv.toString() : vv)) };
+        } catch {
+          return { key: k, value: String(v) };
+        }
+      }
+      return { key: k, value: v };
+    });
     const sliced = typeof maxPoints === "number" ? rows.slice(0, maxPoints) : rows;
     return { columns: [{ key: "key", label: "key" }, { key: "value", label: "value" }], rows: sliced };
   }
@@ -345,8 +354,11 @@ function serializePayloadImpl(
   const escape = (value: unknown) => {
     let text = value === null || value === undefined ? "" : String(value);
     // Formula-injection protection (hardened for leading whitespace).
+    // Prefix dangerous spreadsheet formula leaders, including values that
+    // start like numbers but contain formula operators (e.g. -1+2).
     const trimmed = text.trimStart();
-    if (/^[=+@]/.test(trimmed) || /^[\t\r\n]/.test(trimmed) || /^-(?!\d)/.test(trimmed)) {
+    const isPlainNumber = /^-?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(trimmed);
+    if (/^[=+@\t\r\n]/.test(trimmed) || (trimmed.startsWith("-") && !isPlainNumber)) {
       text = `'${text}`;
     }
     if (text.includes(delimiter) || text.includes('"') || text.includes("\n")) {

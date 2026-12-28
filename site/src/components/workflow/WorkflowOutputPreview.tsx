@@ -152,7 +152,8 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     defaultOutputFormat,
   } = props;
 
-  const limit = maxPoints ?? previewMaxPoints ?? 2000;
+  const rawLimit = maxPoints ?? previewMaxPoints ?? 2000;
+  const limit = Number.isFinite(rawLimit) && rawLimit >= 0 ? Math.floor(rawLimit) : 2000;
   const resolvedNodeId = nodeId ?? node?.id ?? "node";
 
   // Resolve ports + payload.
@@ -174,15 +175,34 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
   }, [outputs, output, payload, value, data, portsProp]);
 
   const ports = useMemo(() => (portsProp !== undefined ? portsProp : Object.keys(resolvedOutputs)), [portsProp, resolvedOutputs]);
-  const [internalPort, setInternalPort] = useState<string>(ports[0] ?? "output");
+  const [internalPort, setInternalPort] = useState<string>(ports[0] ?? "");
   const selectedPortRaw = selectedPortProp ?? internalPort;
   // Respect a controlled selectedPort verbatim, including invalid ones, so
   // that the PORT_NOT_FOUND state stays reachable. Only the uncontrolled
   // (internal) port is auto-corrected to a valid port.
-  const selectedPort = selectedPortRaw;
+  // When an explicit (possibly filtered) port list is empty, do not fall
+  // back to a stale/hidden output.
+  const selectedPort = (() => {
+    if (portsProp !== undefined && ports.length === 0) {
+      // Controlled selection must remain reachable for PORT_NOT_FOUND.
+      if (selectedPortProp !== undefined) return selectedPortProp;
+      // Uncontrolled: explicit empty port list means no visible outputs.
+      return "";
+    }
+    if (selectedPortProp !== undefined) return selectedPortProp;
+    if (ports.length > 0 && !ports.includes(selectedPortRaw)) return ports[0];
+    return selectedPortRaw;
+  })();
   useEffect(() => {
     if (selectedPortProp !== undefined) return;
-    if (ports.length > 0 && !ports.includes(internalPort)) {
+    if (ports.length === 0) {
+      if (internalPort !== "") {
+        setInternalPort("");
+        onPortChange?.("");
+      }
+      return;
+    }
+    if (!ports.includes(internalPort)) {
       const next = ports[0];
       setInternalPort(next);
       onPortChange?.(next);
@@ -193,7 +213,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
     onPortChange?.(next);
   };
 
-  const currentPayload = resolvedOutputs[selectedPort];
+  const currentPayload = selectedPort ? resolvedOutputs[selectedPort] : undefined;
   const table = useMemo(() => {
     try {
       return payloadToTable(currentPayload, limit);
@@ -227,6 +247,10 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
   const [legendVisible, setLegendVisible] = useState(true);
 
   const handleDownload = async (format: "csv" | "tsv" | "json") => {
+    if (!selectedPort) {
+      if (typeof window !== "undefined") window.alert("PORT_NOT_FOUND");
+      return;
+    }
     if (onDownload) {
       try {
         await onDownload(format, selectedPort);
@@ -257,7 +281,11 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
       return;
     }
     try {
-      const targets = ports.length > 0 ? ports : Object.keys(resolvedOutputs);
+      const targets = portsProp !== undefined ? ports : (ports.length > 0 ? ports : Object.keys(resolvedOutputs));
+      if (targets.length === 0) {
+        if (typeof window !== "undefined") window.alert("PORT_NOT_FOUND");
+        return;
+      }
       const files = targets.map((port) => {
         const text = serializePayload(resolvedOutputs[port], format);
         const filename = `${workflowName}__${resolvedNodeId}__${port}.${format}`;
@@ -287,7 +315,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
             onChange={(e) => handlePortChange(e.target.value)}
             className="ml-2 h-7 rounded border border-slate-300 bg-white px-1.5 text-[11px]"
           >
-            {ports.length === 0 ? <option value={selectedPort || "output"}>{selectedPort || "output"}</option> : null}
+            {ports.length === 0 ? <option value="">(none)</option> : null}
             {ports.length > 0 && !ports.includes(selectedPort) ? (
               <option value={selectedPort}>{selectedPort} (missing)</option>
             ) : null}
