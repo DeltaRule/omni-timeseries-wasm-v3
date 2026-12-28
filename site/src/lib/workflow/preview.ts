@@ -201,17 +201,56 @@ function payloadToTableImpl(payload: unknown, maxPoints?: number): PreviewTable 
   // TimeSeriesSet / Dataset
   const series = asSeriesEntries(payload);
   if (series.length > 0) {
-    const allTimestamps = series[0].timestamps;
     const keys = ["timestamp", ...series.map((s) => s.name)];
-    const rows = allTimestamps.map((ts, i) => {
-      const row: Record<string, unknown> = { timestamp: isoTimestamp(ts) };
-      series.forEach((s) => {
-        row[s.name] = s.values[i] ?? null;
-      });
+    const keyOf = (ts: unknown) => {
+      if (typeof ts === 'bigint') return `b:${ts.toString()}`;
+      if (typeof ts === 'number') return `n:${String(ts)}`;
+      return `s:${String(ts ?? '')}`;
+    };
+    // Align by timestamp so heterogeneous series don't misalign by index.
+    const seen = new Map<string, { label: string; sortTs: unknown }>();
+    for (const s of series) {
+      const tsArr = Array.isArray(s.timestamps) ? s.timestamps : [];
+      for (const ts of tsArr) {
+        const k = keyOf(ts);
+        if (!seen.has(k)) seen.set(k, { label: isoTimestamp(ts), sortTs: ts });
+      }
+    }
+    const entries = Array.from(seen.entries()).map(([k, v]) => ({ k, ...v }));
+    entries.sort((a, b) => {
+      const av = a.sortTs;
+      const bv = b.sortTs;
+      if (typeof av === 'bigint' || typeof bv === 'bigint') {
+        const aB = typeof av === 'bigint' ? bigintToEpochMs(av) : (typeof av === 'number' && Number.isFinite(av) ? BigInt(Math.trunc(av)) : null);
+        const bB = typeof bv === 'bigint' ? bigintToEpochMs(bv) : (typeof bv === 'number' && Number.isFinite(bv) ? BigInt(Math.trunc(bv)) : null);
+        if (aB !== null && bB !== null) {
+          if (aB < bB) return -1;
+          if (aB > bB) return 1;
+          if (typeof av === 'number' && typeof bv === 'number') return av - bv;
+          return 0;
+        }
+      }
+      if (typeof av === 'number' && typeof bv === 'number') return av - bv;
+      return a.label < b.label ? -1 : a.label > b.label ? 1 : 0;
+    });
+    const limited = typeof maxPoints === 'number' ? entries.slice(0, Math.max(0, maxPoints)) : entries;
+    const indexByKey = new Map(limited.map((e, idx) => [e.k, idx]));
+    const rows: Array<Record<string, unknown>> = limited.map((e) => {
+      const row: Record<string, unknown> = { timestamp: e.label };
+      for (const s of series) row[s.name] = null;
       return row;
     });
-    const sliced = typeof maxPoints === "number" ? rows.slice(0, maxPoints) : rows;
-    return { columns: keys.map((k) => ({ key: k, label: k })), rows: sliced };
+    for (const s of series) {
+      const tsArr = Array.isArray(s.timestamps) ? s.timestamps : [];
+      const vals = Array.isArray(s.values) ? s.values : [];
+      const len = Math.min(tsArr.length, vals.length);
+      for (let i = 0; i < len; i++) {
+        const idx = indexByKey.get(keyOf(tsArr[i]));
+        if (idx === undefined) continue;
+        rows[idx][s.name] = vals[i] ?? null;
+      }
+    }
+    return { columns: keys.map((k) => ({ key: k, label: k })), rows };
   }
 
   // Forecast
@@ -317,8 +356,19 @@ export function payloadRowCount(payload: unknown): number {
     // TimeSeriesSet / Dataset.
     if (Array.isArray(record.series)) {
       const series = asSeriesEntries(payload);
-      if (series.length > 0) return series[0]?.timestamps.length ?? 0;
-      return 0;
+      if (series.length === 0) return 0;
+      if (series.length === 1) return series[0]?.timestamps.length ?? 0;
+      const keyOf = (ts: unknown) => {
+        if (typeof ts === 'bigint') return `b:${ts.toString()}`;
+        if (typeof ts === 'number') return `n:${String(ts)}`;
+        return `s:${String(ts ?? '')}`;
+      };
+      const seen = new Set<string>();
+      for (const s of series) {
+        const tsArr = Array.isArray(s.timestamps) ? s.timestamps : [];
+        for (const ts of tsArr) seen.add(keyOf(ts));
+      }
+      return seen.size;
     }
 
     // Forecast.
@@ -515,16 +565,29 @@ export function buildGraphChartData(series: PreviewSeries[], limit?: number): Re
   entries.sort((a, b) => {
     const av = a.sortTs;
     const bv = b.sortTs;
-    if (typeof av === 'bigint' && typeof bv === 'bigint') return av < bv ? -1 : av > bv ? 1 : 0;
-    if (typeof av === 'number' && typeof bv === 'number') return (av as number) - (bv as number);
-    if (typeof av === 'bigint' && typeof bv === 'number') {
-      const bn = Number(av);
-      if (Number.isFinite(bn)) return bn - (bv as number);
+    if (typeof av === 'bigint' || typeof bv === 'bigint') {
+      // Compare in epoch-ms bigint space to avoid Number(bigint) precision loss.
+      const aB =
+        typeof av === 'bigint'
+          ? bigintToEpochMs(av)
+          : typeof av === 'number' && Number.isFinite(av)
+            ? BigInt(Math.trunc(av))
+            : null;
+      const bB =
+        typeof bv === 'bigint'
+          ? bigintToEpochMs(bv)
+          : typeof bv === 'number' && Number.isFinite(bv)
+            ? BigInt(Math.trunc(bv))
+            : null;
+      if (aB !== null && bB !== null) {
+        if (aB < bB) return -1;
+        if (aB > bB) return 1;
+        // Tie-break on fractional numeric component if both are finite numbers.
+        if (typeof av === 'number' && typeof bv === 'number') return av - bv;
+        return 0;
+      }
     }
-    if (typeof av === 'number' && typeof bv === 'bigint') {
-      const bn = Number(bv);
-      if (Number.isFinite(bn)) return (av as number) - bn;
-    }
+    if (typeof av === 'number' && typeof bv === 'number') return av - bv;
     return a.label < b.label ? -1 : a.label > b.label ? 1 : 0;
   });
   const selected = typeof limit === 'number' && limit >= 0 ? entries.slice(0, limit) : entries;

@@ -868,7 +868,7 @@ export function WorkflowInspector({
         node={node}
         state={state === "running" ? "running" : state === "error" ? "error" : state === "stale" ? "stale" : undefined}
         stale={state === "stale" || (state === "running" && !!nodeOutput && Object.keys(nodeOutput).length > 0)}
-        error={runtime?.error}
+        error={state === "error" ? runtime?.error : undefined}
         onCancel={() => editor.cancelNode(node.id)}
         previewMaxPoints={settings?.previewMaxPoints}
         defaultOutputFormat={settings?.defaultOutputFormat}
