@@ -24,11 +24,32 @@ export interface PreviewSeries {
 }
 
 /** Coerce a timestamp to ISO-8601 UTC. */
+function bigintToEpochMs(value: bigint): bigint {
+  const abs = value < 0n ? -value : value;
+  // Heuristic based on epoch magnitudes:
+  // - ns epoch (2020s) is ~19 digits (>= 1e17)
+  // - us epoch (2020s) is ~16 digits (>= 1e14)
+  // - ms epoch (2020s) is ~13 digits
+  // Values outside JS safe-integer range cannot be represented precisely as
+  // millisecond Numbers, so scale ns/us down to ms with BigInt arithmetic.
+  if (abs >= 100_000_000_000_000_000n) return value / 1_000_000n; // ns -> ms
+  if (abs >= 100_000_000_000_000n) return value / 1_000n; // us -> ms
+  return value; // ms
+}
+
 export function isoTimestamp(value: unknown): string {
   if (value === null || value === undefined) return "";
   try {
     if (typeof value === "bigint") {
-      const ms = Number(value);
+      // Avoid Number(bigint) precision loss for large timestamps.
+      const msBig = bigintToEpochMs(value);
+      const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+      const minSafe = BigInt(Number.MIN_SAFE_INTEGER);
+      if (msBig > maxSafe || msBig < minSafe) {
+        // Still out of range after scaling; fall back to string.
+        return String(value);
+      }
+      const ms = Number(msBig);
       if (Number.isFinite(ms)) {
         const date = new Date(ms);
         if (Number.isFinite(date.getTime())) return date.toISOString();

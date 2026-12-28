@@ -441,6 +441,27 @@ describe("WorkflowOutputPreview", () => {
     expect(container.querySelector('[data-chart]') || container.querySelector('svg') || screen.getByText(/Zoom\/pan/)).toBeTruthy();
   });
 
+  it("normalizes bigint timestamps (ms/us/ns) without precision loss", () => {
+    // ms bigint (within safe range)
+    const ms = payloadToTable([{ timestamp: 1704067200000n, v: 1 }]);
+    expect(ms.rows[0].timestamp).toBe("2024-01-01T00:00:00.000Z");
+
+    // microseconds bigint
+    const us = payloadToTable([{ timestamp: 1704067200000000n, v: 1 }]);
+    expect(us.rows[0].timestamp).toBe("2024-01-01T00:00:00.000Z");
+
+    // nanoseconds bigint (would lose precision via Number(bigint))
+    const ns = payloadToTable([{ timestamp: 1704067200000000000n, v: 1 }]);
+    expect(ns.rows[0].timestamp).toBe("2024-01-01T00:00:00.000Z");
+
+    // columnar + serialization paths
+    const columnar = { columns: [{ name: "timestamp", values: [1704067200000000000n] }, { name: "v", values: [1] }] };
+    expect(payloadToTable(columnar).rows[0].timestamp).toBe("2024-01-01T00:00:00.000Z");
+    const csv = serializePayload(columnar, "csv");
+    expect(csv).toContain("2024-01-01T00:00:00.000Z");
+    expect(csv).not.toContain("1704067200000000000");
+  });
+
   it("normalizes timestamps to ISO-8601 UTC for Table/record-shaped previews and downloads", () => {
     const recordPayload = [
       { timestamp: 1704067200000, value: 1 },
