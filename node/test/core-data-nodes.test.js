@@ -3,7 +3,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import path from 'node:path';
 import { runWorkflow } from '../src/index.js';
 import { baseWorkflow, tempDir, writeFile } from './helpers.js';
 
@@ -19,7 +18,7 @@ async function run(input, inputs = {}) {
   return result;
 }
 
-const dirtyWeatherCsv = fs.readFileSync(path.resolve('node/test/fixtures/dirty-weather.csv'), 'utf8');
+const dirtyWeatherCsv = fs.readFileSync(new URL('./fixtures/dirty-weather.csv', import.meta.url), 'utf8');
 
 test('dirty weather fixture: input.table reports parse issues with line/column and no silent coercion', async () => {
   // "not_a_number" in a numeric-ish column must not be silently coerced to number
@@ -258,4 +257,30 @@ test('feature.select unsupervised mode works without target', async () => {
   const ci = cols.feature.indexOf('constant');
   assert.ok(vi >= 0 && ci >= 0);
   assert.ok(cols.score[vi] > cols.score[ci]);
+});
+
+test('dirty weather fixture: irregular gap preserved and no silent coercion', async () => {
+  const result = await run(workflow([
+    { id: 'in', kind: 'input.table', params: { timeColumn: 'timestamp', timeFormat: 'iso' }, position: null },
+  ]), { raw0: dirtyWeatherCsv });
+  const out = result.outputs.in.data;
+  assert.equal(out.kind, 'TimeSeriesSet');
+  const temp = out.series.find((s) => s?.metadata?.source_column === 'temperature_c');
+  assert.ok(temp);
+  // Irregular gap: 05:00 is missing from source and must not be fabricated.
+  assert.deepEqual(temp.timestamps_ms, [
+    Date.parse('2024-01-01T00:00:00Z'),
+    Date.parse('2024-01-01T01:00:00Z'),
+    Date.parse('2024-01-01T02:00:00Z'),
+    Date.parse('2024-01-01T03:00:00Z'),
+    Date.parse('2024-01-01T04:00:00Z'),
+    Date.parse('2024-01-01T06:00:00Z'),
+  ]);
+  // No silent coercion: dirty numeric string preserved; empty marker becomes null.
+  assert.equal(temp.values[4], 'not_a_number');
+  assert.equal(temp.values[2], null);
+  const humidity = out.series.find((s) => s?.metadata?.source_column === 'humidity_pct');
+  assert.equal(humidity.values[1], null); // NA marker
+  const wind = out.series.find((s) => s?.metadata?.source_column === 'wind_kph');
+  assert.ok(wind.values[2] === 'NaN' || Number.isNaN(wind.values[2])); // NaN marker
 });

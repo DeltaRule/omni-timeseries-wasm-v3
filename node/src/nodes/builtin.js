@@ -733,17 +733,6 @@ function isProbablyJson(text) {
   return s.startsWith('{') || s.startsWith('[');
 }
 
-function normalizeMissing(raw, missingMarkers) {
-  const s = raw === null || raw === undefined ? '' : String(raw).trim();
-  const markers = Array.isArray(missingMarkers) ? missingMarkers : [];
-  if (markers.includes(s)) {
-    // Explicit NaN marker becomes valid NaN only when 'NaN' is configured as a marker.
-    if (s === 'NaN') return 'NaN';
-    return null;
-  }
-  return s;
-}
-
 function coerceCellValue(raw, missingMarkers) {
   const markers = Array.isArray(missingMarkers) ? missingMarkers : [];
   if (raw === null || raw === undefined) return null;
@@ -805,20 +794,44 @@ function asTable(value) {
   if (value.kind === 'Table' && Array.isArray(value.columns)) return value;
   // Try to convert dataset/timeseries to a long-ish table for processing
   if ((value.kind === 'Dataset' || value.kind === 'TimeSeriesSet') && Array.isArray(value.series)) {
-    // build a wide-ish table: time + value columns per series? Better: long form
-    const cols = { time: [], series_id: [], value: [] };
-    const extra = new Map();
+    // Long-form table. Preserve date_features (and extra per-series columns)
+    // so table-oriented nodes do not silently drop data.
+    const rows = [];
+    const extraNames = [];
+    const seenExtra = new Set();
+    const collectExtraName = (name) => {
+      if (!name || name === 'time' || name === 'series_id' || name === 'value') return;
+      if (seenExtra.has(name)) return;
+      seenExtra.add(name);
+      extraNames.push(name);
+    };
     for (const s of value.series) {
-      const key = seriesKeyOf(s) || 'series=0';
-      const meta = s.metadata || {};
-      for (let i = 0; i < (s.timestamps_ms || []).length; i++) {
-        cols.time.push(s.timestamps_ms[i]);
-        cols.series_id.push(key);
-        cols.value.push(s.values[i]);
-        // include metadata labels as columns? no, keep simple
+      if (s.date_features && typeof s.date_features === 'object' && !Array.isArray(s.date_features)) {
+        for (const name of Object.keys(s.date_features)) collectExtraName(name);
+      }
+      if (Array.isArray(s.columns)) {
+        for (const c of s.columns) collectExtraName(c?.name);
       }
     }
-    return tableFromRowsObjects(['time', 'series_id', 'value'], cols.time.map((t, i) => [t, cols.series_id[i], cols.value[i]]));
+    for (const s of value.series) {
+      const key = seriesKeyOf(s) || 'series=0';
+      const n = (s.timestamps_ms || []).length;
+      for (let i = 0; i < n; i++) {
+        const row = [s.timestamps_ms[i], key, s.values?.[i] ?? null];
+        for (const name of extraNames) {
+          let v = null;
+          if (s.date_features && Object.prototype.hasOwnProperty.call(s.date_features, name)) {
+            v = (s.date_features[name] || [])[i];
+          } else if (Array.isArray(s.columns)) {
+            const col = s.columns.find(c => c?.name === name);
+            v = col?.values?.[i];
+          }
+          row.push(v === undefined ? null : v);
+        }
+        rows.push(row);
+      }
+    }
+    return tableFromRowsObjects(['time', 'series_id', 'value', ...extraNames], rows);
   }
   return null;
 }
@@ -838,22 +851,30 @@ function tableToSeriesSet(table, context) {
     // Return a single series using row index as time if possible
   }
   const n = table.row_count ?? (cols[0]?.values?.length ?? 0);
+  const extraCols = cols.filter(c => c !== timeCol && c !== seriesCol && c !== valueCol);
   const groups = new Map();
   for (let i = 0; i < n; i++) {
     const key = seriesCol ? String(seriesCol.values[i] ?? 'series=0') : 'series=0';
-    if (!groups.has(key)) groups.set(key, { timestamps_ms: [], values: [] });
+    if (!groups.has(key)) groups.set(key, { timestamps_ms: [], values: [], extras: new Map(extraCols.map(c => [c.name, []])) });
     const g = groups.get(key);
     const t = timeCol ? timeCol.values[i] : i;
     g.timestamps_ms.push(typeof t === 'bigint' ? Number(t) : (typeof t === 'number' ? t : Number(t)));
     const v = valueCol ? valueCol.values[i] : (cols.find(c => c !== timeCol && c !== seriesCol)?.values[i] ?? null);
     g.values.push(v === undefined ? null : v);
+    for (const c of extraCols) {
+      if (!g.extras.has(c.name)) g.extras.set(c.name, []);
+      g.extras.get(c.name).push(c.values[i] === undefined ? null : c.values[i]);
+    }
   }
   const series = [];
   for (const [key, g] of groups) {
+    const dateFeatures = {};
+    for (const [name, vals] of g.extras.entries()) dateFeatures[name] = vals;
     series.push({
       metadata: { key: key.includes('=') ? key.split('|').map(p => { const idx=p.indexOf('='); return idx>=0?[p.slice(0,idx), p.slice(idx+1)]:['series',p]; }) : [['series', key]], unit: null, timezone: null, frequency: null, source_column: valueCol?.name ?? null, labels: {} },
       timestamps_ms: g.timestamps_ms,
       values: g.values,
+      ...(Object.keys(dateFeatures).length ? { date_features: dateFeatures } : {}),
     });
   }
   return { kind: 'TimeSeriesSet', series };
@@ -1218,23 +1239,71 @@ function dayOfYearFromYmd(year, month, day) {
 function addDates(context) {
   const rawInput = context.inputs.data;
   const params = context.params || {};
+  const parseMode = params.parseMode || 'parse';
   let input;
   if (rawInput && rawInput.kind === 'Table') {
-    // Respect timeColumn/timeFormat when parsing a table into series.
-    input = maybeSeriesFromTable(rawInput, { ...params, timeColumn: params.timeColumn ?? params.time_column ?? undefined, timeFormat: params.timeFormat ?? params.time_format ?? 'auto' }, context);
-    if (input && input.kind === 'Table') {
-      // No time column detected/provided: cannot add dates.
-      const tc = params.timeColumn;
-      if (tc) throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${tc}" not found`, { column: tc });
-      throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, 'timeColumn is required when adding dates to a table without detected timestamps', { column: 'timeColumn' });
+    const timeColumn = params.timeColumn ?? params.time_column ?? undefined;
+    if (parseMode === 'synthesize') {
+      // In synthesize mode, do not require parseable existing timestamps.
+      try {
+        input = maybeSeriesFromTable(rawInput, { ...params, timeColumn, timeFormat: params.timeFormat ?? params.time_format ?? 'auto' }, context);
+      } catch (e) {
+        // Fall back to tolerant conversion: keep raw timestamps as placeholders; synthesize will replace them.
+        const table = rawInput;
+        const cols = table.columns || [];
+        const byName = new Map(cols.map(c => [c.name, c]));
+        const n = table.row_count ?? (cols[0]?.values?.length ?? 0);
+        if (timeColumn && !byName.has(timeColumn)) {
+          throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${timeColumn}" not found`, { column: timeColumn });
+        }
+        const timeCol = timeColumn ? byName.get(timeColumn) : (byName.get('time') || byName.get('timestamp') || byName.get('timestamps_ms') || cols.find(c => c.type === 'Int64' && /time|date/i.test(c.name)));
+        const seriesCol = byName.get('series_id') || byName.get('series') || byName.get('key');
+        const valueCols = (Array.isArray(params.valueColumns) && params.valueColumns.length > 0)
+          ? params.valueColumns.map(name => byName.get(name)).filter(Boolean)
+          : cols.filter(c => c !== timeCol && c !== seriesCol);
+        const groups = new Map();
+        for (let i = 0; i < n; i++) {
+          const key = seriesCol ? String(seriesCol.values[i] ?? 'series=0') : 'series=0';
+          for (const vc of (valueCols.length ? valueCols : [null])) {
+            const gkey = key + '||' + (vc ? vc.name : 'value');
+            if (!groups.has(gkey)) groups.set(gkey, { key, valueName: vc?.name ?? 'value', timestamps_ms: [], values: [] });
+            const g = groups.get(gkey);
+            const t = timeCol ? timeCol.values[i] : i;
+            g.timestamps_ms.push(t === undefined ? null : t);
+            g.values.push(vc ? (vc.values[i] === undefined ? null : vc.values[i]) : null);
+          }
+        }
+        input = {
+          kind: 'TimeSeriesSet',
+          series: Array.from(groups.values()).map(g => ({
+            metadata: { key: g.key.includes('=') ? g.key.split('|').map(p => { const idx=p.indexOf('='); return idx>=0?[p.slice(0,idx), p.slice(idx+1)]:['series',p]; }) : [['series', g.key]], unit: null, timezone: params.timezone || 'UTC', frequency: null, source_column: g.valueName, labels: {} },
+            timestamps_ms: g.timestamps_ms,
+            values: g.values,
+          })),
+        };
+      }
+      if (input && input.kind === 'Table') {
+        const tc = timeColumn;
+        if (tc) throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${tc}" not found`, { column: tc });
+        throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, 'timeColumn is required when adding dates to a table without detected timestamps', { column: 'timeColumn' });
+      }
+      input = ensureSeriesSet(input, context);
+    } else {
+      // Respect timeColumn/timeFormat when parsing a table into series.
+      input = maybeSeriesFromTable(rawInput, { ...params, timeColumn: timeColumn, timeFormat: params.timeFormat ?? params.time_format ?? 'auto' }, context);
+      if (input && input.kind === 'Table') {
+        // No time column detected/provided: cannot add dates.
+        const tc = timeColumn;
+        if (tc) throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, `time column "${tc}" not found`, { column: tc });
+        throw nodeFailCode(context, ERROR_TIME_COLUMN_MISSING, 'timeColumn is required when adding dates to a table without detected timestamps', { column: 'timeColumn' });
+      }
+      input = ensureSeriesSet(input, context);
     }
-    input = ensureSeriesSet(input, context);
   } else {
     input = ensureSeriesSet(rawInput, context);
   }
   const timeColumn = params.timeColumn ?? 'time';
   const timeFormat = params.timeFormat || 'auto';
-  const parseMode = params.parseMode || 'parse';
   if (parseMode !== 'parse' && parseMode !== 'synthesize') {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported parseMode "${parseMode}"`, { parseMode });
   }
@@ -1257,21 +1326,20 @@ function addDates(context) {
 
     // Parse timestamps (respect timeColumn/timeFormat). For TimeSeriesSet the timestamps are already canonical
     // but we still validate/parse when strings are present.
-    let times = ts.map((v, i) => {
-      if (v === null || v === undefined || v === '') {
-        throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `missing timestamp at row ${i + 1} column ${timeColumn}`, { line: i + 1, column: timeColumn });
-      }
-      if (typeof v === 'number' && Number.isFinite(v)) {
-        // if parseMode parse and format is epoch_s/ms follow parseTimestampValue semantics
-        if (parseMode === 'parse') return parseTimestampValue(v, timeFormat, context, i + 1, timeColumn);
-        return Math.round(v);
-      }
-      if (typeof v === 'bigint') return parseTimestampValue(v, timeFormat, context, i + 1, timeColumn);
-      return parseTimestampValue(v, parseMode === 'parse' ? timeFormat : (timeFormat || 'auto'), context, i + 1, timeColumn);
-    });
-
-    // Synthesize: generate a grid for present rows only (no future horizon rows).
+    let times;
     if (parseMode === 'synthesize') {
+      // Synthesize a grid for present rows only (no future horizon rows).
+      // Missing/invalid existing timestamps do not block synthesis.
+      const tryParse = (v, i) => {
+        try {
+          if (v === null || v === undefined || v === '') return null;
+          if (typeof v === 'number' && Number.isFinite(v)) return Math.round(v);
+          if (typeof v === 'bigint') return Number(v);
+          return parseTimestampValue(v, timeFormat || 'auto', context, i + 1, timeColumn);
+        } catch {
+          return null;
+        }
+      };
       let step = (typeof fixedStepMs === 'number' && Number.isFinite(fixedStepMs) && fixedStepMs > 0) ? fixedStepMs : null;
       const rule = calendarRule || null;
       if (rule && !['hourly','daily','weekly','monthly','quarterly','yearly'].includes(rule)) {
@@ -1282,15 +1350,16 @@ function addDates(context) {
         const ruleMs = { hourly: 3600000, daily: 86400000, weekly: 604800000 };
         if (ruleMs[rule]) step = ruleMs[rule];
       }
+      const parsedAnchors = ts.map((v, i) => tryParse(v, i)).filter((v) => typeof v === 'number' && Number.isFinite(v));
       if (!step && !useCalendar) {
         if (frequency === 'fixed' && !(typeof fixedStepMs === 'number' && fixedStepMs > 0)) {
           throw nodeFailCode(context, ERROR_INPUT_PARSE, 'fixedStepMs is required when frequency is fixed', { frequency });
         }
         // infer from existing numeric timestamps when possible
-        if (times.length > 1) {
+        if (parsedAnchors.length > 1) {
           const diffs = [];
-          for (let i = 1; i < times.length; i++) {
-            const d = Number(times[i]) - Number(times[i - 1]);
+          for (let i = 1; i < parsedAnchors.length; i++) {
+            const d = Number(parsedAnchors[i]) - Number(parsedAnchors[i - 1]);
             if (Number.isFinite(d) && d > 0) diffs.push(d);
           }
           diffs.sort((a,b)=>a-b);
@@ -1299,19 +1368,31 @@ function addDates(context) {
           step = 86400000;
         }
       }
-      const start = Number(times[0]);
+      const start = parsedAnchors.length > 0 ? Number(parsedAnchors[0]) : 0;
       if (!Number.isFinite(start)) {
         throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `invalid start timestamp for synthesis at row 1 column ${timeColumn}`, { line: 1, column: timeColumn });
       }
       if (useCalendar && rule) {
-        times = times.map((_, i) => {
+        times = ts.map((_, i) => {
           const t = addCalendarStep(start, rule, i);
           if (t === null) throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported calendarRule "${rule}"`, { calendarRule: rule });
           return t;
         });
       } else {
-        times = times.map((_, i) => start + i * step);
+        times = ts.map((_, i) => start + i * step);
       }
+    } else {
+      times = ts.map((v, i) => {
+        if (v === null || v === undefined || v === '') {
+          throw nodeFailCode(context, ERROR_INVALID_TIMESTAMP, `missing timestamp at row ${i + 1} column ${timeColumn}`, { line: i + 1, column: timeColumn });
+        }
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          // if parseMode parse and format is epoch_s/ms follow parseTimestampValue semantics
+          return parseTimestampValue(v, timeFormat, context, i + 1, timeColumn);
+        }
+        if (typeof v === 'bigint') return parseTimestampValue(v, timeFormat, context, i + 1, timeColumn);
+        return parseTimestampValue(v, timeFormat, context, i + 1, timeColumn);
+      });
     }
 
     const values = (item.values || []).slice();
@@ -1461,81 +1542,85 @@ function removeNans(context) {
     const valueName = item?.metadata?.source_column || 'value';
     const cleanValue = shouldCleanColumn(valueName, true);
 
-    // collect bad indices for value column (and any selected date_features columns)
-    const isBad = (v) => cleanValue && isBadValue(v);
-
-    const badIdx = [];
-    for (let i = 0; i < n; i++) {
-      if (isBad(vals[i])) {
-        badIdx.push(i);
-        const k = badKind(vals[i]);
-        if (k === 'nan') nanCount++; else missingCount++;
-      }
-    }
-
-    // also clean selected date_features
     const featureNames = (item.date_features && typeof item.date_features === 'object') ? Object.keys(item.date_features) : [];
     const cleanFeatureNames = featureNames.filter(name => shouldCleanColumn(name, false));
+
+    // Collect selected columns to clean (value + selected date_features).
+    const selectedCols = [];
+    if (cleanValue) selectedCols.push({ name: valueName, isValue: true, get: () => vals, set: (arr) => { item.values = arr; } });
     for (const fname of cleanFeatureNames) {
-      const arr = item.date_features[fname] || [];
-      for (let i = 0; i < arr.length; i++) {
-        if (isBadValue(arr[i])) {
-          // count but handle separately below
-          const k = badKind(arr[i]);
-          if (k === 'nan') nanCount++; else missingCount++;
-          affectedCount++; // counted as affected feature cell
-        }
+      selectedCols.push({
+        name: fname,
+        isValue: false,
+        get: () => (item.date_features[fname] || []).slice(),
+        set: (arr) => { if (!item.date_features) item.date_features = {}; item.date_features[fname] = arr; },
+      });
+    }
+
+    // Count bads and build row-union mask across all selected columns.
+    const rowBad = new Array(n).fill(false);
+    let seriesBadCount = 0;
+    for (const col of selectedCols) {
+      const arr = col.get();
+      for (let i = 0; i < n; i++) {
+        const v = arr[i];
+        if (!isBadValue(v)) continue;
+        const k = badKind(v);
+        if (k === 'nan') nanCount++; else missingCount++;
+        rowBad[i] = true;
+        seriesBadCount++;
       }
     }
 
-    if (badIdx.length === 0 && cleanFeatureNames.length === 0) { keptSeries.push(item); continue; }
-    affectedCount += badIdx.length;
+    if (seriesBadCount === 0) { keptSeries.push(item); continue; }
+    affectedCount += seriesBadCount;
 
-    if (badIdx.length > 0 && policy === 'error') {
-      throw nodeFailCode(context, ERROR_NAN_POLICY, `found ${badIdx.length} missing/NaN values`, { count: badIdx.length, missingCount, nanCount });
+    if (policy === 'error') {
+      throw nodeFailCode(context, ERROR_NAN_POLICY, `found ${seriesBadCount} missing/NaN values`, { count: seriesBadCount, missingCount, nanCount });
     }
-    if (badIdx.length > 0 && policy === 'dropSeries') {
+    if (policy === 'dropSeries') {
       droppedSeriesCount += 1;
       droppedRowCount += n;
       continue;
     }
-    if (badIdx.length > 0 && policy === 'dropRows') {
-      const drop = new Set(badIdx);
+    if (policy === 'dropRows') {
       const nv = []; const nt = [];
       const newFeatures = {};
       for (const fname of featureNames) newFeatures[fname] = [];
+      let newValue = [];
       for (let i = 0; i < n; i++) {
-        if (drop.has(i)) { droppedRowCount++; continue; }
-        nv.push(vals[i]); nt.push(times[i]);
+        if (rowBad[i]) { droppedRowCount++; continue; }
+        newValue.push((item.values || [])[i]);
+        nt.push(times[i]);
         for (const fname of featureNames) newFeatures[fname].push((item.date_features[fname] || [])[i]);
       }
-      item.values = nv; item.timestamps_ms = nt;
+      item.values = newValue;
+      item.timestamps_ms = nt;
       if (featureNames.length) item.date_features = newFeatures;
       keptSeries.push(item);
       continue;
     }
 
-    // fill policies for value column
-    if (cleanValue) {
-      const filled = vals.slice();
+    const numericOf = (v) => (typeof v === 'number' ? v : (typeof v === 'bigint' ? Number(v) : (v === 'NaN' ? NaN : Number(v))));
+    const isGoodNumeric = (v) => !isBadValue(v) && Number.isFinite(numericOf(v));
+
+    const fillColumn = (sourceArr) => {
+      const filledArr = sourceArr.slice();
       const canFillGapAt = (i) => {
         if (maxGapRows === null && maxGapMs === null) return true;
-        // determine contiguous bad gap containing i
-        let gapStart = i; while (gapStart > 0 && isBadValue(vals[gapStart - 1])) gapStart--;
-        let gapEnd = i; while (gapEnd < n - 1 && isBadValue(vals[gapEnd + 1])) gapEnd++;
+        let gapStart = i; while (gapStart > 0 && isBadValue(sourceArr[gapStart - 1])) gapStart--;
+        let gapEnd = i; while (gapEnd < n - 1 && isBadValue(sourceArr[gapEnd + 1])) gapEnd++;
         if (maxGapRows !== null) {
           const gapSizeRows = gapEnd - gapStart + 1;
           if (gapSizeRows > maxGapRows) return false;
         }
         if (maxGapMs !== null) {
-          // gap in time units: distance between nearest valid neighbors around the gap
           const left = gapStart - 1;
           const right = gapEnd + 1;
           if (left >= 0 && right < n) {
             const gapMs = Number(times[right]) - Number(times[left]);
             if (Number.isFinite(gapMs) && gapMs > maxGapMs) return false;
           } else {
-            // open-ended gap: use distance from edge to nearest valid within gap boundary
             const leftT = left >= 0 ? Number(times[left]) : null;
             const rightT = right < n ? Number(times[right]) : null;
             const tBad = Number(times[i]);
@@ -1546,95 +1631,64 @@ function removeNans(context) {
         return true;
       };
 
-      const numericOf = (v) => (typeof v === 'number' ? v : (typeof v === 'bigint' ? Number(v) : (v === 'NaN' ? NaN : Number(v))));
-      const isGoodNumeric = (v) => !isBadValue(v) && Number.isFinite(numericOf(v));
-
       const fillValue = (i) => {
-        const v = vals[i];
+        const v = sourceArr[i];
         if (!isBadValue(v)) return v;
         if (!canFillGapAt(i)) return v; // preserve original NaN/missing
         if (policy === 'zero') return 0;
         if (policy === 'mean') {
           let sum = 0, c = 0;
           for (let j = 0; j < n; j++) {
-            const vv = vals[j];
+            const vv = sourceArr[j];
             if (!isBadValue(vv) && Number.isFinite(numericOf(vv))) { sum += numericOf(vv); c++; }
           }
           return c ? sum / c : v;
         }
         if (policy === 'ffill') {
-          for (let j = i - 1; j >= 0; j--) if (!isBadValue(vals[j])) return vals[j];
-          return v; // preserve original when unfillable
+          for (let j = i - 1; j >= 0; j--) if (!isBadValue(sourceArr[j])) return sourceArr[j];
+          return v;
         }
         if (policy === 'bfill') {
-          for (let j = i + 1; j < n; j++) if (!isBadValue(vals[j])) return vals[j];
-          return v; // preserve original when unfillable
+          for (let j = i + 1; j < n; j++) if (!isBadValue(sourceArr[j])) return sourceArr[j];
+          return v;
         }
         if (policy === 'nearest') {
           let left = -1, right = -1;
-          for (let j = i - 1; j >= 0; j--) if (!isBadValue(vals[j])) { left = j; break; }
-          for (let j = i + 1; j < n; j++) if (!isBadValue(vals[j])) { right = j; break; }
+          for (let j = i - 1; j >= 0; j--) if (!isBadValue(sourceArr[j])) { left = j; break; }
+          for (let j = i + 1; j < n; j++) if (!isBadValue(sourceArr[j])) { right = j; break; }
           if (left < 0 && right < 0) return v;
-          if (left < 0) return vals[right];
-          if (right < 0) return vals[left];
-          return (i - left) <= (right - i) ? vals[left] : vals[right];
+          if (left < 0) return sourceArr[right];
+          if (right < 0) return sourceArr[left];
+          return (i - left) <= (right - i) ? sourceArr[left] : sourceArr[right];
         }
         if (policy === 'linear') {
           let left = -1, right = -1;
-          for (let j = i - 1; j >= 0; j--) if (!isBadValue(vals[j])) { left = j; break; }
-          for (let j = i + 1; j < n; j++) if (!isBadValue(vals[j])) { right = j; break; }
-          if (left >= 0 && right >= 0 && isGoodNumeric(vals[left]) && isGoodNumeric(vals[right])) {
+          for (let j = i - 1; j >= 0; j--) if (!isBadValue(sourceArr[j])) { left = j; break; }
+          for (let j = i + 1; j < n; j++) if (!isBadValue(sourceArr[j])) { right = j; break; }
+          if (left >= 0 && right >= 0 && isGoodNumeric(sourceArr[left]) && isGoodNumeric(sourceArr[right])) {
             const t0 = Number(times[left]); const t1 = Number(times[right]); const t = Number(times[i]);
-            const v0 = numericOf(vals[left]); const v1 = numericOf(vals[right]);
+            const v0 = numericOf(sourceArr[left]); const v1 = numericOf(sourceArr[right]);
             if (!Number.isFinite(t0) || !Number.isFinite(t1) || !Number.isFinite(t)) return v;
             if (t1 === t0) return v0;
             return v0 + (v1 - v0) * ((t - t0) / (t1 - t0));
           }
-          // edge: cannot linearly interpolate - preserve original (do not coerce to null/missing)
           return v;
         }
         return v;
       };
 
       for (let i = 0; i < n; i++) {
-        if (!isBadValue(vals[i])) { filled[i] = vals[i]; continue; }
-        const before = vals[i];
+        if (!isBadValue(sourceArr[i])) { filledArr[i] = sourceArr[i]; continue; }
+        const before = sourceArr[i];
         const fv = fillValue(i);
-        filled[i] = fv;
+        filledArr[i] = fv;
         if (fv !== before && !isBadValue(fv)) filledCount++;
       }
-      item.values = filled;
-    }
+      return filledArr;
+    };
 
-    // Clean selected date_feature columns simply (fill with null-preserving policy where possible)
-    for (const fname of cleanFeatureNames) {
-      const arr = (item.date_features[fname] || []).slice();
-      for (let i = 0; i < arr.length; i++) {
-        if (!isBadValue(arr[i])) continue;
-        // For feature columns, apply basic fill: zero/mean/ffill/bfill/nearest/drop handled above by row; linear not meaningful.
-        let fv = arr[i];
-        if (policy === 'zero') fv = 0;
-        else if (policy === 'mean') {
-          let sum=0,c=0; for (const vv of arr) { if (!isBadValue(vv) && Number.isFinite(Number(vv))) { sum+=Number(vv); c++; } }
-          fv = c ? sum/c : arr[i];
-        } else if (policy === 'ffill') { for (let j=i-1;j>=0;j--) if (!isBadValue(arr[j])) { fv = arr[j]; break; } }
-        else if (policy === 'bfill') { for (let j=i+1;j<arr.length;j++) if (!isBadValue(arr[j])) { fv = arr[j]; break; } }
-        else if (policy === 'nearest') {
-          let l=-1,r=-1; for(let j=i-1;j>=0;j--) if(!isBadValue(arr[j])){l=j;break;} for(let j=i+1;j<arr.length;j++) if(!isBadValue(arr[j])){r=j;break;}
-          if (l>=0 && r>=0) fv = (i-l)<= (r-i) ? arr[l] : arr[r]; else if (l>=0) fv=arr[l]; else if (r>=0) fv=arr[r];
-        } else if (policy === 'linear') {
-          // numeric linear if possible
-          let l=-1,r=-1; for(let j=i-1;j>=0;j--) if(!isBadValue(arr[j])){l=j;break;} for(let j=i+1;j<arr.length;j++) if(!isBadValue(arr[j])){r=j;break;}
-          if (l>=0 && r>=0 && Number.isFinite(Number(arr[l])) && Number.isFinite(Number(arr[r]))) {
-            const t0=Number((item.timestamps_ms||[])[l]); const t1=Number((item.timestamps_ms||[])[r]); const t=Number((item.timestamps_ms||[])[i]);
-            const v0=Number(arr[l]); const v1=Number(arr[r]);
-            fv = (Number.isFinite(t0)&&Number.isFinite(t1)&&Number.isFinite(t)&&t1!==t0) ? v0 + (v1-v0)*((t-t0)/(t1-t0)) : arr[i];
-          }
-        }
-        if (fv !== arr[i] && !isBadValue(fv)) filledCount++;
-        arr[i] = fv;
-      }
-      item.date_features[fname] = arr;
+    for (const col of selectedCols) {
+      col.set(fillColumn(col.get()));
     }
 
     keptSeries.push(item);
@@ -2073,9 +2127,7 @@ function filterRows(context) {
   }
   const outCols = cols.map(c => ({ name: c.name, type: c.type, values: keep.map(i => c.values[i]) }));
   const outTable = { kind: 'Table', row_count: keep.length, columns: outCols, metadata: { ...(table.metadata||{}) } };
-  const original = context.inputs.data;
-  if (original && original.kind === 'Table') return { data: outTable };
-  return { data: tableToSeriesSet(outTable, context) };
+  return { data: outTable };
 }
 
 function parseFrequencyMs(freq) {
@@ -2142,7 +2194,7 @@ function resampleNode(context) {
         else newVals.push(null);
       } else {
         switch (aggregation) {
-          case 'sum': newVals.push(nums.reduce((a,b)=>a+b,0)); break;
+          case 'sum': newVals.push(nums.length ? nums.reduce((a,b)=>a+b,0) : null); break;
           case 'min': {
             if (nums.length === 0) { newVals.push(null); break; }
             let m = nums[0]; for (let k=1;k<nums.length;k++) if (nums[k] < m) m = nums[k]; newVals.push(m); break;

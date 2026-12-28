@@ -1077,10 +1077,10 @@ fn curated_nodes() -> Vec<NodeManifest> {
                 ),
                 param(
                     "maxGap",
-                    ParamType::Number,
+                    ParamType::Json,
                     false,
                     None,
-                    "Maximum gap to fill (null = no max)",
+                    "Maximum gap to fill as row count or duration string (null = no max)",
                 ),
                 param(
                     "perSeries",

@@ -304,7 +304,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     [
       param('policy', 'Enum(linear|dropRows|dropSeries|ffill|bfill|nearest|zero|mean|error)', false, 'linear', 'Missing-value policy'),
       param('columns', 'JSON', false, 'all-value', 'Columns to clean or "all-value"'),
-      param('maxGap', 'Number', false, undefined, 'Maximum gap to fill (null = no max)'),
+      param('maxGap', 'JSON', false, undefined, 'Maximum gap to fill as row count or duration string (null = no max)'),
       param('perSeries', 'Boolean', false, true, 'Apply policy per series'),
       param('reportCounts', 'Boolean', false, true, 'Report affected/filled/dropped counts'),
     ],
