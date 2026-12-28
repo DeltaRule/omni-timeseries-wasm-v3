@@ -427,13 +427,19 @@ export function payloadToSeries(payload: unknown): PreviewSeries[] {
   }
 }
 
-function sanitizeForJson(value: unknown): unknown {
+function sanitizeForJson(value: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
   if (typeof value === "bigint") return value.toString();
-  if (Array.isArray(value)) return value.map(sanitizeForJson);
+  if (Array.isArray(value)) {
+    if (seen.has(value)) throw new Error("Cyclic payload cannot be serialized");
+    seen.add(value);
+    return value.map((item) => sanitizeForJson(item, seen));
+  }
   if (value && typeof value === "object") {
+    if (seen.has(value as object)) throw new Error("Cyclic payload cannot be serialized");
+    seen.add(value as object);
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = sanitizeForJson(v);
+      out[k] = sanitizeForJson(v, seen);
     }
     return out;
   }

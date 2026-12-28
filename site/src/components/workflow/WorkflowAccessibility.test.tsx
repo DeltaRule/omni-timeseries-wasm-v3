@@ -65,14 +65,15 @@ describe("Workflow accessibility (inspector + output preview)", () => {
     render(<InspectorHarness />);
     fireEvent.click(screen.getByText("add producer"));
 
-    // Labeled visibility toggle is keyboard-operable (checkbox).
+    // Labeled visibility toggle is keyboard-focusable (native checkbox).
     const toggle = screen.getByRole("checkbox", { name: "output visibility output" });
     toggle.focus();
     expect(document.activeElement).toBe(toggle);
     fireEvent.click(toggle);
     expect((toggle as HTMLInputElement).checked).toBe(false);
-    fireEvent.keyDown(toggle, { key: " ", code: "Space" });
-    fireEvent.click(toggle); // ensure toggle back via input interaction
+    // Toggle back via activation (native checkbox supports keyboard activation).
+    toggle.focus();
+    fireEvent.click(toggle);
     expect((toggle as HTMLInputElement).checked).toBe(true);
 
     // Focus management: deleting selected node moves focus to inspector heading.

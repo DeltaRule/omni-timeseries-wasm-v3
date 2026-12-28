@@ -388,7 +388,7 @@ describe("WorkflowOutputPreview", () => {
     }
   });
 
-  it("does not show PORT_NOT_FOUND for a valid controlled port with missing output", () => {
+  it("shows PORT_NOT_FOUND for a declared-but-unproduced output port (consistent with download)", () => {
     render(
       <WorkflowOutputPreview
         outputs={{}}
@@ -397,8 +397,9 @@ describe("WorkflowOutputPreview", () => {
         onPortChange={() => {}}
       />,
     );
-    expect(screen.queryByText(/PORT_NOT_FOUND/)).toBeNull();
-    expect(screen.getByText("No rows")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("PORT_NOT_FOUND");
+    expect(screen.getByText("No preview available.")).toBeTruthy();
+    expect(screen.queryByText("No rows")).toBeNull();
   });
 
   it("does not show No rows alongside PORT_NOT_FOUND for an invalid controlled port", () => {

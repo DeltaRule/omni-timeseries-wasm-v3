@@ -218,6 +218,10 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
   };
 
   const currentPayload = selectedPort ? resolvedOutputs[selectedPort] : undefined;
+  const outputProduced =
+    selectedPort !== "" &&
+    Object.prototype.hasOwnProperty.call(resolvedOutputs, selectedPort) &&
+    resolvedOutputs[selectedPort] !== undefined;
   const table = useMemo(() => {
     try {
       return payloadToTable(currentPayload, limit);
@@ -249,9 +253,10 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
   const hasError = state === "error" || !!error;
   const portNotFound =
     !hasError &&
-    currentPayload === undefined &&
-    !ports.includes(selectedPort) &&
-    (ports.length > 0 || selectedPortProp !== undefined);
+    !running &&
+    selectedPort !== "" &&
+    (ports.length > 0 || selectedPortProp !== undefined || portsProp !== undefined) &&
+    (!ports.includes(selectedPort) || !outputProduced);
   const showNoRows = !hasError && !running && !portNotFound && table.rows.length === 0;
 
   const [legendVisible, setLegendVisible] = useState(true);
@@ -372,7 +377,7 @@ export function WorkflowOutputPreview(props: WorkflowOutputPreviewProps) {
       ) : null}
       {portNotFound ? (
         <div className="rounded border border-red-200 bg-red-50 px-1.5 py-1 text-[10px] text-red-800" role="alert">
-          PORT_NOT_FOUND: {selectedPort}
+          PORT_NOT_FOUND: {selectedPort}{ports.includes(selectedPort) ? " (output not produced)" : ""}
         </div>
       ) : null}
 
