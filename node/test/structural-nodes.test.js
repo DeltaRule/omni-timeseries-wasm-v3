@@ -1638,7 +1638,7 @@ test('merge: concat collision rename keeps key and labels consistent', async () 
     { id: 'b', kind: 'input.timeseries', params: {}, position: null },
     { id: 'm', kind: 'transform.merge', params: { mode: 'concat', seriesKeyCollisionPolicy: 'rename' }, position: null },
   ], [edge('e0','a','series','m','in_0'), edge('e1','b','series','m','in_1')]), { a, b });
-  const renamed = res.outputs.m.data.series[1];
+  const renamed = res.outputs.m.data.series.find((s) => (s.metadata.labels || {}).__input === '1');
   const labels = renamed.metadata.labels || {};
   const keyPairs = renamed.metadata.key || [];
   // every key pair should be reflected in labels

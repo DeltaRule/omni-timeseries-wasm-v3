@@ -3168,6 +3168,11 @@ function toTimestampMs(value, context, name) {
       }
       return n;
     }
+    // Non-integer numeric strings must not be silently interpreted as dates
+    // (e.g. "123.5" or "1e3"); only genuine date/time strings reach Date.parse.
+    if (Number.isFinite(Number(s))) {
+      throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, `${name} is not a valid timestamp: ${value}`, { [name]: value });
+    }
     const ms = Date.parse(s);
     if (!Number.isFinite(ms)) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, `${name} is not a valid timestamp: ${value}`, { [name]: value });
     return Math.trunc(ms);
@@ -3343,8 +3348,7 @@ function temporalSplitNode(context) {
     const groupValues = [];
     const groupSet = new Set();
     for (const s of seriesList) {
-      const df = s?.date_features && typeof s.date_features === 'object' ? s.date_features : {};
-      const arr = Object.prototype.hasOwnProperty.call(df, groupColumn) ? df[groupColumn] : undefined;
+      const arr = getColumnArray(s, groupColumn);
       if (!Array.isArray(arr)) throw nodeFailCode(context, ERROR_COLUMN_MISSING, `groupColumn "${groupColumn}" not found`, { column: groupColumn });
       const n = (s.timestamps_ms || []).length;
       if (arr.length !== n) {
@@ -3364,8 +3368,7 @@ function temporalSplitNode(context) {
     const trainSeries = [];
     const testSeries = [];
     for (const s of seriesList) {
-      const df = s.date_features && typeof s.date_features === 'object' ? s.date_features : {};
-      const arr = Object.prototype.hasOwnProperty.call(df, groupColumn) ? df[groupColumn] : [];
+      const arr = getColumnArray(s, groupColumn) || [];
       if (!Array.isArray(arr)) throw nodeFailCode(context, ERROR_COLUMN_MISSING, `groupColumn "${groupColumn}" not found`, { column: groupColumn });
       const trainMask = arr.map((v) => trainGroups.has(String(v)));
       const testMask = arr.map((v) => testGroups.has(String(v)));
@@ -4203,6 +4206,21 @@ function mergeNode(context) {
         outSeries.push(propagateSplitRole(s, copy));
       }
     }
+    // Canonical ordering by series key (deterministic, input-independent).
+    outSeries.sort((a, b) => {
+      const ka = seriesKeyOf(a);
+      const kb = seriesKeyOf(b);
+      let ca = ka;
+      let cb = kb;
+      try { if (ka) ca = canonicalSeriesKey(ka); } catch { /* keep raw */ }
+      try { if (kb) cb = canonicalSeriesKey(kb); } catch { /* keep raw */ }
+      const sa = String(ca);
+      const sb = String(cb);
+      if (sa < sb) return -1;
+      if (sa > sb) return 1;
+      return 0;
+    });
+
     const concatReport = outSeries.map((s) => {
       const per = Object.create(null);
       const vals = Array.isArray(s?.values) ? s.values : [];
@@ -4253,10 +4271,7 @@ function mergeNode(context) {
     const list = entry.value.series || [];
     for (const s of list) addSeries(entry.index, s);
   });
-  if (keyOrder.length === 0) {
-    // No series at all - produce empty result.
-    keyOrder.push('__all__');
-  }
+  // No series at all - produce an empty result (do not synthesize a spurious empty series).
 
   const mergedSeries = [];
   const fillReports = [];
