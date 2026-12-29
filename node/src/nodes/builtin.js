@@ -2628,6 +2628,11 @@ function shuffledIndices(n, seed) {
   return arr;
 }
 
+function encodePortSegment(value) {
+  // encodeURIComponent leaves !'()*~ unescaped, but port names only allow [A-Za-z0-9_.:%-] plus ':' / '%'.
+  return encodeURIComponent(String(value)).replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
 function normalizeColumnName(name, context) {
   if (typeof name !== 'string' || name.trim() === '') {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'column name must be a non-empty string', { column: name });
@@ -2778,7 +2783,7 @@ function splitColumnsNode(context) {
       };
       // Preserve table-level stats when present (Table path has no per-series stats).
       if (table?.stats !== undefined && includeSeriesMetadata) seriesItem.stats = safeClone(table.stats);
-      outputs[`out:col:${encodeURIComponent(col)}`] = cloneSeriesSetForOutput(table, [seriesItem]);
+            outputs[`out:col:${encodePortSegment(col)}`] = cloneSeriesSetForOutput(table, [seriesItem]);
     }
     return outputs;
   }
@@ -2887,13 +2892,14 @@ function splitColumnsNode(context) {
     } else {
       throw nodeFailCode(context, ERROR_COLUMN_MISSING, `column "${col}" not found`, { column: col, available: [...available].sort() });
     }
-    outputs[`out:col:${encodeURIComponent(col)}`] = cloneSeriesSetForOutput(input, outSeries);
+        outputs[`out:col:${encodePortSegment(col)}`] = cloneSeriesSetForOutput(input, outSeries);
   }
   return outputs;
 }
 
 function groupByKeyNode(context) {
   const input = ensureSeriesSet(context.inputs.data, context);
+  checkSeries(input.series || [], context, { requireOrder: true });
   const params = context.params || {};
   const keyColumns = Array.isArray(params.keyColumns) && params.keyColumns.length > 0 ? params.keyColumns : ['series_id'];
   if (keyColumns.length > 100) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'keyColumns exceeds maximum of 100', { count: keyColumns.length });
@@ -2953,13 +2959,17 @@ function groupByKeyNode(context) {
       // Accept canonical key string ("col=val" sorted form) or a raw value.
       // For raw values, normalize using configured keyColumns (unambiguous when one key column).
       if (k.includes('=')) {
+        // Accept canonical key string form ("label=value|...") or "label=value,..." (legacy).
         try {
+          const sep = k.includes('|') ? '|' : ',';
           const parsed = {};
-          for (const part of k.split(',')) {
+          for (const part of k.split(sep)) {
+            if (!part) continue;
             const idx = part.indexOf('=');
             if (idx <= 0) throw new Error('bad');
             parsed[part.slice(0, idx)] = part.slice(idx + 1);
           }
+          if (Object.keys(parsed).length === 0) throw new Error('empty');
           return canonicalSeriesKey(parsed);
         } catch {
           return k;
@@ -2969,9 +2979,9 @@ function groupByKeyNode(context) {
         return canonicalSeriesKey({ [keyColumns[0]]: k });
       }
       // Multiple key columns: try to match an existing group by unique raw-value suffix/label; otherwise require canonical key.
-      const matches = sortedKeys.filter((gk) => gk.split(',').some((part) => part.endsWith('=' + k)));
+      const matches = sortedKeys.filter((gk) => gk.split('|').some((part) => part.endsWith('=' + k) || part.endsWith('=' + encodeURIComponent(k))));
       if (matches.length === 1) return matches[0];
-      throw nodeFailCode(context, ERROR_INPUT_PARSE, `selectedKeys entry "${k}" is ambiguous for keyColumns [${keyColumns.join(', ')}]; provide a canonical key like "${keyColumns.map((c)=>`${c}=...`).join(',')}"`, { key: k, keyColumns });
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `selectedKeys entry "${k}" is ambiguous for keyColumns [${keyColumns.join(', ')}]; provide a canonical key like "${keyColumns.map((c)=>`${c}=...`).join('|')}"`, { key: k, keyColumns });
     });
   } else {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'selectedKeys must be "all" or an array of strings', { selectedKeys });
@@ -2985,7 +2995,7 @@ function groupByKeyNode(context) {
     if (!members) {
       throw nodeFailCode(context, ERROR_COLUMN_MISSING, `selected key "${key}" not found in grouped series`, { key, availableKeys: sortedKeys, keyColumns });
     }
-    const portName = `out:series:${encodeURIComponent(key)}`;
+        const portName = `out:series:${encodePortSegment(key)}`;
     outputs[portName] = cloneSeriesSetForOutput(input, members.map((s) => propagateSplitRole(s, safeClone(s))));
   }
   return outputs;
@@ -3686,7 +3696,7 @@ function mergeNode(context) {
   // normalize to series sets
   let inputs = collected.map((e) => {
     const value = ensureSeriesSet(e.value, context);
-    checkSeries(value.series || [], context, { requireOrder: false });
+    checkSeries(value.series || [], context, { requireOrder: true });
     return { ...e, value };
   });
   checkMergeCompatibility(inputs, params, context);
@@ -3764,10 +3774,13 @@ function mergeNode(context) {
             const n = (seenKeys.get(key) || 0) + 1;
             seenKeys.set(key, n);
             const meta = copy.metadata || (copy.metadata = {});
-            const labels = { ...(meta.labels || {}) };
             // append deterministic disambiguator to key
             const baseKey = Array.isArray(meta.key) ? meta.key : [['series', key]];
-            meta.key = [...baseKey, ['__input', String(entry.index)], ['__dup', String(n)]];
+            const disambig = [['__input', String(entry.index)], ['__dup', String(n)]];
+            meta.key = [...baseKey, ...disambig];
+            // Rebuild labels from key for consistency, preserving any extra non-key labels.
+            const labels = { ...(meta.labels || {}) };
+            for (const [k2, v2] of meta.key) labels[String(k2)] = String(v2);
             meta.labels = labels;
             outSeries.push(propagateSplitRole(s, copy));
             continue;

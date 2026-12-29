@@ -819,14 +819,14 @@ export function lintWorkflow(workflow) {
     }
 
     // Special case: normalize with fitOn=full in a split-relevant branch.
-    // Avoid false positives for normalize nodes unrelated to any temporal split path.
+    // Warn only when normalize consumes full/pre-split (or ambiguous) data; consuming train-only is safe.
     if (kind === 'transform.normalize' && (node.params?.fitOn ?? 'full') === 'full' && hasTemporalSplit) {
-      const splitRelevant = nodeReachesTemporalSplit(node.id) || edgesToCheck.some((e) => {
-        const p = provenance(e.from.node, e.from.port);
-        return p === 'train' || p === 'test' || p === 'full';
-      });
+      const provs = edgesToCheck.map((e) => provenance(e.from.node, e.from.port));
+      const consumesTrainOnly = provs.length > 0 && provs.every((p) => p === 'train');
+      const consumesFullOrUnknown = provs.some((p) => p === 'full' || p === 'unknown');
+      const splitRelevant = nodeReachesTemporalSplit(node.id) || provs.some((p) => p === 'train' || p === 'test' || p === 'full');
       const already = warnings.some((w) => w.nodeId === node.id);
-      if (splitRelevant && !already) {
+      if (splitRelevant && !already && !consumesTrainOnly && consumesFullOrUnknown) {
         warnings.push({
           code: 'LEAKAGE_RISK',
           nodeId: node.id,

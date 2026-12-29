@@ -1516,7 +1516,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
             "transform.split_columns",
             Transform,
             "Split a series set into one output per selected value column, keeping shared columns.",
-            vec![port("data", Table, "Input table or series set")],
+            vec![port("data", TimeSeriesSet, "Input series set")],
             vec![],
             vec![
                 param("valueColumns", ParamType::Json, false, Some(JsonValue::Array(Vec::new())), "Value/feature columns to emit as separate outputs"),
