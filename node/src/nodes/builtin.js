@@ -4031,6 +4031,10 @@ function mergeNode(context) {
   const fill = params.fill ?? 'none';
   const allowedFill = new Set(['none','ffill','bfill','linear','nearest','asof','extrapolate','resample']);
   if (!allowedFill.has(fill)) throw nodeFailCode(context, ERROR_FILL_INVALID, `unsupported fill "${fill}"`, { fill });
+  const allowedResampleAgg = new Set(['mean','sum','min','max','count','last']);
+  if (params.resampleAggregation !== undefined && params.resampleAggregation !== null && !allowedResampleAgg.has(params.resampleAggregation)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported resampleAggregation "${params.resampleAggregation}"`, { resampleAggregation: params.resampleAggregation });
+  }
   const columnCollisionPolicy = params.columnCollisionPolicy ?? 'coalesce';
   if (!['error','coalesce','suffix'].includes(columnCollisionPolicy)) throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported columnCollisionPolicy "${columnCollisionPolicy}"`, { columnCollisionPolicy });
   const seriesKeyCollisionPolicy = params.seriesKeyCollisionPolicy ?? 'error';
@@ -4364,7 +4368,8 @@ function mergeNode(context) {
     fillReports.push(fillReport);
 
     // Assemble output series: primary value = base source column or 'value'
-    const primaryName = base?.metadata?.source_column || 'value';
+    let primaryName = base?.metadata?.source_column || 'value';
+    if (!columnValues.has(primaryName)) primaryName = columnValues.keys().next().value || 'value';
     let primaryVals = columnValues.has(primaryName) ? columnValues.get(primaryName) : (columnValues.values().next().value || keepTs.map(()=>null));
     out.values = primaryVals;
     // other columns -> date_features
