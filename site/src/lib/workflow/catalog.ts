@@ -492,6 +492,8 @@ export const CURATED_MANIFESTS: readonly NodeManifest[] = Object.freeze([
       param("columnCollisionPolicy", "Enum(error|coalesce|suffix)", false, "coalesce", "Policy for same-name value columns"),
       param("seriesKeyCollisionPolicy", "Enum(error|rename)", false, "error", "Policy for series key collisions in concat mode"),
       param("columnUnion", "Boolean", false, false, "Allow concat of inputs with different column schemas by unioning columns (missing values become null)"),
+      param("unitMismatch", "Enum(error|allow|convert)", false, "error", "Resolution when input units differ: error (default), allow (keep mixed units), or convert (adopt first input unit metadata; no numeric value conversion)"),
+      param("timezoneMismatch", "Enum(error|allow|align)", false, "error", "Resolution when input timezones differ: error (default), allow (keep mixed timezones), or align (adopt first input timezone metadata; timestamps remain epoch ms)"),
     ],
     {
       dynamicInputs: [

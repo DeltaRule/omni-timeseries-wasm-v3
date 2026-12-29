@@ -3593,10 +3593,10 @@ function checkMergeCompatibility(inputs, params, context) {
     throw nodeFailCode(context, ERROR_FREQUENCY_MISMATCH, `mismatched frequencies: ${[...freqs].join(', ')}`, { frequencies: [...freqs] });
   }
   if (units.size > 1 && unitMismatch === 'error') {
-    throw nodeFailCode(context, ERROR_UNIT_MISMATCH, `mismatched units: ${[...units].join(', ')} (set unitMismatch="allow" or "convert" to proceed explicitly)`, { units: [...units] });
+    throw nodeFailCode(context, ERROR_UNIT_MISMATCH, `mismatched units: ${[...units].join(', ')} (set unitMismatch="allow" to keep mixed units, or "convert" to adopt first input unit metadata with no numeric conversion)`, { units: [...units] });
   }
   if (tzs.size > 1 && timezoneMismatch === 'error') {
-    throw nodeFailCode(context, ERROR_TIMEZONE_MISMATCH, `mismatched timezones: ${[...tzs].join(', ')} (set timezoneMismatch="allow" or "align" to proceed explicitly)`, { timezones: [...tzs] });
+    throw nodeFailCode(context, ERROR_TIMEZONE_MISMATCH, `mismatched timezones: ${[...tzs].join(', ')} (set timezoneMismatch="allow" to keep mixed timezones, or "align" to adopt first input timezone metadata; timestamps remain epoch ms)`, { timezones: [...tzs] });
   }
 }
 
@@ -3959,6 +3959,49 @@ function requireFiniteNonNegativeNumber(name, value, context, code = ERROR_INPUT
   return value;
 }
 
+function resolveMergeMetadataMismatches(inputs, params) {
+  const unitMismatch = params.unitMismatch ?? 'error';
+  const timezoneMismatch = params.timezoneMismatch ?? 'error';
+  const needsUnit = unitMismatch === 'convert';
+  const needsTz = timezoneMismatch === 'align';
+  if (!needsUnit && !needsTz) return inputs;
+
+  let canonicalUnit;
+  let hasUnit = false;
+  let canonicalTz;
+  let hasTz = false;
+  for (const entry of inputs) {
+    for (const s of (entry.value?.series || [])) {
+      const meta = s?.metadata;
+      const u = meta?.unit;
+      const tz = meta?.timezone;
+      if (!hasUnit && u !== null && u !== undefined) { canonicalUnit = u; hasUnit = true; }
+      if (!hasTz && tz !== null && tz !== undefined) { canonicalTz = tz; hasTz = true; }
+      if ((!needsUnit || hasUnit) && (!needsTz || hasTz)) break;
+    }
+    if ((!needsUnit || hasUnit) && (!needsTz || hasTz)) break;
+  }
+
+  return inputs.map((entry) => {
+    const src = entry.value?.series || [];
+    let changed = false;
+    const series = src.map((s) => {
+      const meta = s?.metadata;
+      if (!meta || typeof meta !== 'object') return s;
+      const needU = needsUnit && hasUnit && meta.unit !== canonicalUnit;
+      const needZ = needsTz && hasTz && meta.timezone !== canonicalTz;
+      if (!needU && !needZ) return s;
+      changed = true;
+      const nextMeta = { ...meta };
+      if (needU) nextMeta.unit = canonicalUnit;
+      if (needZ) nextMeta.timezone = canonicalTz;
+      return { ...s, metadata: nextMeta };
+    });
+    if (!changed) return entry;
+    return { ...entry, value: { ...entry.value, series } };
+  });
+}
+
 function mergeNode(context) {
   const params = context.params || {};
   const mode = params.mode ?? 'join';
@@ -4065,6 +4108,11 @@ function mergeNode(context) {
     }
     inputs = inputs.map((e) => ({ ...e, value: resampleSeriesSetForMerge(e.value, params, context, globalOriginMs, globalMaxMs) }));
   }
+
+  // Explicit mismatch resolution (metadata-only). "convert"/"align" resolve hard mismatch errors
+  // by adopting the first input's unit/timezone metadata; timestamps remain epoch ms and numeric
+  // values are not converted.
+  inputs = resolveMergeMetadataMismatches(inputs, params);
 
   if (mode === 'concat') {
     // Concatenate series lists. Schema compatibility: require same column shape or explicit columnUnion.

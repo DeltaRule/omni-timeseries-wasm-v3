@@ -71,6 +71,34 @@ test('split_columns: 3-column split to 3 outputs, deterministic IDs and metadata
   assert.equal(v.series[0].metadata.source_column, 'value');
 });
 
+test('split_columns: duplicate valueColumns are rejected with DUPLICATE_COLUMN (table and series-set paths)', async () => {
+  const table = {
+    kind: 'Table',
+    columns: [
+      { name: 'time', type: 'Int64', values: [0, 1] },
+      { name: 'temp', type: 'Float64', values: [10, 20] },
+      { name: 'humidity', type: 'Float64', values: [50, 60] },
+    ],
+    row_count: 2,
+  };
+  const wf = workflow([
+    { id: 'in', kind: 'input.table', params: {}, position: null },
+    { id: 'split', kind: 'transform.split_columns', params: { valueColumns: ['temp', 'temp'] }, position: null },
+  ], [edge('e1', 'in', 'data', 'split', 'data')]);
+  const res = await runWorkflow(wf, { raw0: JSON.stringify(table) }, { backend: 'inline' });
+  assert.equal(res.status, 'error');
+  assert.equal(res.errors[0].code, 'DUPLICATE_COLUMN');
+
+  const ds = seriesSet([mkSeries([['series', 'temp']], [0, 1], [10, 20], { source_column: 'temp' })]);
+  const wf2 = workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'split', kind: 'transform.split_columns', params: { valueColumns: ['temp', 'temp'] }, position: null },
+  ], [edge('e1', 'in', 'series', 'split', 'data')]);
+  const res2 = await runWorkflow(wf2, { raw0: ds }, { backend: 'inline' });
+  assert.equal(res2.status, 'error');
+  assert.equal(res2.errors[0].code, 'DUPLICATE_COLUMN');
+});
+
 test('split_columns: sharedColumns customization and metadata preservation', async () => {
   const table = {
     kind: 'Table',
@@ -640,15 +668,28 @@ test('merge: hard errors for mismatched frequency/units/timezones unless explici
   ], [edge('e1','a','series','m','in_0'), edge('e2','b','series','m','in_1')]), { a: a, b: bFreq });
   assert.equal(resolvedFreq.status, 'ok');
 
-  // Unit: explicit Convert resolution path resolves (ticket: explicit Convert option can resolve).
+  // Unit: explicit allow keeps mixed units (no conversion) and proceeds.
+  const allowedUnit = await runOk(mk(bUnit, { unitMismatch: 'allow', columnCollisionPolicy: 'suffix' }), { a, b: bUnit });
+  assert.equal(allowedUnit.status, 'ok');
+  assert.equal(allowedUnit.outputs.m.data.series[0].values[0], 1); // no numeric conversion
+
+  // Unit: explicit Convert resolution path resolves (metadata adopts first input unit; no numeric value conversion).
   const resolvedUnit = await runOk(mk(bUnit, { unitMismatch: 'convert', columnCollisionPolicy: 'suffix' }), { a, b: bUnit });
   assert.equal(resolvedUnit.status, 'ok');
   assert.equal(resolvedUnit.outputs.m.data.series.length, 1);
+  assert.equal(resolvedUnit.outputs.m.data.series[0].metadata.unit, 'C', 'convert adopts canonical (first input) unit metadata');
+  assert.equal(resolvedUnit.outputs.m.data.series[0].values[0], 1, 'convert does not change numeric values');
 
-  // Timezone: explicit Align resolution path resolves (ticket: explicit Align option can resolve).
+  // Timezone: explicit allow keeps mixed timezones (no alignment) and proceeds.
+  const allowedTz = await runOk(mk(bTz, { timezoneMismatch: 'allow', columnCollisionPolicy: 'suffix' }), { a, b: bTz });
+  assert.equal(allowedTz.status, 'ok');
+
+  // Timezone: explicit Align resolution path resolves (metadata adopts first input timezone; timestamps remain epoch ms).
   const resolvedTz = await runOk(mk(bTz, { timezoneMismatch: 'align', columnCollisionPolicy: 'suffix' }), { a, b: bTz });
   assert.equal(resolvedTz.status, 'ok');
   assert.equal(resolvedTz.outputs.m.data.series.length, 1);
+  assert.equal(resolvedTz.outputs.m.data.series[0].metadata.timezone, 'UTC', 'align adopts canonical (first input) timezone metadata');
+  assert.deepEqual(resolvedTz.outputs.m.data.series[0].timestamps_ms, [0], 'align keeps epoch-ms timestamps unchanged');
 });
 
 test('merge: deterministic by input port index and fill report counts present', async () => {
