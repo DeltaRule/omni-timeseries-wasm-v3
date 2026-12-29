@@ -3414,7 +3414,12 @@ function temporalSplitNode(context) {
         }
         // Clamp to actual series length (perSeries/global safety).
         const clampedTestStart = Math.max(0, Math.min(n, testStart));
-        const clampedTestEnd = Math.max(clampedTestStart, Math.min(n, testEnd));
+        let clampedTestEnd = Math.max(clampedTestStart, Math.min(n, testEnd));
+        // Global mode: when a series is longer than the reference, the last fold must
+        // extend to the series tail to avoid silently dropping rows.
+        if (seriesMode === 'global' && f === foldCount - 1 && n > refN && clampedTestEnd < n) {
+          clampedTestEnd = n;
+        }
         const trainEnd = Math.max(0, Math.min(n, clampedTestStart - gap));
         const trainMask = new Array(n).fill(false);
         const testMask = new Array(n).fill(false);
@@ -3473,6 +3478,12 @@ function collectMergeInputs(context) {
     entries.push({ index, name, value });
   }
   entries.sort((a, b) => a.index - b.index || a.name.localeCompare(b.name));
+  if (entries.length > 0) {
+    const unknown = Object.keys(inputs).filter((name) => !/^in_(0|[1-9]\d*)$/.test(name));
+    if (unknown.length > 0) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `merge received unknown input port(s) alongside in_* inputs: ${unknown.sort().join(', ')}`, { unknownPorts: unknown.sort(), inputPorts: Object.keys(inputs).sort() });
+    }
+  }
   // fallback: if no in_ ports, accept 'data' or 'left'/'right'
   if (entries.length === 0) {
     if (inputs.left !== undefined || inputs.right !== undefined) {

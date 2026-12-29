@@ -226,6 +226,54 @@ test('temporal_split: rolling mode respects explicit testHorizon', async () => {
   assert.deepEqual(result.outputs.sp.fold_1_train.series[0].values, [0, 1, 2, 3, 4, 5]);
 });
 
+test('temporal_split: global kfold/rolling does not drop tail rows for series longer than reference', async () => {
+  // Reference series (first by canonical key sort) has 5 points; another has 8.
+  // Global boundaries come from the reference, so the longer series must not lose its tail.
+  const ds = seriesSet([
+    mkSeries('a_ref', [0,1,2,3,4], [0,1,2,3,4]),
+    mkSeries('b_long', [0,1,2,3,4,5,6,7], [10,11,12,13,14,15,16,17]),
+  ]);
+
+  const kfold = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'kfold', folds: 2, seriesMode: 'global' }, position: null },
+  ], [edge('e1', 'in', 'series', 'sp', 'data')]), { raw0: ds });
+
+  // Overall (last fold) must cover every row of the longer series (no silent tail drop).
+  const kTrainLong = kfold.outputs.sp.train.series.find((s) => s.metadata.key[0][1] === 'b_long');
+  const kTestLong = kfold.outputs.sp.test.series.find((s) => s.metadata.key[0][1] === 'b_long');
+  const kAllTs = [...kTrainLong.timestamps_ms, ...kTestLong.timestamps_ms].sort((a,b)=>a-b);
+  assert.deepEqual(kAllTs, [0,1,2,3,4,5,6,7]);
+  const kTrainSet = new Set(kTrainLong.timestamps_ms);
+  for (const t of kTestLong.timestamps_ms) assert.equal(kTrainSet.has(t), false, 'kfold overlap');
+  // ref series should also be fully covered
+  const kTrainRef = kfold.outputs.sp.train.series.find((s) => s.metadata.key[0][1] === 'a_ref');
+  const kTestRef = kfold.outputs.sp.test.series.find((s) => s.metadata.key[0][1] === 'a_ref');
+  assert.deepEqual([...kTrainRef.timestamps_ms, ...kTestRef.timestamps_ms].sort((a,b)=>a-b), [0,1,2,3,4]);
+
+  const rolling = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'rolling', folds: 2, seriesMode: 'global' }, position: null },
+  ], [edge('e1', 'in', 'series', 'sp', 'data')]), { raw0: ds });
+
+  const rTrainLong = rolling.outputs.sp.train.series.find((s) => s.metadata.key[0][1] === 'b_long');
+  const rTestLong = rolling.outputs.sp.test.series.find((s) => s.metadata.key[0][1] === 'b_long');
+  const rAllTs = [...rTrainLong.timestamps_ms, ...rTestLong.timestamps_ms].sort((a,b)=>a-b);
+  assert.deepEqual(rAllTs, [0,1,2,3,4,5,6,7]);
+  const rTrainSet = new Set(rTrainLong.timestamps_ms);
+  for (const t of rTestLong.timestamps_ms) assert.equal(rTrainSet.has(t), false, 'rolling overlap');
+
+  // rolling with explicit horizon can also leave a tail on the last fold; it must not be dropped.
+  const rollingH = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'rolling', folds: 2, testHorizon: 1, seriesMode: 'global' }, position: null },
+  ], [edge('e1', 'in', 'series', 'sp', 'data')]), { raw0: ds });
+  const rhTrainLong = rollingH.outputs.sp.train.series.find((s) => s.metadata.key[0][1] === 'b_long');
+  const rhTestLong = rollingH.outputs.sp.test.series.find((s) => s.metadata.key[0][1] === 'b_long');
+  const rhAllTs = [...rhTrainLong.timestamps_ms, ...rhTestLong.timestamps_ms].sort((a,b)=>a-b);
+  assert.deepEqual(rhAllTs, [0,1,2,3,4,5,6,7]);
+});
+
 test('temporal_split: group mode splits by groupColumn (from table date_features)', async () => {
   const table = tableFromRows([
     { time: 0, value: 1, region: 1 },
@@ -946,6 +994,17 @@ test('merge join collision policy suffix on real collision', () => {
   const suffixed = dfKeys.find((k) => k.includes('__in1'));
   assert.ok(suffixed, `expected suffixed collision column, got ${JSON.stringify(dfKeys)}`);
   assert.deepEqual(s.date_features[suffixed], [1,2]);
+});
+
+test('merge: unknown non-in_* ports are rejected when in_* ports are present', () => {
+  const execMerge = getExecutor('transform.merge', 1);
+  const ctx = (inputs, params={}) => ({ node: { id: 'm', kind: 'transform.merge' }, inputs, params, workflow: { nodes: [] } });
+  const a = { kind:'TimeSeriesSet', series: [{ metadata:{key:[['id','s']],source_column:'value',labels:{}}, timestamps_ms:[1], values:[1], date_features:{} }] };
+  const b = { kind:'TimeSeriesSet', series: [{ metadata:{key:[['id','s']],source_column:'value',labels:{}}, timestamps_ms:[1], values:[2], date_features:{} }] };
+  assert.throws(
+    () => execMerge(ctx({ in_0: a, in_1: b, data: a }, { mode:'join', joinKeys:['time'] })),
+    (err) => err.code === 'INPUT_PARSE_ERROR' && /unknown input port/.test(err.message)
+  );
 });
 
 test('merge join coalesce conflicting non-null keeps deterministic left value', () => {
