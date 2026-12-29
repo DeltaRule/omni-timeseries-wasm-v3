@@ -2842,6 +2842,7 @@ function splitColumnsNode(context) {
     if (selected.length === 0) {
       selected = names.filter((n) => !sharedSet.has(n) && n !== 'time');
     }
+    uniqueStrings(selected, context, ERROR_DUPLICATE_COLUMN, 'valueColumn');
     for (const col of selected) {
       if (!byName.has(col)) throw nodeFailCode(context, ERROR_COLUMN_MISSING, `column "${col}" not found`, { column: col, available: names });
     }
@@ -2926,6 +2927,7 @@ function splitColumnsNode(context) {
     const sharedSet = new Set(sharedColumns);
     selected = [...available].filter((n) => !sharedSet.has(n) && n !== 'time').sort();
   }
+  uniqueStrings(selected, context, ERROR_DUPLICATE_COLUMN, 'valueColumn');
   for (const col of selected) {
     let found = false;
     for (const s of seriesList) {
