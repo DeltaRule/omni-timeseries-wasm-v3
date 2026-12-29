@@ -1674,3 +1674,53 @@ test('merge: suffix collision on same-input duplicate members does not silently 
   assert.ok(serialized.includes('5'));
   assert.ok(serialized.includes('6'));
 });
+
+test('split_columns: explicit sharedColumns missing column errors', async () => {
+  const table = {
+    kind: 'Table',
+    row_count: 2,
+    columns: [
+      { name: 'time', type: 'Int64', values: [0, 1] },
+      { name: 'temp', type: 'Float64', values: [10, 20] },
+    ],
+    metadata: {},
+  };
+  const r1 = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.table', params: {}, position: null },
+    { id: 'split', kind: 'transform.split_columns', params: { valueColumns: ['temp'], sharedColumns: ['time', 'missing_col'] }, position: null },
+  ], [edge('e1', 'in', 'data', 'split', 'data')]), { raw0: table }, { backend: 'inline' });
+  assert.equal(r1.status, 'error');
+  assert.match(String(r1.errors[0].code), /COLUMN_MISSING/);
+
+  const ds = seriesSet([mkSeries('a', [0,1], [10,20], { source_column: 'value', date_features: { date_day: [1,2] } })]);
+  const r2 = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'split', kind: 'transform.split_columns', params: { valueColumns: ['value'], sharedColumns: ['time', 'date_missing'] }, position: null },
+  ], [edge('e1', 'in', 'series', 'split', 'data')]), { raw0: ds }, { backend: 'inline' });
+  assert.equal(r2.status, 'error');
+  assert.match(String(r2.errors[0].code), /COLUMN_MISSING/);
+});
+
+test('merge: joinKeys aliases are normalized (series_key/key accepted as seriesKey)', async () => {
+  const a = seriesSet([mkSeries('s1', [0,1], [1,2])]);
+  const b = seriesSet([mkSeries('s1', [0,1], [10,20])]);
+  for (const alias of ['series_key', 'key', 'seriesKey']) {
+    const res = await runOk(workflow([
+      { id: 'ia', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'ib', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'inner', joinKeys: ['time', alias] }, position: null },
+    ], [edge('e1','ia','series','m','in_0'), edge('e2','ib','series','m','in_1')]), { raw0: a, raw1: b });
+    assert.equal(res.outputs.m.data.series.length, 1);
+    assert.deepEqual(res.outputs.m.data.series[0].timestamps_ms.map(Number), [0,1]);
+  }
+});
+
+test('temporal_split: shuffle with gap is rejected as ambiguous', async () => {
+  const ds = seriesSet([mkSeries('a', [0,1,2,3,4,5], [0,1,2,3,4,5])]);
+  const r = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.7, gap: 1, shuffle: true }, position: null },
+  ], [edge('e1','in','series','sp','data')]), { raw0: ds }, { backend: 'inline' });
+  assert.equal(r.status, 'error');
+  assert.match(String(r.errors[0].code), /TEMPORAL_SPLIT_INVALID/);
+});

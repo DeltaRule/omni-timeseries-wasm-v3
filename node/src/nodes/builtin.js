@@ -2653,11 +2653,14 @@ function encodePortSegment(value) {
   // It also throws URIError on lone surrogates; reject them explicitly with a clean error.
   const s = String(value);
   if (hasLoneSurrogate(s)) {
-    const err = new Error(`invalid dynamic port segment: lone surrogate`);
-    err.code = 'INVALID_INPUT';
-    throw err;
+    throw new WorkflowError(ERROR_CODES.INPUT_PARSE_ERROR, `invalid dynamic port segment: lone surrogate`);
   }
-  return encodeURIComponent(s).replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+  try {
+    return encodeURIComponent(s).replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+  } catch (e) {
+    if (e instanceof WorkflowError) throw e;
+    throw new WorkflowError(ERROR_CODES.INPUT_PARSE_ERROR, `invalid dynamic port segment: ${e?.message || String(e)}`);
+  }
 }
 
 function isValidEncodedPortSegment(segment) {
@@ -2811,6 +2814,15 @@ function splitColumnsNode(context) {
     }
     if (sharedColumns.length > 2000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'sharedColumns exceeds maximum of 2000', { count: sharedColumns.length });
     uniqueStrings(sharedColumns, context, ERROR_DUPLICATE_COLUMN, 'shared column');
+    // Validate explicitly requested shared columns exist (except synthesized 'time').
+    if (sharedRaw !== null && sharedRaw !== undefined) {
+      for (const name of sharedColumns) {
+        if (name === 'time') continue;
+        if (!byName.has(name)) {
+          throw nodeFailCode(context, ERROR_COLUMN_MISSING, `shared column "${name}" not found`, { column: name, available: names });
+        }
+      }
+    }
 
     let selected = valueColumns;
     const sharedSet = new Set(sharedColumns);
@@ -2860,7 +2872,7 @@ function splitColumnsNode(context) {
       if (tableSplitRole) meta.labels.splitRole = tableSplitRole;
       const seriesItem = {
         metadata: meta,
-        timestamps_ms: timestamps,
+        timestamps_ms: timestamps.slice(),
         values: vals,
         ...(Object.keys(df).length ? { date_features: df } : {}),
       };
@@ -2885,6 +2897,16 @@ function splitColumnsNode(context) {
   if (sharedColumns.length > 2000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'sharedColumns exceeds maximum of 2000', { count: sharedColumns.length });
   uniqueStrings(sharedColumns, context, ERROR_DUPLICATE_COLUMN, 'shared column');
   const available = allColumnNamesForSeries(seriesList);
+  if (sharedRaw !== null && sharedRaw !== undefined) {
+    const known = new Set(available);
+    known.add('time');
+    for (const name of sharedColumns) {
+      if (name === 'time') continue;
+      if (!known.has(name)) {
+        throw nodeFailCode(context, ERROR_COLUMN_MISSING, `shared column "${name}" not found`, { column: name, available: [...known].sort() });
+      }
+    }
+  }
   for (const s of seriesList) { const n=s?.metadata?.source_column; if (n) available.add(n); }
   let selected = valueColumns;
   if (selected.length === 0) {
@@ -3214,6 +3236,9 @@ function temporalSplitNode(context) {
   if (shuffle && (mode === 'kfold' || mode === 'rolling' || mode === 'fraction')) {
     // Deterministic shuffle is allowed only when explicitly requested; warn about leakage risk.
     warnings.push({ code: ERROR_LEAKAGE_RISK, message: 'shuffle=true on temporal split can leak future information; ensure this is intentional and deterministic.' });
+  }
+  if (shuffle && gap > 0) {
+    throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'gap is not supported when shuffle=true because the split boundary is not contiguous in time', { gap, shuffle, mode });
   }
 
   const makeOutput = (seriesOut) => {
@@ -3886,16 +3911,18 @@ function mergeNode(context) {
   if (!['outer','inner','left','right'].includes(joinType)) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported joinType "${joinType}"`, { joinType });
   }
-  const joinKeys = Array.isArray(params.joinKeys) && params.joinKeys.length ? params.joinKeys : ['time'];
-  if (!Array.isArray(joinKeys) || joinKeys.length === 0 || !joinKeys.every((k) => typeof k === 'string' && k.length > 0)) {
+  const rawJoinKeys = Array.isArray(params.joinKeys) && params.joinKeys.length ? params.joinKeys : ['time'];
+  if (!Array.isArray(rawJoinKeys) || rawJoinKeys.length === 0 || !rawJoinKeys.every((k) => typeof k === 'string' && k.length > 0)) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'joinKeys must be a non-empty array of strings', { joinKeys: params.joinKeys });
   }
   const allowedJoinKeys = new Set(['time', 'seriesKey', 'series_key', 'key']);
-  for (const k of joinKeys) {
+  for (const k of rawJoinKeys) {
     if (!allowedJoinKeys.has(k)) {
-      throw nodeFailCode(context, ERROR_MERGE_SCHEMA_MISMATCH, `unsupported join key "${k}"`, { joinKeys, allowed: [...allowedJoinKeys] });
+      throw nodeFailCode(context, ERROR_MERGE_SCHEMA_MISMATCH, `unsupported join key "${k}"`, { joinKeys: rawJoinKeys, allowed: ['time', 'seriesKey'] });
     }
   }
+  // Normalize aliases to canonical names.
+  const joinKeys = [...new Set(rawJoinKeys.map((k) => (k === 'series_key' || k === 'key') ? 'seriesKey' : k))];
   const fill = params.fill ?? 'none';
   const allowedFill = new Set(['none','ffill','bfill','linear','nearest','asof','extrapolate','resample']);
   if (!allowedFill.has(fill)) throw nodeFailCode(context, ERROR_FILL_INVALID, `unsupported fill "${fill}"`, { fill });
