@@ -530,12 +530,22 @@ function isDynamicPortActiveForParams(manifest, direction, portName, params) {
         const keyColumns = Array.isArray(params?.keyColumns) && params.keyColumns.length > 0
           ? params.keyColumns.filter((v) => typeof v === 'string')
           : ['series_id'];
+        let hasUnresolvableRaw = false;
         const ok = selected.some((k) => {
           if (typeof k !== 'string') return false;
           const canonical = canonicalizeSelectedGroupKey(k, keyColumns);
           if (canonical !== null && encodeDynamicPortSuffix(canonical) === suffix) return true;
+          if (canonical === null && !k.includes('=') && keyColumns.length > 1) {
+            // Raw value for multi-key grouping can only be resolved at runtime against actual data.
+            hasUnresolvableRaw = true;
+            return false;
+          }
           return encodeDynamicPortSuffix(k) === suffix;
         });
+        if (!ok && hasUnresolvableRaw) {
+          // Cannot prove invalid from params alone.
+          return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+        }
         if (!ok) return undefined;
         return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
       }

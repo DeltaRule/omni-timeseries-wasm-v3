@@ -3060,10 +3060,12 @@ function groupByKeyNode(context) {
     exposeKeys = sortedKeys;
   } else if (Array.isArray(selectedKeys)) {
     if (selectedKeys.length > 1000) throw nodeFailCode(context, ERROR_TOO_MANY_SERIES, `selectedKeys exceeds maximum of 1000`, { count: selectedKeys.length, max: 1000 });
+    const seenSelected = new Set();
     exposeKeys = selectedKeys.map((k) => {
       if (typeof k !== 'string') throw nodeFailCode(context, ERROR_INPUT_PARSE, 'selectedKeys entries must be strings', { key: k });
       // Accept canonical key string ("label=value|..." sorted, percent-encoded like dataset keys),
       // or a raw value. For raw values, normalize using configured keyColumns (unambiguous when one key column).
+      let normalizedKey;
       if (k.includes('=')) {
         // Accept canonical key string form ("label=value|...") or "label=value,..." (legacy).
         try {
@@ -3082,25 +3084,30 @@ function groupByKeyNode(context) {
             parsed[label] = value;
           }
           if (Object.keys(parsed).length === 0) throw new Error('empty');
-          return canonicalSeriesKey(parsed);
+          normalizedKey = canonicalSeriesKey(parsed);
         } catch {
-          return k;
+          normalizedKey = k;
         }
+      } else if (keyColumns.length === 1) {
+        normalizedKey = canonicalSeriesKey({ [keyColumns[0]]: k });
+      } else {
+        // Multiple key columns: try to match an existing group by unique raw-value suffix/label; otherwise require canonical key.
+        const matches = sortedKeys.filter((gk) => gk.split('|').some((part) => {
+          const idx = part.indexOf('=');
+          if (idx <= 0) return false;
+          const rawV = part.slice(idx + 1);
+          let decoded = rawV;
+          try { decoded = decodeURIComponent(rawV); } catch { /* keep raw */ }
+          return rawV === k || decoded === k || rawV === encodeURIComponent(k);
+        }));
+        if (matches.length === 1) normalizedKey = matches[0];
+        else throw nodeFailCode(context, ERROR_INPUT_PARSE, `selectedKeys entry "${k}" is ambiguous for keyColumns [${keyColumns.join(', ')}]; provide a canonical key like "${keyColumns.map((c)=>`${c}=...`).join('|')}"`, { key: k, keyColumns });
       }
-      if (keyColumns.length === 1) {
-        return canonicalSeriesKey({ [keyColumns[0]]: k });
+      if (seenSelected.has(normalizedKey)) {
+        throw nodeFailCode(context, ERROR_DUPLICATE_COLUMN, `duplicate selectedKey "${k}" (resolves to "${normalizedKey}")`, { key: k, normalizedKey });
       }
-      // Multiple key columns: try to match an existing group by unique raw-value suffix/label; otherwise require canonical key.
-      const matches = sortedKeys.filter((gk) => gk.split('|').some((part) => {
-        const idx = part.indexOf('=');
-        if (idx <= 0) return false;
-        const rawV = part.slice(idx + 1);
-        let decoded = rawV;
-        try { decoded = decodeURIComponent(rawV); } catch { /* keep raw */ }
-        return rawV === k || decoded === k || rawV === encodeURIComponent(k);
-      }));
-      if (matches.length === 1) return matches[0];
-      throw nodeFailCode(context, ERROR_INPUT_PARSE, `selectedKeys entry "${k}" is ambiguous for keyColumns [${keyColumns.join(', ')}]; provide a canonical key like "${keyColumns.map((c)=>`${c}=...`).join('|')}"`, { key: k, keyColumns });
+      seenSelected.add(normalizedKey);
+      return normalizedKey;
     });
   } else {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'selectedKeys must be "all" or an array of strings', { selectedKeys });
@@ -3651,10 +3658,26 @@ function fillNumericArray(values, fill, params, context, timestamps = null) {
     // asof: forward fill within tolerance (ms when timestamps provided)
     const tol = params.asofToleranceMs === null || params.asofToleranceMs === undefined ? null : Number(params.asofToleranceMs);
     let last = undefined; let lastIdx = -999999;
+    const asofDist = (i, j) => {
+      if (!timestamps) return i - j;
+      const ti = timestamps[i];
+      const tj = timestamps[j];
+      if (typeof ti === 'bigint' || typeof tj === 'bigint') {
+        const bi = typeof ti === 'bigint' ? ti : BigInt(Math.trunc(Number(ti)));
+        const bj = typeof tj === 'bigint' ? tj : BigInt(Math.trunc(Number(tj)));
+        const d = bi >= bj ? (bi - bj) : (bj - bi);
+        if (tol === null) return 0;
+        // Compare bigint distance to numeric tolerance without float precision loss.
+        if (!Number.isFinite(tol)) return Number.POSITIVE_INFINITY;
+        if (Number.isInteger(tol)) return d <= BigInt(Math.trunc(tol)) ? 0 : Number.POSITIVE_INFINITY;
+        return Number(d) <= tol ? 0 : Number.POSITIVE_INFINITY;
+      }
+      return Math.abs(Number(ti) - Number(tj));
+    };
     for (let i=0;i<out.length;i++) {
       if (isNum(out[i])) { last = out[i]; lastIdx = i; continue; }
       if ((out[i] === null || out[i] === undefined) && last !== undefined) {
-        const dist = timestamps ? Math.abs(tsNum(i) - tsNum(lastIdx)) : (i - lastIdx);
+        const dist = asofDist(i, lastIdx);
         if (tol === null || dist <= tol) { out[i]=last; report.filled++; }
       }
     }
@@ -3911,8 +3934,13 @@ function mergeNode(context) {
   if (!['outer','inner','left','right'].includes(joinType)) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported joinType "${joinType}"`, { joinType });
   }
+  if (params.joinKeys !== undefined && params.joinKeys !== null) {
+    if (!Array.isArray(params.joinKeys) || params.joinKeys.length === 0) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, 'joinKeys must be a non-empty array of strings', { joinKeys: params.joinKeys });
+    }
+  }
   const rawJoinKeys = Array.isArray(params.joinKeys) && params.joinKeys.length ? params.joinKeys : ['time'];
-  if (!Array.isArray(rawJoinKeys) || rawJoinKeys.length === 0 || !rawJoinKeys.every((k) => typeof k === 'string' && k.length > 0)) {
+  if (!rawJoinKeys.every((k) => typeof k === 'string' && k.length > 0)) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'joinKeys must be a non-empty array of strings', { joinKeys: params.joinKeys });
   }
   const allowedJoinKeys = new Set(['time', 'seriesKey', 'series_key', 'key']);
@@ -4075,7 +4103,23 @@ function mergeNode(context) {
         outSeries.push(propagateSplitRole(s, copy));
       }
     }
-    return { data: cloneSeriesSetForOutput(inputs[0].value, outSeries) };
+    const concatReport = outSeries.map((s) => {
+      const per = {};
+      const vals = Array.isArray(s?.values) ? s.values : [];
+      let nulls = 0;
+      for (const v of vals) if (v === null || v === undefined) nulls++;
+      per[s?.metadata?.source_column || 'value'] = { filled: 0, nulls };
+      const df = (s?.date_features && typeof s.date_features === 'object') ? s.date_features : {};
+      for (const [name, arr] of Object.entries(df)) {
+        let dn = 0;
+        if (Array.isArray(arr)) for (const v of arr) if (v === null || v === undefined) dn++;
+        per[name] = { filled: 0, nulls: dn };
+      }
+      return per;
+    });
+    const concatResult = cloneSeriesSetForOutput(inputs[0].value, outSeries);
+    concatResult.merge_report = { fill: concatReport };
+    return { data: concatResult };
   }
 
   // JOIN mode

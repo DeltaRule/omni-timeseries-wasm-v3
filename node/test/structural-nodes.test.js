@@ -1724,3 +1724,28 @@ test('temporal_split: shuffle with gap is rejected as ambiguous', async () => {
   assert.equal(r.status, 'error');
   assert.match(String(r.errors[0].code), /TEMPORAL_SPLIT_INVALID/);
 });
+
+test('merge: explicit empty joinKeys array is rejected', async () => {
+  const a = seriesSet([mkSeries('s1', [0,1], [1,2])]);
+  const b = seriesSet([mkSeries('s1', [0,1], [10,20])]);
+  const r = await runWorkflow(workflow([
+    { id: 'ia', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'ib', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinKeys: [] }, position: null },
+  ], [edge('e1','ia','series','m','in_0'), edge('e2','ib','series','m','in_1')]), { raw0: a, raw1: b }, { backend: 'inline' });
+  assert.equal(r.status, 'error');
+  assert.match(String(r.errors[0].code), /INPUT_PARSE_ERROR/);
+});
+
+test('group_by_key: duplicate selectedKeys are rejected', async () => {
+  const ds = seriesSet([
+    mkSeries([['region', 'US']], [0,1], [1,2], { labels: { region: 'US' } }),
+    mkSeries([['region', 'EU']], [0,1], [3,4], { labels: { region: 'EU' } }),
+  ]);
+  const r = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'g', kind: 'transform.group_by_key', params: { keyColumns: ['region'], selectedKeys: ['US', 'US'] }, position: null },
+  ], [edge('e1','in','series','g','data')]), { raw0: ds }, { backend: 'inline' });
+  assert.equal(r.status, 'error');
+  assert.match(String(r.errors[0].code), /DUPLICATE_COLUMN|INPUT_PARSE_ERROR/);
+});
