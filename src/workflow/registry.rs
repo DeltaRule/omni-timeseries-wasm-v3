@@ -364,7 +364,7 @@ fn encode_dynamic_port_suffix(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for b in value.as_bytes() {
         let ch = *b as char;
-        let unreserved = ch.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~');
+        let unreserved = ch.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.');
         if unreserved {
             out.push(ch);
         } else {
@@ -596,7 +596,7 @@ impl NodeManifest {
                     return false;
                 };
                 let folds = params.get("folds").and_then(json_i64).unwrap_or(5);
-                idx >= 0 && idx < folds
+                folds > 0 && folds <= 200 && idx >= 0 && idx < folds
             }
             "transform.merge" if spec.prefix == "in_" => {
                 // Any valid in_<n> is acceptable; count is dynamic.

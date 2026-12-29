@@ -2785,6 +2785,7 @@ function splitColumnsNode(context) {
     }
     const table = raw;
     const cols = table.columns;
+    if (!Array.isArray(cols) || cols.length > 10000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'too many columns (max 10000)', { count: Array.isArray(cols)?cols.length:0 });
     const seenNames = new Set();
     for (let i = 0; i < cols.length; i++) {
       const c = cols[i];
@@ -2804,6 +2805,7 @@ function splitColumnsNode(context) {
     }
     const declaredRowCount = table.row_count;
     const n = declaredRowCount ?? (cols[0]?.values?.length ?? 0);
+    if (n > 1000000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'too many rows (max 1000000)', { row_count: n });
     if (declaredRowCount !== undefined && declaredRowCount !== null) {
       if (!Number.isInteger(declaredRowCount) || declaredRowCount < 0) {
         throw nodeFailCode(context, ERROR_INPUT_PARSE, 'Table row_count must be a non-negative integer', { row_count: declaredRowCount });
@@ -2857,12 +2859,12 @@ function splitColumnsNode(context) {
 
     const timestamps = timeCol ? (timeCol.values || []).slice() : Array.from({ length: n }, (_, i) => i);
 
-    const outputs = {};
+    const outputs = Object.create(null);
     const tableSplitRole = table?.metadata?.labels?.splitRole ?? table?.metadata?.splitRole ?? null;
     for (const col of selected) {
       const colDef = byName.get(col);
       const vals = (colDef?.values || []).slice();
-      const df = {};
+      const df = Object.create(null);
       for (const name of sharedColumns) {
         if (name === 'time' || name === col) continue;
         const c = byName.get(name);
@@ -2903,6 +2905,8 @@ function splitColumnsNode(context) {
   const input = ensureSeriesSet(raw, context);
   checkSeries(input.series || [], context, { requireOrder: false });
   const seriesList = input.series || [];
+  if (seriesList.length > 10000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'too many series (max 10000)', { count: seriesList.length });
+  for (const s of seriesList) { if ((s?.timestamps_ms || []).length > 1000000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'too many timestamps (max 1000000)', { count: (s?.timestamps_ms||[]).length }); }
   let sharedColumns;
   if (sharedRaw === null || sharedRaw === undefined) {
     sharedColumns = ['time', ...allDateFeatureNames(seriesList)];
@@ -2939,7 +2943,7 @@ function splitColumnsNode(context) {
     if (!found) throw nodeFailCode(context, ERROR_COLUMN_MISSING, `column "${col}" not found`, { column: col, available: [...available].sort() });
   }
   if (selected.length > 500) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'split_columns would produce too many outputs (max 500)', { count: selected.length });
-  const outputs = {};
+  const outputs = Object.create(null);
   const sharedSet = new Set(sharedColumns);
   sharedSet.add('time');
   for (const col of selected) {
@@ -2964,7 +2968,7 @@ function splitColumnsNode(context) {
       if (!metaBase.labels) metaBase.labels = {};
       if (s?.metadata?.labels?.splitRole && !metaBase.labels.splitRole) metaBase.labels.splitRole = s.metadata.labels.splitRole;
       const srcDf = (s?.date_features && typeof s.date_features === 'object') ? s.date_features : {};
-      const outDf = {};
+      const outDf = Object.create(null);
       for (const [name, vals] of Object.entries(srcDf)) {
         if (name === col) continue;
         if (sharedSet.has(name) || (sharedRaw === null || sharedRaw === undefined ? name.startsWith('date_') : false)) {
@@ -2983,7 +2987,7 @@ function splitColumnsNode(context) {
       if (!metaBase.labels) metaBase.labels = {};
       if (s?.metadata?.labels?.splitRole && !metaBase.labels.splitRole) metaBase.labels.splitRole = s.metadata.labels.splitRole;
       const srcDf = (s?.date_features && typeof s.date_features === 'object') ? s.date_features : {};
-      const outDf = {};
+      const outDf = Object.create(null);
       for (const [name, vals] of Object.entries(srcDf)) {
         if (name === col) continue;
         if (sharedSet.has(name) || (sharedRaw === null || sharedRaw === undefined ? name.startsWith('date_') : false)) outDf[name] = Array.isArray(vals) ? vals.slice() : vals;
@@ -3025,10 +3029,12 @@ function groupByKeyNode(context) {
   if (maxDynamicOutputs < 0 || maxDynamicOutputs > 1000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'maxDynamicOutputs must be between 0 and 1000', { maxDynamicOutputs });
 
   const seriesList = input.series || [];
+  if (seriesList.length > 10000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'too many series (max 10000)', { count: seriesList.length });
+  for (const s of seriesList) { if ((s?.timestamps_ms || []).length > 1000000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'too many timestamps (max 1000000)', { count: (s?.timestamps_ms||[]).length }); }
   const groups = new Map(); // canonicalKey -> series[]
   for (const s of seriesList) {
     // build key from keyColumns using series metadata key labels
-    const labels = {};
+    const labels = Object.create(null);
     const keyPairs = Array.isArray(s?.metadata?.key) ? s.metadata.key : [];
     for (const [k, v] of keyPairs) labels[String(k)] = String(v);
     const picked = Object.create(null);
@@ -3123,9 +3129,8 @@ function groupByKeyNode(context) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'selectedKeys must be "all" or an array of strings', { selectedKeys });
   }
 
-  const outputs = {
-    partitioned: cloneSeriesSetForOutput(input, partitionedSeries),
-  };
+  const outputs = Object.create(null);
+  outputs.partitioned = cloneSeriesSetForOutput(input, partitionedSeries);
   for (const key of exposeKeys) {
     const members = groups.get(key);
     if (!members) {
@@ -3186,7 +3191,7 @@ function sliceSeriesByMask(series, mask, role) {
   const timestamps = [];
   const values = [];
   const dfSrc = (series?.date_features && typeof series.date_features === 'object') ? series.date_features : {};
-  const dfOut = {};
+  const dfOut = Object.create(null);
   for (const k of Object.keys(dfSrc)) dfOut[k] = [];
   for (let i = 0; i < mask.length; i++) {
     if (!mask[i]) continue;
@@ -3258,6 +3263,8 @@ function temporalSplitNode(context) {
   const groupColumn = params.groupColumn ?? null;
 
   const seriesList = input.series || [];
+  if (seriesList.length > 10000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'too many series (max 10000)', { count: seriesList.length });
+  for (const s of seriesList) { if ((s?.timestamps_ms || []).length > 1000000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'too many timestamps (max 1000000)', { count: (s?.timestamps_ms||[]).length }); }
   const warnings = [];
   if (shuffle && mode === 'cutoff') {
     throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'shuffle=true is not supported with cutoff mode; use an explicit fraction/kfold/rolling shuffle or disable shuffle', { mode, shuffle });
@@ -3307,7 +3314,7 @@ function temporalSplitNode(context) {
     return { trainMask, testMask };
   };
 
-  const allOutputs = {};
+  const allOutputs = Object.create(null);
 
   const buildGlobalSplitIndex = () => {
     // reference: first series or max length
@@ -3337,7 +3344,7 @@ function temporalSplitNode(context) {
     const groupSet = new Set();
     for (const s of seriesList) {
       const df = s?.date_features && typeof s.date_features === 'object' ? s.date_features : {};
-      const arr = df[groupColumn];
+      const arr = Object.prototype.hasOwnProperty.call(df, groupColumn) ? df[groupColumn] : undefined;
       if (!Array.isArray(arr)) throw nodeFailCode(context, ERROR_COLUMN_MISSING, `groupColumn "${groupColumn}" not found`, { column: groupColumn });
       const n = (s.timestamps_ms || []).length;
       if (arr.length !== n) {
@@ -3357,8 +3364,9 @@ function temporalSplitNode(context) {
     const trainSeries = [];
     const testSeries = [];
     for (const s of seriesList) {
-      const df = s.date_features || {};
-      const arr = df[groupColumn] || [];
+      const df = s.date_features && typeof s.date_features === 'object' ? s.date_features : {};
+      const arr = Object.prototype.hasOwnProperty.call(df, groupColumn) ? df[groupColumn] : [];
+      if (!Array.isArray(arr)) throw nodeFailCode(context, ERROR_COLUMN_MISSING, `groupColumn "${groupColumn}" not found`, { column: groupColumn });
       const trainMask = arr.map((v) => trainGroups.has(String(v)));
       const testMask = arr.map((v) => testGroups.has(String(v)));
       trainSeries.push(sliceSeriesByMask(s, trainMask, 'train'));
@@ -3812,7 +3820,7 @@ function resampleSeriesSetForMerge(seriesSet, params, context, globalOriginMs = 
       }
       const newTimes = [];
       const newVals = [];
-      const newDf = {};
+      const newDf = Object.create(null);
       for (const name of Object.keys(dfSrc)) newDf[name] = [];
       for (let bi = startBucket; bi <= endBucket; bi++) {
         const t = originB + bi * freqB;
@@ -3898,7 +3906,7 @@ function resampleSeriesSetForMerge(seriesSet, params, context, globalOriginMs = 
     }
     const newTimes = [];
     const newVals = [];
-    const newDf = {};
+    const newDf = Object.create(null);
     for (const name of Object.keys(dfSrc)) newDf[name] = [];
     for (let bi = startBucket; bi <= endBucket; bi++) {
       const t = origin + bi * freqMs;
@@ -4059,6 +4067,8 @@ function mergeNode(context) {
   let inputs = collected.map((e) => {
     const value = ensureSeriesSet(e.value, context);
     checkSeries(value.series || [], context, { requireOrder: true });
+    if ((value.series || []).length > 10000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'too many series (max 10000)', { count: (value.series||[]).length });
+    for (const s of (value.series || [])) { if ((s?.timestamps_ms || []).length > 1000000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'too many timestamps (max 1000000)', { count: (s?.timestamps_ms||[]).length }); }
     return { ...e, value };
   });
   checkMergeCompatibility(inputs, params, context);
@@ -4175,12 +4185,14 @@ function mergeNode(context) {
             do {
               const disambig = [['__input', String(entry.index)], ['__dup', String(n)]];
               meta.key = [...baseKey, ...disambig];
-              const labels = { ...(meta.labels || {}) };
+              const labels = Object.create(null);
+            Object.assign(labels, meta.labels || {});
               for (const [k2, v2] of meta.key) labels[String(k2)] = String(v2);
               meta.labels = labels;
               candidate = seriesKeyOf(copy);
               if (seenKeys.has(candidate)) n++;
             } while (seenKeys.has(candidate) && n < 10000);
+            if (seenKeys.has(candidate)) throw nodeFailCode(context, ERROR_SERIES_KEY_COLLISION, 'unable to resolve series key collision', { key });
             seenKeys.set(candidate || key, 0);
             outSeries.push(propagateSplitRole(s, copy));
             continue;
@@ -4192,7 +4204,7 @@ function mergeNode(context) {
       }
     }
     const concatReport = outSeries.map((s) => {
-      const per = {};
+      const per = Object.create(null);
       const vals = Array.isArray(s?.values) ? s.values : [];
       let nulls = 0;
       for (const v of vals) if (v === null || v === undefined) nulls++;
@@ -4329,7 +4341,10 @@ function mergeNode(context) {
             let newName = `${col}__in${m.entryIndex}`;
             if (columnValues.has(newName)) {
               let n = 2;
-              while (columnValues.has(`${newName}__${n}`)) n++;
+              while (columnValues.has(`${newName}__${n}`)) {
+                n++;
+                if (n > 10000) throw nodeFailCode(context, ERROR_MERGE_SCHEMA_MISMATCH, 'too many column collisions', { column: col });
+              }
               newName = `${newName}__${n}`;
             }
             columnValues.set(newName, aligned);
@@ -4352,7 +4367,7 @@ function mergeNode(context) {
     }
 
     // Apply fill if requested (and not resample, which is handled separately as a mode hint)
-    const fillReport = {};
+    const fillReport = Object.create(null);
     if (fill !== 'none' && fill !== 'resample') {
       for (const [col, vals] of columnValues.entries()) {
         const r = fillNumericArray(vals, fill, params, context, keepTs);
@@ -4373,7 +4388,7 @@ function mergeNode(context) {
     let primaryVals = columnValues.has(primaryName) ? columnValues.get(primaryName) : (columnValues.values().next().value || keepTs.map(()=>null));
     out.values = primaryVals;
     // other columns -> date_features
-    const outDf = {};
+    const outDf = Object.create(null);
     for (const [col, vals] of columnValues.entries()) {
       if (col === primaryName) continue;
       outDf[col] = vals;
