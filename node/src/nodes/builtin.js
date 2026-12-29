@@ -2708,8 +2708,11 @@ function splitColumnsNode(context) {
       if (!byName.has(col)) throw nodeFailCode(context, ERROR_COLUMN_MISSING, `column "${col}" not found`, { column: col, available: names });
     }
 
-    // find time column
-    let timeCol = byName.get('time') || byName.get('timestamp') || byName.get('timestamps_ms') || cols.find((c) => c.type === 'Int64' && /time|date/i.test(c.name)) || null;
+    // find time column (never treat derived date_* feature columns as the timestamp source)
+    let timeCol = byName.get('time') || byName.get('timestamp') || byName.get('timestamps_ms')
+      || cols.find((c) => /^(time|timestamp|timestamps_ms|date|datetime|ts)$/i.test(c.name) && !String(c.name).startsWith('date_'))
+      || cols.find((c) => c.type === 'Int64' && /time|ts|timestamp|datetime/i.test(c.name) && !String(c.name).startsWith('date_'))
+      || null;
     const n = table.row_count ?? (cols[0]?.values?.length ?? 0);
     const timestamps = timeCol ? (timeCol.values || []).slice() : Array.from({ length: n }, (_, i) => i);
 
@@ -2875,14 +2878,22 @@ function groupByKeyNode(context) {
     for (const [k, v] of keyPairs) labels[String(k)] = String(v);
     const picked = {};
     for (const col of keyColumns) {
-      if (Object.prototype.hasOwnProperty.call(labels, col)) picked[col] = labels[col];
-      else if (col === 'series_id' && keyPairs.length === 1) {
+      if (Object.prototype.hasOwnProperty.call(labels, col)) {
+        picked[col] = labels[col];
+      } else if (col === 'series_id' && keyPairs.length === 1) {
         // common shorthand: single-label key treated as series_id
         picked[col] = String(keyPairs[0][1]);
+      } else if (keyPairs.length === 1 && !Object.prototype.hasOwnProperty.call(labels, col)) {
+        // Single-label series: allow grouping by that sole label name even if caller named it differently
+        // only when unambiguous (one key pair total). Otherwise require explicit label.
+        const only = keyPairs[0];
+        if (String(only[0]) === col) {
+          picked[col] = String(only[1]);
+        } else {
+          throw nodeFailCode(context, ERROR_COLUMN_MISSING, `key column "${col}" not found on series ${seriesKeyOf(s)}`, { column: col, series: seriesKeyOf(s), availableKeys: keyPairs.map(([k])=>String(k)) });
+        }
       } else {
-        // missing key column -> treat as literal missing group value? Better error
-        // but be tolerant: use empty string only if explicitly present; else error
-        picked[col] = labels[col] ?? '__missing__';
+        throw nodeFailCode(context, ERROR_COLUMN_MISSING, `key column "${col}" not found on series ${seriesKeyOf(s)}`, { column: col, series: seriesKeyOf(s), availableKeys: keyPairs.map(([k])=>String(k)) });
       }
     }
     const canonicalKey = canonicalSeriesKey(picked);
@@ -2905,10 +2916,28 @@ function groupByKeyNode(context) {
   } else if (Array.isArray(selectedKeys)) {
     exposeKeys = selectedKeys.map((k) => {
       if (typeof k !== 'string') throw nodeFailCode(context, ERROR_INPUT_PARSE, 'selectedKeys entries must be strings', { key: k });
-      // accept either canonical key string or raw; normalize by trying to parse as key
-      try { return canonicalSeriesKey(k.includes('=') ? k : { series_id: k }); } catch (e) {
-        return k;
+      // Accept canonical key string ("col=val" sorted form) or a raw value.
+      // For raw values, normalize using configured keyColumns (unambiguous when one key column).
+      if (k.includes('=')) {
+        try {
+          const parsed = {};
+          for (const part of k.split(',')) {
+            const idx = part.indexOf('=');
+            if (idx <= 0) throw new Error('bad');
+            parsed[part.slice(0, idx)] = part.slice(idx + 1);
+          }
+          return canonicalSeriesKey(parsed);
+        } catch {
+          return k;
+        }
       }
+      if (keyColumns.length === 1) {
+        return canonicalSeriesKey({ [keyColumns[0]]: k });
+      }
+      // Multiple key columns: try to match an existing group by unique raw-value suffix/label; otherwise require canonical key.
+      const matches = sortedKeys.filter((gk) => gk.split(',').some((part) => part.endsWith('=' + k)));
+      if (matches.length === 1) return matches[0];
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `selectedKeys entry "${k}" is ambiguous for keyColumns [${keyColumns.join(', ')}]; provide a canonical key like "${keyColumns.map((c)=>`${c}=...`).join(',')}"`, { key: k, keyColumns });
     });
   } else {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'selectedKeys must be "all" or an array of strings', { selectedKeys });
@@ -2918,16 +2947,12 @@ function groupByKeyNode(context) {
     partitioned: cloneSeriesSetForOutput(input, partitionedSeries),
   };
   for (const key of exposeKeys) {
-    const members = groups.get(key) || [];
-    // if not found by canonical form, try direct match
-    let matched = members;
-    if (matched.length === 0) {
-      for (const [gk, gv] of groups.entries()) {
-        if (gk === key || gk.endsWith('=' + key) || gk === `series_id=${key}`) { matched = gv; break; }
-      }
+    const members = groups.get(key);
+    if (!members) {
+      throw nodeFailCode(context, ERROR_COLUMN_MISSING, `selected key "${key}" not found in grouped series`, { key, availableKeys: sortedKeys, keyColumns });
     }
     const portName = `out:series:${encodeURIComponent(key)}`;
-    outputs[portName] = cloneSeriesSetForOutput(input, matched.map((s) => propagateSplitRole(s, safeClone(s))));
+    outputs[portName] = cloneSeriesSetForOutput(input, members.map((s) => propagateSplitRole(s, safeClone(s))));
   }
   return outputs;
 }
@@ -3379,6 +3404,104 @@ function fillNumericArray(values, fill, params, context, timestamps = null) {
   return { values: out, report };
 }
 
+function resampleSeriesSetForMerge(seriesSet, params, context) {
+  const freqMs = parseFrequencyMs(params.resampleFrequency);
+  if (!freqMs) {
+    throw nodeFailCode(context, ERROR_RESAMPLE_FREQUENCY_INVALID, `fill="resample" requires a valid resampleFrequency`, { resampleFrequency: params.resampleFrequency });
+  }
+  const aggregation = params.resampleAggregation || 'mean';
+  const allowedAgg = new Set(['mean','sum','min','max','count','last']);
+  if (!allowedAgg.has(aggregation)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported resampleAggregation "${aggregation}"`, { aggregation });
+  }
+  const out = cloneSeriesSet(seriesSet);
+  for (const s of (out.series || [])) {
+    const times = (s.timestamps_ms || []).map((t) => typeof t === 'bigint' ? Number(t) : Number(t));
+    const vals = (s.values || []).slice();
+    if (times.length === 0) continue;
+    let minT = Infinity;
+    let maxT = -Infinity;
+    for (const t of times) {
+      if (!Number.isFinite(t)) continue;
+      if (t < minT) minT = t;
+      if (t > maxT) maxT = t;
+    }
+    if (!Number.isFinite(minT) || !Number.isFinite(maxT)) continue;
+    const bucketCount = Math.floor((maxT - minT) / freqMs) + 1;
+    if (bucketCount > 200000) {
+      throw nodeFailCode(context, ERROR_RESAMPLE_FREQUENCY_INVALID, `resample would create ${bucketCount} buckets; choose a coarser frequency or narrower range`, { frequency: params.resampleFrequency, bucketCount });
+    }
+    const buckets = new Map();
+    const dfSrc = (s.date_features && typeof s.date_features === 'object') ? s.date_features : {};
+    const dfBuckets = new Map();
+    for (const name of Object.keys(dfSrc)) dfBuckets.set(name, new Map());
+    for (let i = 0; i < times.length; i++) {
+      const t = times[i];
+      if (!Number.isFinite(t)) continue;
+      const b = Math.floor((t - minT) / freqMs) * freqMs + minT;
+      if (!buckets.has(b)) buckets.set(b, []);
+      buckets.get(b).push(vals[i]);
+      for (const name of Object.keys(dfSrc)) {
+        const arr = Array.isArray(dfSrc[name]) ? dfSrc[name] : [];
+        const m = dfBuckets.get(name);
+        if (!m.has(b)) m.set(b, []);
+        m.get(b).push(arr[i]);
+      }
+    }
+    const newTimes = [];
+    const newVals = [];
+    const newDf = {};
+    for (const name of Object.keys(dfSrc)) newDf[name] = [];
+    for (let bi = 0, t = minT; bi < bucketCount; bi++, t = minT + bi * freqMs) {
+      newTimes.push(t);
+      const arr = buckets.get(t) || [];
+      const nums = arr.filter((v) => typeof v === 'number' && Number.isFinite(v));
+      let outVal = null;
+      if (arr.length === 0) {
+        outVal = null;
+      } else {
+        switch (aggregation) {
+          case 'sum': outVal = nums.length ? nums.reduce((a,b)=>a+b,0) : null; break;
+          case 'min': outVal = nums.length ? Math.min(...nums) : null; break;
+          case 'max': outVal = nums.length ? Math.max(...nums) : null; break;
+          case 'count': outVal = arr.length; break;
+          case 'last': {
+            let last = null;
+            for (let j = arr.length - 1; j >= 0; j--) { if (arr[j] !== null && arr[j] !== undefined) { last = arr[j]; break; } }
+            outVal = last;
+            break;
+          }
+          case 'mean':
+          default:
+            outVal = nums.length ? nums.reduce((a,b)=>a+b,0) / nums.length : null;
+            break;
+        }
+      }
+      newVals.push(outVal);
+      for (const name of Object.keys(dfSrc)) {
+        const darr = (dfBuckets.get(name)?.get(t)) || [];
+        const dnums = darr.filter((v) => typeof v === 'number' && Number.isFinite(v));
+        let dv = null;
+        if (darr.length === 0) dv = null;
+        else if (aggregation === 'count') dv = darr.length;
+        else if (aggregation === 'last') { for (let j=darr.length-1;j>=0;j--) { if (darr[j]!==null && darr[j]!==undefined) { dv=darr[j]; break; } } }
+        else if (aggregation === 'sum') dv = dnums.length ? dnums.reduce((a,b)=>a+b,0) : null;
+        else if (aggregation === 'min') dv = dnums.length ? Math.min(...dnums) : null;
+        else if (aggregation === 'max') dv = dnums.length ? Math.max(...dnums) : null;
+        else dv = dnums.length ? dnums.reduce((a,b)=>a+b,0) / dnums.length : (darr.find((v)=>v!==null&&v!==undefined) ?? null);
+        newDf[name].push(dv);
+      }
+    }
+    s.timestamps_ms = newTimes;
+    s.values = newVals;
+    if (Object.keys(newDf).length > 0) s.date_features = newDf;
+    if (s.metadata && typeof s.metadata === 'object') {
+      s.metadata = { ...s.metadata, frequency: params.resampleFrequency ?? s.metadata.frequency ?? null };
+    }
+  }
+  return out;
+}
+
 function mergeNode(context) {
   const params = context.params || {};
   const mode = params.mode ?? 'join';
@@ -3398,17 +3521,58 @@ function mergeNode(context) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'merge requires at least 2 inputs (in_0..in_N)', { inputCount: collected.length });
   }
   // normalize to series sets
-  const inputs = collected.map((e) => ({ ...e, value: ensureSeriesSet(e.value, context) }));
+  let inputs = collected.map((e) => ({ ...e, value: ensureSeriesSet(e.value, context) }));
   checkMergeCompatibility(inputs, params, context);
+  const wantsResample = fill === 'resample' || (params.resampleFrequency !== null && params.resampleFrequency !== undefined);
+  if (wantsResample) {
+    // Resample is an explicit alignment/conversion step: resample each input before join/concat.
+    inputs = inputs.map((e) => ({ ...e, value: resampleSeriesSetForMerge(e.value, params, context) }));
+  }
 
   if (mode === 'concat') {
-    // Concatenate series lists. Schema compatibility: require same "shape" of value column naming?
-    // We'll be permissive but safe: allow union; series key collisions handled by policy.
+    // Concatenate series lists. Schema compatibility: require same column shape or explicit columnUnion.
+    const columnUnion = params.columnUnion === true;
+    const schemaSig = (s) => {
+      const valueName = s?.metadata?.source_column || 'value';
+      const df = (s?.date_features && typeof s.date_features === 'object') ? Object.keys(s.date_features).sort() : [];
+      return JSON.stringify({ valueName, dateFeatures: df });
+    };
+    const sigs = [];
+    for (const entry of inputs) {
+      for (const s of (entry.value.series || [])) sigs.push(schemaSig(s));
+    }
+    const uniqueSigs = [...new Set(sigs)];
+    if (uniqueSigs.length > 1 && !columnUnion) {
+      throw nodeFailCode(context, ERROR_MERGE_SCHEMA_MISMATCH, 'concat inputs have incompatible schemas; set columnUnion=true to union columns explicitly', { schemas: uniqueSigs });
+    }
+
+    // If unioning, compute union of date_feature columns and normalize.
+    let unionDfCols = [];
+    if (columnUnion) {
+      const set = new Set();
+      for (const entry of inputs) {
+        for (const s of (entry.value.series || [])) {
+          const df = (s?.date_features && typeof s.date_features === 'object') ? s.date_features : {};
+          for (const k of Object.keys(df)) set.add(k);
+        }
+      }
+      unionDfCols = [...set].sort();
+    }
+
     const outSeries = [];
     const seenKeys = new Map(); // canonicalKey -> count
     for (const entry of inputs) {
       for (const s of (entry.value.series || [])) {
-        const key = seriesKeyOf(s) || 'series=0';
+        let copy = safeClone(s);
+        if (columnUnion && unionDfCols.length > 0) {
+          const df = (copy.date_features && typeof copy.date_features === 'object') ? { ...copy.date_features } : {};
+          const n = Array.isArray(copy.timestamps_ms) ? copy.timestamps_ms.length : (Array.isArray(copy.values) ? copy.values.length : 0);
+          for (const col of unionDfCols) {
+            if (!Object.prototype.hasOwnProperty.call(df, col)) df[col] = Array.from({ length: n }, () => null);
+          }
+          copy.date_features = df;
+        }
+        const key = seriesKeyOf(copy) || 'series=0';
         if (seenKeys.has(key)) {
           if (seriesKeyCollisionPolicy === 'error') {
             throw nodeFailCode(context, ERROR_SERIES_KEY_COLLISION, `series key collision on "${key}"`, { key });
@@ -3416,7 +3580,6 @@ function mergeNode(context) {
             // rename with stable suffix based on input index
             const n = (seenKeys.get(key) || 0) + 1;
             seenKeys.set(key, n);
-            const copy = safeClone(s);
             const meta = copy.metadata || (copy.metadata = {});
             const labels = { ...(meta.labels || {}) };
             // append deterministic disambiguator to key
@@ -3429,7 +3592,7 @@ function mergeNode(context) {
         } else {
           seenKeys.set(key, 0);
         }
-        outSeries.push(propagateSplitRole(s, safeClone(s)));
+        outSeries.push(propagateSplitRole(s, copy));
       }
     }
     return { data: cloneSeriesSetForOutput(inputs[0].value, outSeries) };

@@ -9,8 +9,8 @@
 //!   `"{prefix}_{hash:016x}"` (lowercase hex);
 //! * the id syntax shared by node and edge ids: 1-128 ASCII bytes of
 //!   `[A-Za-z0-9_.:-]`;
-//! * port names: 1-64 ASCII bytes of `[A-Za-z0-9_.-]` (no colon, so a
-//!   `node:port` reference is unambiguous);
+//! * port names: 1-256 ASCII bytes of `[A-Za-z0-9_.:%-]` (colon and percent allowed for
+//!   deterministic dynamic port IDs such as `out:col:*` / `out:series:*`);
 //! * a [`Seed`] newtype (default 0) with `derive` for child seeds, so a
 //!   workflow's randomness is a pure function of its recorded seed and
 //!   a label path.
@@ -25,7 +25,7 @@ use super::error::WorkflowError;
 /// Longest accepted node/edge id.
 pub(crate) const MAX_ID_BYTES: usize = 128;
 /// Longest accepted port name.
-pub(crate) const MAX_PORT_NAME_BYTES: usize = 64;
+pub(crate) const MAX_PORT_NAME_BYTES: usize = 256;
 /// Default workflow seed: explicit zero, never a hidden entropy source.
 pub(crate) const DEFAULT_SEED: u64 = 0;
 /// FNV-1a 64-bit offset basis.
@@ -89,7 +89,7 @@ pub(crate) fn validate_port_name(name: &str) -> Result<(), WorkflowError> {
             name: name.to_owned(),
         });
     }
-    validate_chars(name, b"").map_err(|_| WorkflowError::InvalidPortName {
+    validate_chars(name, b":%").map_err(|_| WorkflowError::InvalidPortName {
         name: name.to_owned(),
     })
 }
@@ -238,14 +238,20 @@ mod tests {
     }
 
     #[test]
-    fn port_names_reject_colons_and_overlong_names() {
-        for ok in ["series", "forecast", "a.b-c_1"] {
+    fn port_names_allow_dynamic_ids_and_enforce_limits() {
+        for ok in [
+            "series",
+            "forecast",
+            "a.b-c_1",
+            "out:col:temp",
+            "out:series:region%3DUS",
+        ] {
             validate_port_name(ok).expect("valid");
         }
         for bad in [
             "",
-            "a:b",
             "with space",
+            "bad/port",
             &"a".repeat(MAX_PORT_NAME_BYTES + 1),
         ] {
             assert!(matches!(
@@ -253,6 +259,7 @@ mod tests {
                 Err(WorkflowError::InvalidPortName { .. })
             ));
         }
+        validate_port_name(&"a".repeat(MAX_PORT_NAME_BYTES)).expect("at the cap");
     }
 
     #[test]

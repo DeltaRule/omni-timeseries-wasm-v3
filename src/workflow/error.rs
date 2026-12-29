@@ -514,7 +514,7 @@ impl fmt::Display for WorkflowError {
             Self::InvalidId { id, reason } => write!(f, "invalid id {id:?}: {reason}"),
             Self::InvalidPortName { name } => write!(
                 f,
-                "invalid port name {name:?}: use 1-64 bytes of [A-Za-z0-9_.-]"
+                "invalid port name {name:?}: use 1-256 bytes of [A-Za-z0-9_.:%-]"
             ),
             Self::EmptyColumnName => write!(f, "column name must not be empty"),
             Self::NullBitmapLengthMismatch {

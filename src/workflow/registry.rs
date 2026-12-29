@@ -1593,6 +1593,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
                 param("resampleAggregation", ParamType::Enum(vec!["mean".into(),"sum".into(),"min".into(),"max".into(),"count".into(),"last".into()]), false, Some(JsonValue::from("mean")), "Aggregation for resample fill"),
                 param("columnCollisionPolicy", ParamType::Enum(vec!["error".into(),"coalesce".into(),"suffix".into()]), false, Some(JsonValue::from("coalesce")), "Policy for same-name value columns"),
                 param("seriesKeyCollisionPolicy", ParamType::Enum(vec!["error".into(),"rename".into()]), false, Some(JsonValue::from("error")), "Policy for series key collisions in concat mode"),
+                param("columnUnion", ParamType::Boolean, false, Some(JsonValue::Bool(false)), "Allow concat of inputs with different column schemas by unioning columns (missing values become null)"),
             ],
             WorkBudget::Unbounded,
             CancellationSupport::Unsupported { reason: "merge is a bounded in-memory operation".to_owned() },

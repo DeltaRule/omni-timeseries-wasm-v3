@@ -14,7 +14,7 @@ const MASK64 = 0xffffffffffffffffn;
 const encoder = new TextEncoder();
 
 export const MAX_ID_BYTES = 128;
-export const MAX_PORT_NAME_BYTES = 64;
+export const MAX_PORT_NAME_BYTES = 256;
 export const DEFAULT_SEED = 0;
 
 function utf8(text) {
@@ -65,8 +65,9 @@ export function validateId(id) {
 /** Validate a port name; returns null or a reason string. */
 export function validatePortName(name) {
   if (typeof name !== 'string') return 'must be a string';
-  if (utf8(name).length > MAX_PORT_NAME_BYTES) return 'longer than 64 bytes';
-  return validateChars(name, '');
+  if (utf8(name).length > MAX_PORT_NAME_BYTES) return `longer than ${MAX_PORT_NAME_BYTES} bytes`;
+  // Allow ':' for dynamic port IDs and '%' for encodeURIComponent-encoded segments.
+  return validateChars(name, ':%');
 }
 
 /** Derive a child seed from a parent seed and a label path (u64). */

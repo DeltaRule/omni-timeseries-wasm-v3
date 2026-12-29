@@ -455,3 +455,203 @@ test('merge/join determinism property: same inputs produce identical outputs acr
     assert.deepEqual(r1.outputs.m.data, r2.outputs.m.data);
   }
 });
+
+
+test('split_columns: sharedColumns defaults include time + date_* and customization works', async () => {
+  // Table path: date_ columns default-shared, custom sharedColumns respected.
+  const table = {
+    kind: 'Table',
+    row_count: 2,
+    columns: [
+      { name: 'time', type: 'Int64', values: [0, 1000] },
+      { name: 'temp', type: 'Float64', values: [10, 20] },
+      { name: 'humidity', type: 'Float64', values: [50, 60] },
+      { name: 'date_day', type: 'Int64', values: [1, 2] },
+      { name: 'date_month', type: 'Int64', values: [1, 1] },
+      { name: 'sensor', type: 'String', values: ['a', 'a'] },
+    ],
+    metadata: {},
+  };
+  // default sharedColumns (null) => time + date_* shared into every output
+  const def = await runOk(workflow([
+    { id: 'in', kind: 'input.table', params: {}, position: null },
+    { id: 'split', kind: 'transform.split_columns', params: { valueColumns: ['temp', 'humidity'] }, position: null },
+  ], [edge('e1', 'in', 'data', 'split', 'data')]), { raw0: JSON.stringify(table) });
+  const tOut = def.outputs.split['out:col:temp'];
+  const hOut = def.outputs.split['out:col:humidity'];
+  assert.deepEqual(tOut.series[0].timestamps_ms, [0, 1000]);
+  assert.deepEqual(tOut.series[0].date_features.date_day, [1, 2]);
+  assert.deepEqual(tOut.series[0].date_features.date_month, [1, 1]);
+  assert.equal(tOut.series[0].date_features.sensor, undefined, 'non-date shared col not included by default');
+  // humidity should not be duplicated as a date_feature on temp output
+  assert.equal(tOut.series[0].date_features.humidity, undefined);
+
+  // customization: share sensor explicitly, do not share date_month
+  const custom = await runOk(workflow([
+    { id: 'in', kind: 'input.table', params: {}, position: null },
+    { id: 'split', kind: 'transform.split_columns', params: { valueColumns: ['temp'], sharedColumns: ['time', 'date_day', 'sensor'] }, position: null },
+  ], [edge('e1', 'in', 'data', 'split', 'data')]), { raw0: JSON.stringify(table) });
+  const cOut = custom.outputs.split['out:col:temp'];
+  assert.deepEqual(cOut.series[0].date_features.date_day, [1, 2]);
+  assert.deepEqual(cOut.series[0].date_features.sensor, ['a', 'a']);
+  assert.equal(cOut.series[0].date_features.date_month, undefined, 'custom sharedColumns excludes date_month');
+});
+
+test('split_columns: table heuristic does not pick date_* as timestamp source', async () => {
+  const table = {
+    kind: 'Table',
+    row_count: 3,
+    columns: [
+      { name: 'date_day', type: 'Int64', values: [1, 2, 3] },
+      { name: 'ts', type: 'Int64', values: [100, 200, 300] },
+      { name: 'value', type: 'Float64', values: [10, 20, 30] },
+    ],
+    metadata: {},
+  };
+  const result = await runOk(workflow([
+    { id: 'in', kind: 'input.table', params: {}, position: null },
+    { id: 'split', kind: 'transform.split_columns', params: { valueColumns: ['value'] }, position: null },
+  ], [edge('e1', 'in', 'data', 'split', 'data')]), { raw0: JSON.stringify(table) });
+  const out = result.outputs.split['out:col:value'];
+  assert.deepEqual(out.series[0].timestamps_ms, [100, 200, 300], 'must use ts, not date_day');
+});
+
+test('split_columns + group_by_key: dynamic ports can be wired and executed through schema/engine', async () => {
+  const table = {
+    kind: 'Table',
+    row_count: 4,
+    columns: [
+      { name: 'time', type: 'Int64', values: [0, 1, 0, 1] },
+      { name: 'temp', type: 'Float64', values: [10, 20, 30, 40] },
+      { name: 'humidity', type: 'Float64', values: [1, 2, 3, 4] },
+      { name: 'date_day', type: 'Int64', values: [1, 1, 2, 2] },
+    ],
+    metadata: {},
+  };
+  // Wire split dynamic output into a real downstream node (output.table accepts Table; TimeSeriesSet is accepted by Table port compatibility).
+  const wf = workflow([
+    { id: 'in', kind: 'input.table', params: {}, position: null },
+    { id: 'split', kind: 'transform.split_columns', params: { valueColumns: ['temp', 'humidity'] }, position: null },
+    { id: 'outT', kind: 'output.table', params: {}, position: null },
+  ], [
+    edge('e1', 'in', 'data', 'split', 'data'),
+    edge('e2', 'split', 'out:col:temp', 'outT', 'table'),
+  ]);
+  const v = validateWorkflow(wf);
+  assert.equal(v.valid, true, JSON.stringify(v.errors));
+  const result = await runOk(wf, { raw0: JSON.stringify(table) });
+  // dynamic port was accepted by schema and executed end-to-end (sink ran)
+  const temp = result.outputs.split['out:col:temp'];
+  assert.ok(temp);
+  assert.deepEqual(temp.series[0].values, [10, 20, 30, 40]);
+  assert.deepEqual(temp.series[0].date_features.date_day, [1, 1, 2, 2]);
+  // humidity output also produced with preserved metadata
+  const hum = result.outputs.split['out:col:humidity'];
+  assert.deepEqual(hum.series[0].values, [1, 2, 3, 4]);
+});
+
+test('group_by_key: selectedKeys array path and non-series_id keyColumns normalization', async () => {
+  // multi-series weather-like fixture: group by region (not series_id)
+  const ds = seriesSet([
+    mkSeries([['region', 'US'], ['kind', 'temp']], [0, 1], [10, 11]),
+    mkSeries([['region', 'EU'], ['kind', 'temp']], [0, 1], [20, 21]),
+    mkSeries([['region', 'US'], ['kind', 'rain']], [0, 1], [1, 2]),
+  ]);
+  const result = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'g', kind: 'transform.group_by_key', params: { keyColumns: ['region'], selectedKeys: ['US'] }, position: null },
+  ], [edge('e1', 'in', 'series', 'g', 'data')]), { raw0: ds });
+  const usKey = 'out:series:' + encodeURIComponent('region=US');
+  assert.ok(result.outputs.g[usKey], 'US output present');
+  assert.equal(result.outputs.g[usKey].series.length, 2);
+  // EU not selected as dynamic port but partitioned contains all
+  assert.equal(result.outputs.g.partitioned.series.length, 3);
+
+  // canonical key also accepted
+  const result2 = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'g', kind: 'transform.group_by_key', params: { keyColumns: ['region'], selectedKeys: ['region=EU'] }, position: null },
+  ], [edge('e1', 'in', 'series', 'g', 'data')]), { raw0: ds });
+  const euKey = 'out:series:' + encodeURIComponent('region=EU');
+  assert.ok(result2.outputs.g[euKey]);
+  assert.equal(result2.outputs.g[euKey].series.length, 1);
+});
+
+test('group_by_key: missing selected key errors explicitly (no silent empty output)', async () => {
+  const ds = seriesSet([mkSeries([['region', 'US']], [0], [1])]);
+  const result = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'g', kind: 'transform.group_by_key', params: { keyColumns: ['region'], selectedKeys: ['EU'] }, position: null },
+  ], [edge('e1', 'in', 'series', 'g', 'data')]), { raw0: ds }, { backend: 'inline' });
+  assert.equal(result.status, 'error');
+  assert.equal(result.errors[0].code, 'COLUMN_MISSING');
+});
+
+test('group_by_key: dynamic series output can be wired through schema/engine', async () => {
+  const ds = seriesSet([
+    mkSeries([['region', 'US']], [0, 1], [10, 11]),
+    mkSeries([['region', 'EU']], [0, 1], [20, 21]),
+  ]);
+  const wf = workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'g', kind: 'transform.group_by_key', params: { keyColumns: ['region'], selectedKeys: ['US'] }, position: null },
+    { id: 'out', kind: 'output.table', params: {}, position: null },
+  ], [
+    edge('e1', 'in', 'series', 'g', 'data'),
+    edge('e2', 'g', 'out:series:' + encodeURIComponent('region=US'), 'out', 'table'),
+  ]);
+  const v = validateWorkflow(wf);
+  assert.equal(v.valid, true, JSON.stringify(v.errors));
+  const result = await runOk(wf, { raw0: ds });
+  assert.equal(result.outputs.g['out:series:' + encodeURIComponent('region=US')].series.length, 1);
+});
+
+test('merge: resample fill aligns mismatched frequencies and aggregates', async () => {
+  // Two series with different step sizes; explicit resample resolves frequency mismatch.
+  const left = seriesSet([mkSeries('a', [0, 1000, 2000, 3000], [1, 2, 3, 4], { source_column: 'v', frequency: '1000ms', timezone: 'UTC', unit: 'u' })]);
+  const right = seriesSet([mkSeries('a', [0, 2000], [10, 30], { source_column: 'w', frequency: '2000ms', timezone: 'UTC', unit: 'u' })]);
+  const result = await runOk(workflow([
+    { id: 'l', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'r', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'outer', fill: 'resample', resampleFrequency: 2000, resampleAggregation: 'mean', columnCollisionPolicy: 'suffix' }, position: null },
+  ], [edge('e1','l','series','m','in_0'), edge('e2','r','series','m','in_1')]), { l: left, r: right });
+  const out = result.outputs.m.data.series[0];
+  // resampled to 2000ms buckets: 0->mean(1,2)=1.5, 2000->mean(3,4)=3.5
+  assert.deepEqual(out.timestamps_ms, [0, 2000]);
+  assert.deepEqual(out.values, [1.5, 3.5]);
+  // right side resampled: 0->10, 2000->30
+  assert.deepEqual(out.date_features.w, [10, 30]);
+});
+
+test('merge: concat rejects incompatible schemas unless columnUnion is true', async () => {
+  const a = seriesSet([mkSeries([['series_id','A']], [0],[1], { source_column: 'temp' })]);
+  // different source_column name => incompatible schema
+  const b = seriesSet([mkSeries([['series_id','B']], [0],[2], { source_column: 'humidity' })]);
+
+  const err = await runWorkflow(workflow([
+    { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'b', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'concat' }, position: null },
+  ], [edge('e1','a','series','m','in_0'), edge('e2','b','series','m','in_1')]), { a: a, b: b }, { backend: 'inline' });
+  assert.equal(err.status, 'error');
+  assert.equal(err.errors[0].code, 'MERGE_SCHEMA_MISMATCH');
+
+  const ok = await runOk(workflow([
+    { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'b', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'concat', columnUnion: true }, position: null },
+  ], [edge('e1','a','series','m','in_0'), edge('e2','b','series','m','in_1')]), { a: a, b: b });
+  assert.equal(ok.outputs.m.data.series.length, 2);
+});
+
+test('merge: frequency mismatch is a hard error without explicit resample', async () => {
+  const left = seriesSet([mkSeries('a', [0, 1000], [1,2], { frequency: '1000ms' })]);
+  const right = seriesSet([mkSeries('a', [0, 2000], [1,2], { frequency: '2000ms' })]);
+  const err = await runWorkflow(workflow([
+    { id: 'l', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'r', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'outer' }, position: null },
+  ], [edge('e1','l','series','m','in_0'), edge('e2','r','series','m','in_1')]), { l: left, r: right }, { backend: 'inline' });
+  assert.equal(err.status, 'error');
+  assert.equal(err.errors[0].code, 'FREQUENCY_MISMATCH');
+});

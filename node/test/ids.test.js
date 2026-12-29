@@ -15,8 +15,11 @@ test('id and port syntax matches the shared contract', () => {
   assert.match(validateId(''), /empty/);
   assert.match(validateId('a'.repeat(MAX_ID_BYTES + 1)), /128/);
   assert.equal(validatePortName('series.value-1'), null);
-  assert.match(validatePortName('series:value'), /outside/);
-  assert.match(validatePortName('p'.repeat(65)), /64/);
+  // Dynamic port IDs use ':' and encodeURIComponent may emit '%XX'.
+  assert.equal(validatePortName('out:col:temp'), null);
+  assert.equal(validatePortName('out:series:region%3DUS'), null);
+  assert.match(validatePortName('bad port'), /outside/);
+  assert.match(validatePortName('p'.repeat(257)), /256/);
 });
 
 test('seed derivation is deterministic and path-sensitive', () => {
