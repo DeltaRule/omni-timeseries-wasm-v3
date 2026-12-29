@@ -184,7 +184,7 @@ function isDynamicPortAllowed(
         if (!ok) return undefined;
         return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
       }
-      return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
+      return undefined;
     }
 
     if (manifest.name === "transform.temporal_split" && spec.prefix === "fold_") {
@@ -196,7 +196,7 @@ function isDynamicPortAllowed(
       const idx = Number(m[1]);
       const foldsRaw = params?.folds;
       const folds = typeof foldsRaw === "number" && Number.isInteger(foldsRaw) ? foldsRaw : 5;
-      if (idx < 0 || idx >= folds) return undefined;
+      if (!Number.isFinite(folds) || folds <= 0 || folds > 200 || idx < 0 || idx >= folds) return undefined;
       return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
     }
 

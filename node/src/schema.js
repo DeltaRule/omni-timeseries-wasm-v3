@@ -526,6 +526,7 @@ function canonicalizeSelectedGroupKey(entry, keyColumns) {
 }
 
 function isDynamicPortActiveForParams(manifest, direction, portName, params) {
+  if (new TextEncoder().encode(String(portName)).length > 256) return undefined;
   const specs = direction === 'input' ? manifest.dynamicInputs : manifest.dynamicOutputs;
   if (!Array.isArray(specs) || specs.length === 0) return undefined;
   for (const spec of specs) {
@@ -574,7 +575,7 @@ function isDynamicPortActiveForParams(manifest, direction, portName, params) {
         if (!ok) return undefined;
         return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
       }
-      return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+      return undefined;
     }
 
     if (manifest.name === 'transform.temporal_split' && spec.prefix === 'fold_') {
@@ -585,7 +586,7 @@ function isDynamicPortActiveForParams(manifest, direction, portName, params) {
       const idx = Number(m[1]);
       const foldsRaw = params?.folds;
       const folds = typeof foldsRaw === 'number' && Number.isInteger(foldsRaw) ? foldsRaw : (typeof foldsRaw === 'bigint' ? Number(foldsRaw) : 5);
-      if (!Number.isFinite(folds) || idx < 0 || idx >= folds) return undefined;
+      if (!Number.isFinite(folds) || folds <= 0 || folds > 200 || idx < 0 || idx >= folds) return undefined;
       return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
     }
 

@@ -1897,8 +1897,8 @@ function rankMutualInfo(xs, ys) {
   const n = pairs.length;
   if (n < 4) return 0;
   const bins = Math.max(2, Math.floor(Math.sqrt(n)));
-  const minx=Math.min(...pairs.map(p=>p[0])), maxx=Math.max(...pairs.map(p=>p[0]));
-  const miny=Math.min(...pairs.map(p=>p[1])), maxy=Math.max(...pairs.map(p=>p[1]));
+  const minx=pairs.map(p=>p[0]).reduce((a,b)=>a<b?a:b,pairs[0][0]), maxx=pairs.map(p=>p[0]).reduce((a,b)=>a>b?a:b,pairs[0][0]);
+  const miny=pairs.map(p=>p[1]).reduce((a,b)=>a<b?a:b,pairs[0][1]), maxy=pairs.map(p=>p[1]).reduce((a,b)=>a>b?a:b,pairs[0][1]);
   const bx = (v)=> maxx===minx?0:Math.min(bins-1, Math.floor((v-minx)/(maxx-minx)*bins));
   const by = (v)=> maxy===miny?0:Math.min(bins-1, Math.floor((v-miny)/(maxy-miny)*bins));
   const joint = new Map(), mx = new Map(), my = new Map();
@@ -2837,10 +2837,17 @@ function splitColumnsNode(context) {
       }
     }
 
+    // find time column (never treat derived date_* feature columns as the timestamp source)
+    let timeCol = byName.get('time') || byName.get('timestamp') || byName.get('timestamps_ms')
+      || cols.find((c) => /^(time|timestamp|timestamps_ms|date|datetime|ts)$/i.test(c.name) && !String(c.name).startsWith('date_'))
+      || cols.find((c) => c.type === 'Int64' && /time|ts|timestamp|datetime/i.test(c.name) && !String(c.name).startsWith('date_'))
+      || null;
+    const timeColName = timeCol ? timeCol.name : null;
+
     let selected = valueColumns;
     const sharedSet = new Set(sharedColumns);
     if (selected.length === 0) {
-      selected = names.filter((n) => !sharedSet.has(n) && n !== 'time');
+      selected = names.filter((nm) => !sharedSet.has(nm) && nm !== 'time' && nm !== timeColName);
     }
     uniqueStrings(selected, context, ERROR_DUPLICATE_COLUMN, 'valueColumn');
     for (const col of selected) {
@@ -2848,11 +2855,6 @@ function splitColumnsNode(context) {
     }
     if (selected.length > 500) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'split_columns would produce too many outputs (max 500)', { count: selected.length });
 
-    // find time column (never treat derived date_* feature columns as the timestamp source)
-    let timeCol = byName.get('time') || byName.get('timestamp') || byName.get('timestamps_ms')
-      || cols.find((c) => /^(time|timestamp|timestamps_ms|date|datetime|ts)$/i.test(c.name) && !String(c.name).startsWith('date_'))
-      || cols.find((c) => c.type === 'Int64' && /time|ts|timestamp|datetime/i.test(c.name) && !String(c.name).startsWith('date_'))
-      || null;
     const timestamps = timeCol ? (timeCol.values || []).slice() : Array.from({ length: n }, (_, i) => i);
 
     const outputs = {};
@@ -3029,7 +3031,7 @@ function groupByKeyNode(context) {
     const labels = {};
     const keyPairs = Array.isArray(s?.metadata?.key) ? s.metadata.key : [];
     for (const [k, v] of keyPairs) labels[String(k)] = String(v);
-    const picked = {};
+    const picked = Object.create(null);
     for (const col of keyColumns) {
       if (Object.prototype.hasOwnProperty.call(labels, col)) {
         picked[col] = labels[col];
@@ -3062,8 +3064,8 @@ function groupByKeyNode(context) {
 
   let exposeKeys;
   if (selectedKeys === 'all') {
-    if (sortedKeys.length > maxDynamicOutputs) {
-      throw nodeFailCode(context, ERROR_TOO_MANY_SERIES, `selectedKeys="all" would produce ${sortedKeys.length} outputs (max ${maxDynamicOutputs})`, { count: sortedKeys.length, maxDynamicOutputs });
+    if (sortedKeys.length > 50 || sortedKeys.length > maxDynamicOutputs) {
+      throw nodeFailCode(context, ERROR_TOO_MANY_SERIES, `selectedKeys="all" would produce ${sortedKeys.length} outputs (max ${Math.min(50, maxDynamicOutputs)})`, { count: sortedKeys.length, maxDynamicOutputs: Math.min(50, maxDynamicOutputs) });
     }
     exposeKeys = sortedKeys;
   } else if (Array.isArray(selectedKeys)) {
@@ -3078,7 +3080,7 @@ function groupByKeyNode(context) {
         // Accept canonical key string form ("label=value|...") or "label=value,..." (legacy).
         try {
           const sep = k.includes('|') ? '|' : ',';
-          const parsed = {};
+          const parsed = Object.create(null);
           for (const part of k.split(sep)) {
             if (!part) continue;
             const idx = part.indexOf('=');
@@ -3400,7 +3402,11 @@ function temporalSplitNode(context) {
         // Deterministic random assignment (seeded). Keeps output row order intact.
         // For cutoff+shuffle we use trainFraction/testHorizon to determine split size.
         const frac = (typeof trainFraction === 'number' && Number.isFinite(trainFraction) && trainFraction > 0 && trainFraction < 1) ? trainFraction : 0.8;
-        const idx = testHorizon !== null ? Math.max(0, n - testHorizon) : Math.floor(n * frac);
+        let idx = testHorizon !== null ? Math.max(0, n - testHorizon) : Math.floor(n * frac);
+        if (seriesMode === 'global' && global) {
+          if (testHorizon !== null) idx = Math.max(0, Math.min(n, (global.splitIndex ?? idx)));
+          else idx = Math.max(0, Math.min(n, (global.splitIndex ?? idx)));
+        }
         const order = shuffledIndices(n, seed + (seriesMode === 'perSeries' ? si : 0));
         const trainSet = new Set(order.slice(0, Math.max(0, Math.min(n, idx))));
         trainMask = new Array(n).fill(false);
@@ -3819,8 +3825,8 @@ function resampleSeriesSetForMerge(seriesSet, params, context, globalOriginMs = 
         else {
           switch (aggregation) {
             case 'sum': outVal = nums.length ? nums.reduce((a,b)=>a+b,0) : null; break;
-            case 'min': outVal = nums.length ? Math.min(...nums) : null; break;
-            case 'max': outVal = nums.length ? Math.max(...nums) : null; break;
+            case 'min': outVal = nums.length ? nums.reduce((a,b)=>a<b?a:b,nums[0]) : null; break;
+            case 'max': outVal = nums.length ? nums.reduce((a,b)=>a>b?a:b,nums[0]) : null; break;
             case 'count': outVal = arr.length; break;
             case 'last': { let last = null; for (let j=arr.length-1;j>=0;j--) { if (arr[j]!==null&&arr[j]!==undefined) { last=arr[j]; break; } } outVal = last; break; }
             case 'mean': default: outVal = nums.length ? nums.reduce((a,b)=>a+b,0) / nums.length : null; break;
@@ -3835,8 +3841,8 @@ function resampleSeriesSetForMerge(seriesSet, params, context, globalOriginMs = 
           else if (aggregation === 'count') dv = darr.length;
           else if (aggregation === 'last') { for (let j=darr.length-1;j>=0;j--) { if (darr[j]!==null && darr[j]!==undefined) { dv=darr[j]; break; } } }
           else if (aggregation === 'sum') dv = dnums.length ? dnums.reduce((a,b)=>a+b,0) : null;
-          else if (aggregation === 'min') dv = dnums.length ? Math.min(...dnums) : null;
-          else if (aggregation === 'max') dv = dnums.length ? Math.max(...dnums) : null;
+          else if (aggregation === 'min') dv = dnums.length ? dnums.reduce((a,b)=>a<b?a:b,dnums[0]) : null;
+          else if (aggregation === 'max') dv = dnums.length ? dnums.reduce((a,b)=>a>b?a:b,dnums[0]) : null;
           else dv = dnums.length ? dnums.reduce((a,b)=>a+b,0) / dnums.length : (darr.find((v)=>v!==null&&v!==undefined) ?? null);
           newDf[name].push(dv);
         }
@@ -3906,8 +3912,8 @@ function resampleSeriesSetForMerge(seriesSet, params, context, globalOriginMs = 
       } else {
         switch (aggregation) {
           case 'sum': outVal = nums.length ? nums.reduce((a,b)=>a+b,0) : null; break;
-          case 'min': outVal = nums.length ? Math.min(...nums) : null; break;
-          case 'max': outVal = nums.length ? Math.max(...nums) : null; break;
+          case 'min': outVal = nums.length ? nums.reduce((a,b)=>a<b?a:b,nums[0]) : null; break;
+          case 'max': outVal = nums.length ? nums.reduce((a,b)=>a>b?a:b,nums[0]) : null; break;
           case 'count': outVal = arr.length; break;
           case 'last': {
             let last = null;
@@ -3930,8 +3936,8 @@ function resampleSeriesSetForMerge(seriesSet, params, context, globalOriginMs = 
         else if (aggregation === 'count') dv = darr.length;
         else if (aggregation === 'last') { for (let j=darr.length-1;j>=0;j--) { if (darr[j]!==null && darr[j]!==undefined) { dv=darr[j]; break; } } }
         else if (aggregation === 'sum') dv = dnums.length ? dnums.reduce((a,b)=>a+b,0) : null;
-        else if (aggregation === 'min') dv = dnums.length ? Math.min(...dnums) : null;
-        else if (aggregation === 'max') dv = dnums.length ? Math.max(...dnums) : null;
+        else if (aggregation === 'min') dv = dnums.length ? dnums.reduce((a,b)=>a<b?a:b,dnums[0]) : null;
+        else if (aggregation === 'max') dv = dnums.length ? dnums.reduce((a,b)=>a>b?a:b,dnums[0]) : null;
         else dv = dnums.length ? dnums.reduce((a,b)=>a+b,0) / dnums.length : (darr.find((v)=>v!==null&&v!==undefined) ?? null);
         newDf[name].push(dv);
       }
@@ -4158,18 +4164,20 @@ function mergeNode(context) {
           if (seriesKeyCollisionPolicy === 'error') {
             throw nodeFailCode(context, ERROR_SERIES_KEY_COLLISION, `series key collision on "${key}"`, { key });
           } else {
-            // rename with stable suffix based on input index
-            const n = (seenKeys.get(key) || 0) + 1;
-            seenKeys.set(key, n);
             const meta = copy.metadata || (copy.metadata = {});
-            // append deterministic disambiguator to key
             const baseKey = Array.isArray(meta.key) ? meta.key : [['series', key]];
-            const disambig = [['__input', String(entry.index)], ['__dup', String(n)]];
-            meta.key = [...baseKey, ...disambig];
-            // Rebuild labels from key for consistency, preserving any extra non-key labels.
-            const labels = { ...(meta.labels || {}) };
-            for (const [k2, v2] of meta.key) labels[String(k2)] = String(v2);
-            meta.labels = labels;
+            let n = (seenKeys.get(key) || 0) + 1;
+            let candidate;
+            do {
+              const disambig = [['__input', String(entry.index)], ['__dup', String(n)]];
+              meta.key = [...baseKey, ...disambig];
+              const labels = { ...(meta.labels || {}) };
+              for (const [k2, v2] of meta.key) labels[String(k2)] = String(v2);
+              meta.labels = labels;
+              candidate = seriesKeyOf(copy);
+              if (seenKeys.has(candidate)) n++;
+            } while (seenKeys.has(candidate) && n < 10000);
+            seenKeys.set(candidate || key, 0);
             outSeries.push(propagateSplitRole(s, copy));
             continue;
           }
@@ -4241,7 +4249,7 @@ function mergeNode(context) {
     const members = byKey.get(k) || [];
     // Collect all timestamps
     const tsSet = new Map(); // ts string key -> actual ts
-    const tsKey = (t) => (typeof t === 'bigint' ? `bi:${t.toString()}` : `n:${String(t)}`);
+    const tsKey = (t) => `t:${String(t)}`;
     const addTs = (t) => { const kk=tsKey(t); if(!tsSet.has(kk)) tsSet.set(kk,t); };
     for (const m of members) for (const t of (m.series.timestamps_ms||[])) addTs(t);
 
@@ -4368,6 +4376,10 @@ function mergeNode(context) {
     if (Object.keys(outDf).length > 0) out.date_features = outDf;
     // preserve metadata
     if (!out.metadata) out.metadata = { key: [['series', k === '__all__' ? '0' : k]], unit: null, timezone: null, frequency: null, source_column: primaryName, labels: {} };
+    if (k === '__all__') {
+      out.metadata.key = [['series', '0']];
+      if (out.metadata.labels && typeof out.metadata.labels === 'object') out.metadata.labels.series = '0';
+    }
     out.metadata.source_column = primaryName;
     // propagate splitRole if all agree
     const roles = new Set(members.map((m)=>m.series?.metadata?.labels?.splitRole).filter(Boolean));
