@@ -72,17 +72,38 @@ test('split_columns: 3-column split to 3 outputs, deterministic IDs and metadata
 });
 
 test('split_columns: sharedColumns customization and metadata preservation', async () => {
-  const ds = seriesSet([
-    mkSeries([['series','temp']], [0, 1], [1, 2], { source_column: 'temp' }),
-  ]);
-  const result = await runOk(workflow([
-    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+  const table = {
+    kind: 'Table',
+    columns: [
+      { name: 'time', type: 'Int64', values: [0, 1] },
+      { name: 'temp', type: 'Float64', values: [10, 20] },
+      { name: 'date_day', type: 'Int64', values: [1, 2] },
+      { name: 'date_month', type: 'Int64', values: [1, 1] },
+      { name: 'region_code', type: 'Int64', values: [5, 6] },
+    ],
+    row_count: 2,
+  };
+  // default sharedColumns: time + date_* (calendar features), so date_* copied, region_code not
+  const def = await runOk(workflow([
+    { id: 'in', kind: 'input.table', params: {}, position: null },
     { id: 'split', kind: 'transform.split_columns', params: { valueColumns: ['temp'], includeSeriesMetadata: true }, position: null },
-  ], [edge('e1', 'in', 'series', 'split', 'data')]), { raw0: ds });
-  const out = result.outputs.split['out:col:temp'];
-  assert.ok(out);
-  assert.deepEqual(out.series[0].values, [1,2]);
-  assert.equal(out.series[0].metadata.source_column, 'temp');
+  ], [edge('e1', 'in', 'data', 'split', 'data')]), { raw0: JSON.stringify(table) });
+  const outDef = def.outputs.split['out:col:temp'];
+  assert.ok(outDef);
+  assert.deepEqual(outDef.series[0].values, [10, 20]);
+  assert.deepEqual(outDef.series[0].date_features.date_day, [1, 2]);
+  assert.deepEqual(outDef.series[0].date_features.date_month, [1, 1]);
+  assert.equal('region_code' in (outDef.series[0].date_features || {}), false);
+
+  // custom sharedColumns: only time + region_code (no date_*)
+  const custom = await runOk(workflow([
+    { id: 'in', kind: 'input.table', params: {}, position: null },
+    { id: 'split', kind: 'transform.split_columns', params: { valueColumns: ['temp'], sharedColumns: ['time', 'region_code'], includeSeriesMetadata: true }, position: null },
+  ], [edge('e1', 'in', 'data', 'split', 'data')]), { raw0: JSON.stringify(table) });
+  const outCustom = custom.outputs.split['out:col:temp'];
+  assert.deepEqual(outCustom.series[0].date_features.region_code, [5, 6]);
+  assert.equal('date_day' in (outCustom.series[0].date_features || {}), false);
+  assert.equal(outCustom.series[0].metadata.source_column, 'temp');
 });
 
 test('split_columns: COLUMN_MISSING and DUPLICATE_COLUMN errors', async () => {
@@ -553,16 +574,32 @@ test('merge: fill options ffill/bfill/linear/nearest/asof/extrapolate/none', asy
 
   const none = await runOk(base('none'), { l: left(), r: right() });
   assert.equal(none.outputs.m.data.series[0].values[1], null);
+  // fill_report is present and reports null counts when no fill applied
+  assert.ok(none.outputs.m.data.merge_report);
+  assert.ok(Array.isArray(none.outputs.m.data.merge_report.fill));
+  const noneReport = none.outputs.m.data.merge_report.fill[0];
+  assert.ok(noneReport && typeof noneReport === 'object');
+  assert.equal(noneReport.v.nulls, 2);
+  assert.equal(noneReport.v.filled, 0);
 
   const ffill = await runOk(base('ffill'), { l: left(), r: right() });
   assert.deepEqual(ffill.outputs.m.data.series[0].values, [1,1,1,4]);
+  const ffillReport = ffill.outputs.m.data.merge_report.fill[0];
+  assert.equal(ffillReport.v.filled, 2);
+  assert.equal(ffillReport.v.nulls, 0);
 
   const bfill = await runOk(base('bfill'), { l: left(), r: right() });
   assert.deepEqual(bfill.outputs.m.data.series[0].values, [1,4,4,4]);
+  const bfillReport = bfill.outputs.m.data.merge_report.fill[0];
+  assert.equal(bfillReport.v.filled, 2);
+  assert.equal(bfillReport.v.nulls, 0);
 
   const linear = await runOk(base('linear'), { l: left(), r: right() });
   assert.equal(linear.outputs.m.data.series[0].values[1], 2);
   assert.equal(linear.outputs.m.data.series[0].values[2], 3);
+  const linearReport = linear.outputs.m.data.merge_report.fill[0];
+  assert.equal(linearReport.v.filled, 2);
+  assert.equal(linearReport.v.nulls, 0);
 
   const nearest = await runOk(base('nearest'), { l: left(), r: right() });
   assert.deepEqual(nearest.outputs.m.data.series[0].values, [1,1,4,4]);
@@ -572,6 +609,9 @@ test('merge: fill options ffill/bfill/linear/nearest/asof/extrapolate/none', asy
 
   const extrap = await runOk(base('extrapolate'), { l: seriesSet([mkSeries('a',[0,1000,2000,3000],[null,1,2,null],{source_column:'v'})]), r: seriesSet([mkSeries('a',[0,1000,2000,3000],[null,null,null,null],{source_column:'w'})]) });
   assert.deepEqual(extrap.outputs.m.data.series[0].values, [0,1,2,3]);
+  const extrapReport = extrap.outputs.m.data.merge_report.fill[0];
+  assert.equal(extrapReport.v.filled, 2);
+  assert.equal(extrapReport.v.nulls, 0);
 });
 
 test('merge: hard errors for mismatched frequency/units/timezones unless explicit conversion', async () => {
