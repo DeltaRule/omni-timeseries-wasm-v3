@@ -2814,6 +2814,8 @@ function splitColumnsNode(context) {
       outSeries = matchingSeries.map((s) => {
         const metaBase = includeSeriesMetadata ? safeClone(s.metadata || {}) : { key: safeClone(s?.metadata?.key || [['series', seriesKeyOf(s) || '0']]), unit: null, timezone: null, frequency: null, source_column: col, labels: {} };
         metaBase.source_column = col;
+        if (!metaBase.labels) metaBase.labels = {};
+        if (s?.metadata?.labels?.splitRole && !metaBase.labels.splitRole) metaBase.labels.splitRole = s.metadata.labels.splitRole;
         const srcDf = (s?.date_features && typeof s.date_features === 'object') ? s.date_features : {};
         const outDf = {};
         for (const [name, vals] of Object.entries(srcDf)) {
@@ -2834,6 +2836,8 @@ function splitColumnsNode(context) {
         }
         const metaBase = includeSeriesMetadata ? safeClone(s.metadata || {}) : { key: safeClone(s?.metadata?.key || [['series', seriesKeyOf(s) || '0']]), unit: null, timezone: null, frequency: null, source_column: col, labels: {} };
         metaBase.source_column = col;
+        if (!metaBase.labels) metaBase.labels = {};
+        if (s?.metadata?.labels?.splitRole && !metaBase.labels.splitRole) metaBase.labels.splitRole = s.metadata.labels.splitRole;
         const srcDf = (s?.date_features && typeof s.date_features === 'object') ? s.date_features : {};
         const outDf = {};
         for (const [name, vals] of Object.entries(srcDf)) {
@@ -3151,8 +3155,13 @@ function temporalSplitNode(context) {
   if (mode === 'kfold' || mode === 'rolling') {
     // Produce fold_<i>_train/test. Also produce overall train/test as last fold.
     // Both modes are forward-chaining (no future leakage): train is strictly before test.
-    // rolling: expanding train window. kfold: expanding folds over K contiguous test blocks.
-    const refN = seriesList[0] ? (seriesList[0].timestamps_ms || []).length : 0;
+    // rolling: expanding train origin, fixed-size test window (testHorizon) that slides forward.
+    // kfold: K forward-chaining contiguous test blocks; train is all prior data.
+    const refN = seriesList.length > 0
+      ? (seriesMode === 'global'
+        ? (seriesList[0].timestamps_ms || []).length
+        : Math.max(0, ...seriesList.map((s) => (s.timestamps_ms || []).length)))
+      : 0;
     if (refN === 0 && seriesList.length === 0) {
       allOutputs.train = makeOutput([]);
       allOutputs.test = makeOutput([]);
@@ -3164,23 +3173,29 @@ function temporalSplitNode(context) {
       const testSeries = [];
       for (const s of seriesList) {
         const n = (s.timestamps_ms || []).length;
-        const foldSize = Math.max(1, Math.floor(n / (foldCount + 1)));
+        const basisN = seriesMode === 'global' ? refN : n;
+        const foldSize = Math.max(1, Math.floor(basisN / (foldCount + 1)));
+        const horizon = (testHorizon !== null && Number.isInteger(testHorizon) && testHorizon > 0)
+          ? testHorizon
+          : foldSize;
         let testStart, testEnd;
         if (mode === 'rolling') {
-          // expanding/rolling origin: train grows, fixed-size test window slides forward
+          // Expanding origin: train grows, fixed-size test window slides by horizon.
           testStart = foldSize * (f + 1);
-          testEnd = Math.min(n, testStart + foldSize);
+          testEnd = Math.min(basisN, testStart + horizon);
         } else {
-          // kfold (time-series): K forward-chaining folds, each test is a contiguous future block
-          // and train is only prior data (no leakage from after test block).
+          // kfold (time-series): contiguous future test block per fold; train is only prior data.
           testStart = foldSize * (f + 1);
-          testEnd = (f === foldCount - 1) ? n : Math.min(n, testStart + foldSize);
+          testEnd = (f === foldCount - 1) ? basisN : Math.min(basisN, testStart + foldSize);
         }
-        const trainEnd = Math.max(0, testStart - gap);
+        // Clamp to actual series length (perSeries/global safety).
+        const clampedTestStart = Math.max(0, Math.min(n, testStart));
+        const clampedTestEnd = Math.max(clampedTestStart, Math.min(n, testEnd));
+        const trainEnd = Math.max(0, Math.min(n, clampedTestStart - gap));
         const trainMask = new Array(n).fill(false);
         const testMask = new Array(n).fill(false);
         for (let i = 0; i < n; i++) {
-          if (i >= testStart && i < testEnd) { testMask[i] = true; continue; }
+          if (i >= clampedTestStart && i < clampedTestEnd) { testMask[i] = true; continue; }
           if (i < trainEnd) trainMask[i] = true; // only past data, never future
         }
         trainSeries.push(sliceSeriesByMask(s, trainMask, 'train'));
