@@ -21,6 +21,7 @@ import { portTypeAccepts } from './ports.js';
 import { getRegistry, getNodeManifest, effectiveParams, resolvePortSpec } from './registry.js';
 import { ERROR_CODES, WorkflowError } from './errors.js';
 import * as core from './wasm/core.js';
+import { canonicalSeriesKey as canonicalSeriesKeyText } from './dataset.js';
 
 export const SCHEMA_VERSION = 1;
 export const MAX_WORKFLOW_NODES = 10_000;
@@ -434,7 +435,152 @@ function nodeMap(workflow) {
   return map;
 }
 
-function findPort(manifest, direction, port) {
+function hasLoneSurrogate(value) {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function encodeDynamicPortSuffix(value) {
+  // Must match runtime/site encoding: encodeURIComponent then percent-encode !'()*~
+  const s = String(value);
+  if (hasLoneSurrogate(s)) return '__invalid_lone_surrogate__';
+  return encodeURIComponent(s).replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function percentEncodeLabelPart(text) {
+  let out = '';
+  const bytes = new TextEncoder().encode(String(text));
+  for (const byte of bytes) {
+    const ch = String.fromCharCode(byte);
+    if (/[A-Za-z0-9_.~-]/.test(ch)) out += ch;
+    else out += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+  return out;
+}
+
+function canonicalSeriesKeyFromLabels(labels) {
+  return Object.entries(labels)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${percentEncodeLabelPart(k)}=${percentEncodeLabelPart(v)}`)
+    .join('|');
+}
+
+function parseCanonicalSeriesKeyString(key) {
+  if (!key.includes('=')) return null;
+  const out = Object.create(null);
+  for (const part of key.split('|')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) return null;
+    const rawK = part.slice(0, idx);
+    const rawV = part.slice(idx + 1);
+    try {
+      out[decodeURIComponent(rawK)] = decodeURIComponent(rawV);
+    } catch {
+      out[rawK] = rawV;
+    }
+  }
+  return out;
+}
+
+function canonicalizeSelectedGroupKey(entry, keyColumns) {
+  const parsed = parseCanonicalSeriesKeyString(entry);
+  if (parsed) {
+    try { return canonicalSeriesKeyText(parsed); } catch { return canonicalSeriesKeyFromLabels(parsed); }
+  }
+  if (keyColumns.length === 1) {
+    try { return canonicalSeriesKeyText({ [keyColumns[0]]: entry }); } catch { return canonicalSeriesKeyFromLabels({ [keyColumns[0]]: entry }); }
+  }
+  return null;
+}
+
+function isDynamicPortActiveForParams(manifest, direction, portName, params) {
+  const specs = direction === 'input' ? manifest.dynamicInputs : manifest.dynamicOutputs;
+  if (!Array.isArray(specs) || specs.length === 0) return undefined;
+  for (const spec of specs) {
+    if (!spec || typeof spec.prefix !== 'string') continue;
+    if (!portName.startsWith(spec.prefix) || portName.length <= spec.prefix.length) continue;
+    const suffix = portName.slice(spec.prefix.length);
+
+    if (manifest.name === 'transform.split_columns' && spec.prefix === 'out:col:') {
+      const cols = Array.isArray(params?.valueColumns) ? params.valueColumns : [];
+      // Empty/unspecified selection means runtime emits all columns; cannot prove invalid from params alone.
+      if (cols.length === 0) {
+        return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+      }
+      const ok = cols.some((c) => typeof c === 'string' && encodeDynamicPortSuffix(c) === suffix);
+      if (!ok) return undefined;
+      return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+    }
+
+    if (manifest.name === 'transform.group_by_key' && spec.prefix === 'out:series:') {
+      const selected = params?.selectedKeys;
+      if (selected === 'all' || selected === undefined) {
+        return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+      }
+      if (Array.isArray(selected)) {
+        const keyColumns = Array.isArray(params?.keyColumns) && params.keyColumns.length > 0
+          ? params.keyColumns.filter((v) => typeof v === 'string')
+          : ['series_id'];
+        const ok = selected.some((k) => {
+          if (typeof k !== 'string') return false;
+          const canonical = canonicalizeSelectedGroupKey(k, keyColumns);
+          if (canonical !== null && encodeDynamicPortSuffix(canonical) === suffix) return true;
+          return encodeDynamicPortSuffix(k) === suffix;
+        });
+        if (!ok) return undefined;
+        return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+      }
+      return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+    }
+
+    if (manifest.name === 'transform.temporal_split' && spec.prefix === 'fold_') {
+      const mode = typeof params?.mode === 'string' ? params.mode : 'fraction';
+      if (mode !== 'kfold' && mode !== 'rolling') return undefined;
+      const m = /^(0|[1-9]\d*)_(train|test)$/.exec(suffix);
+      if (!m) return undefined;
+      const idx = Number(m[1]);
+      const foldsRaw = params?.folds;
+      const folds = typeof foldsRaw === 'number' && Number.isInteger(foldsRaw) ? foldsRaw : (typeof foldsRaw === 'bigint' ? Number(foldsRaw) : 5);
+      if (!Number.isFinite(folds) || idx < 0 || idx >= folds) return undefined;
+      return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+    }
+
+    if (manifest.name === 'transform.merge' && spec.prefix === 'in_') {
+      if (!/^(0|[1-9]\d*)$/.test(suffix)) return undefined;
+      return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+    }
+
+    // Generic fallback: syntactic prefix match.
+    return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+  }
+  return undefined;
+}
+
+function findPort(manifest, direction, port, params) {
+  const ports = direction === 'input' ? (manifest?.inputs ?? []) : (manifest?.outputs ?? []);
+  const found = ports.find((item) => item.name === port);
+  if (found) return found;
+  // For dynamic ports, prefer param-aware validation when params are provided.
+  if (params && typeof params === 'object') {
+    const active = isDynamicPortActiveForParams(manifest, direction, port, params);
+    if (active) return active;
+    // If it looks like a dynamic port syntactically but is not active for params, reject.
+    // But only reject when the name matches a known dynamic prefix for this manifest; otherwise fall through.
+    const dynamic = direction === 'input' ? manifest?.dynamicInputs : manifest?.dynamicOutputs;
+    if (Array.isArray(dynamic) && dynamic.some((spec) => spec && typeof spec.prefix === 'string' && port.startsWith(spec.prefix) && port.length > spec.prefix.length)) {
+      // Could be syntactically invalid OR stale. resolvePortSpec gives the syntax check.
+      return undefined;
+    }
+  }
   return resolvePortSpec(manifest, direction, port);
 }
 
@@ -454,7 +600,7 @@ function validateConnectionIn(nodes, from, to) {
   if (!fromManifest) throw new WorkflowError(ERROR_CODES.UNKNOWN_NODE_TYPE, `unknown node type ${fromNode.kind}`);
   const toManifest = getNodeManifest(toNode.kind);
   if (!toManifest) throw new WorkflowError(ERROR_CODES.UNKNOWN_NODE_TYPE, `unknown node type ${toNode.kind}`);
-  const output = findPort(fromManifest, 'output', from.port);
+  const output = findPort(fromManifest, 'output', from.port, fromNode.params ?? {});
   if (!output) {
     throw new WorkflowError(ERROR_CODES.UNKNOWN_PORT, `node ${from.node} has no output port ${from.port}`, {
       nodeId: from.node,
@@ -462,7 +608,7 @@ function validateConnectionIn(nodes, from, to) {
       direction: 'output',
     });
   }
-  const input = findPort(toManifest, 'input', to.port);
+  const input = findPort(toManifest, 'input', to.port, toNode.params ?? {});
   if (!input) {
     throw new WorkflowError(ERROR_CODES.UNKNOWN_PORT, `node ${to.node} has no input port ${to.port}`, {
       nodeId: to.node,
@@ -538,7 +684,7 @@ export function validateWorkflowGraph(workflow) {
     }
     const manifest = getNodeManifest(node.kind);
     if (!manifest) throw new WorkflowError(ERROR_CODES.UNKNOWN_NODE_TYPE, `unknown node type ${node.kind}`);
-    if (!findPort(manifest, 'output', output.port)) {
+    if (!findPort(manifest, 'output', output.port, node.params ?? {})) {
       throw new WorkflowError(ERROR_CODES.UNKNOWN_PORT, `node ${node.id} has no output port ${output.port}`, {
         nodeId: node.id,
         port: output.port,
