@@ -2606,6 +2606,28 @@ function cloneSeriesSetForOutput(input, series, extra = {}) {
   return out;
 }
 
+function mulberry32(seed) {
+  let t = (Number(seed) >>> 0);
+  return function rng() {
+    t += 0x6D2B79F5;
+    let r = Math.imul(t ^ (t >>> 15), t | 1);
+    r ^= r + Math.imul(r ^ (r >>> 7), r | 61);
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function shuffledIndices(n, seed) {
+  const arr = Array.from({ length: n }, (_, i) => i);
+  const rand = mulberry32(seed);
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
+}
+
 function normalizeColumnName(name, context) {
   if (typeof name !== 'string' || name.trim() === '') {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'column name must be a non-empty string', { column: name });
@@ -2720,6 +2742,7 @@ function splitColumnsNode(context) {
     const timestamps = timeCol ? (timeCol.values || []).slice() : Array.from({ length: n }, (_, i) => i);
 
     const outputs = {};
+    const tableSplitRole = table?.metadata?.labels?.splitRole ?? table?.metadata?.splitRole ?? null;
     for (const col of selected) {
       const colDef = byName.get(col);
       const vals = (colDef?.values || []).slice();
@@ -2738,20 +2761,24 @@ function splitColumnsNode(context) {
           }
         }
       }
-      const series = [{
-        metadata: {
-          key: [['series', col]],
-          unit: null,
-          timezone: null,
-          frequency: null,
-          source_column: col,
-          labels: {},
-        },
+      const meta = {
+        key: [['series', col]],
+        unit: null,
+        timezone: null,
+        frequency: null,
+        source_column: col,
+        labels: {},
+      };
+      if (tableSplitRole) meta.labels.splitRole = tableSplitRole;
+      const seriesItem = {
+        metadata: meta,
         timestamps_ms: timestamps,
         values: vals,
         ...(Object.keys(df).length ? { date_features: df } : {}),
-      }];
-      outputs[`out:col:${encodeURIComponent(col)}`] = { kind: 'TimeSeriesSet', series };
+      };
+      // Preserve table-level stats when present (Table path has no per-series stats).
+      if (table?.stats !== undefined && includeSeriesMetadata) seriesItem.stats = safeClone(table.stats);
+      outputs[`out:col:${encodeURIComponent(col)}`] = cloneSeriesSetForOutput(table, [seriesItem]);
     }
     return outputs;
   }
@@ -3174,11 +3201,12 @@ function temporalSplitNode(context) {
     const global = (seriesMode === 'global') ? buildGlobalSplitIndex() : null;
     const trainSeries = [];
     const testSeries = [];
-    for (const s of seriesList) {
+    for (let si = 0; si < seriesList.length; si++) {
+      const s = seriesList[si];
+      const n = (s.timestamps_ms || []).length;
       let splitTs = global ? global.splitTs : null;
       let splitIndex = global ? global.splitIndex : null;
       if (seriesMode === 'perSeries') {
-        const n = (s.timestamps_ms || []).length;
         if (mode === 'cutoff') {
           if (cutoffTime === null) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'cutoff mode requires cutoffTime', { cutoffTime: params.cutoffTime });
           splitTs = cutoffTime;
@@ -3188,14 +3216,35 @@ function temporalSplitNode(context) {
           }
           splitIndex = testHorizon !== null ? Math.max(0, n - testHorizon) : Math.floor(n * trainFraction);
         }
+      } else if (mode === 'fraction') {
+        // global splitIndex was computed against ref series length; clamp per series
+        splitIndex = testHorizon !== null ? Math.max(0, n - testHorizon) : Math.floor(n * trainFraction);
       }
-      const { trainMask, testMask } = splitOne(s, splitIndex, splitTs);
-      // gap for cutoff mode: remove gap rows from train tail (by index among train mask)
-      if (gap > 0 && splitTs !== null) {
-        // remove last gap train points
-        const trainIdx = [];
-        for (let i = 0; i < trainMask.length; i++) if (trainMask[i]) trainIdx.push(i);
-        for (let k = 0; k < gap && k < trainIdx.length; k++) trainMask[trainIdx[trainIdx.length - 1 - k]] = false;
+
+      let trainMask;
+      let testMask;
+      if (shuffle && (mode === 'fraction' || mode === 'cutoff')) {
+        // Deterministic random assignment (seeded). Keeps output row order intact.
+        // For cutoff+shuffle we use trainFraction/testHorizon to determine split size.
+        const frac = (typeof trainFraction === 'number' && Number.isFinite(trainFraction) && trainFraction > 0 && trainFraction < 1) ? trainFraction : 0.8;
+        const idx = testHorizon !== null ? Math.max(0, n - testHorizon) : Math.floor(n * frac);
+        const order = shuffledIndices(n, seed + (seriesMode === 'perSeries' ? si : 0));
+        const trainSet = new Set(order.slice(0, Math.max(0, Math.min(n, idx))));
+        trainMask = new Array(n).fill(false);
+        testMask = new Array(n).fill(false);
+        for (let i = 0; i < n; i++) {
+          if (trainSet.has(i)) trainMask[i] = true;
+          else testMask[i] = true;
+        }
+        // gap is not applied to shuffled (non-contiguous) splits.
+      } else {
+        ({ trainMask, testMask } = splitOne(s, splitIndex, splitTs));
+        // gap for cutoff mode: remove gap rows from train tail (by index among train mask)
+        if (gap > 0 && splitTs !== null) {
+          const trainIdx = [];
+          for (let i = 0; i < trainMask.length; i++) if (trainMask[i]) trainIdx.push(i);
+          for (let k = 0; k < gap && k < trainIdx.length; k++) trainMask[trainIdx[trainIdx.length - 1 - k]] = false;
+        }
       }
       trainSeries.push(sliceSeriesByMask(s, trainMask, 'train'));
       testSeries.push(sliceSeriesByMask(s, testMask, 'test'));
@@ -3224,7 +3273,8 @@ function temporalSplitNode(context) {
     for (let f = 0; f < foldCount; f++) {
       const trainSeries = [];
       const testSeries = [];
-      for (const s of seriesList) {
+      for (let si = 0; si < seriesList.length; si++) {
+        const s = seriesList[si];
         const n = (s.timestamps_ms || []).length;
         const basisN = seriesMode === 'global' ? refN : n;
         const foldSize = Math.max(1, Math.floor(basisN / (foldCount + 1)));
@@ -3247,9 +3297,23 @@ function temporalSplitNode(context) {
         const trainEnd = Math.max(0, Math.min(n, clampedTestStart - gap));
         const trainMask = new Array(n).fill(false);
         const testMask = new Array(n).fill(false);
-        for (let i = 0; i < n; i++) {
-          if (i >= clampedTestStart && i < clampedTestEnd) { testMask[i] = true; continue; }
-          if (i < trainEnd) trainMask[i] = true; // only past data, never future
+
+        if (shuffle) {
+          // Deterministic shuffled fold assignment (uses seed). Virtual positions are shuffled;
+          // masks are applied to original indices, preserving original row order in outputs.
+          const order = shuffledIndices(n, seed + (seriesMode === 'perSeries' ? si : 0));
+          const posByIndex = new Array(n);
+          for (let p = 0; p < order.length; p++) posByIndex[order[p]] = p;
+          for (let i = 0; i < n; i++) {
+            const p = posByIndex[i];
+            if (p >= clampedTestStart && p < clampedTestEnd) { testMask[i] = true; continue; }
+            if (p < trainEnd) trainMask[i] = true;
+          }
+        } else {
+          for (let i = 0; i < n; i++) {
+            if (i >= clampedTestStart && i < clampedTestEnd) { testMask[i] = true; continue; }
+            if (i < trainEnd) trainMask[i] = true; // only past data, never future
+          }
         }
         trainSeries.push(sliceSeriesByMask(s, trainMask, 'train'));
         testSeries.push(sliceSeriesByMask(s, testMask, 'test'));
@@ -3811,7 +3875,7 @@ function mergeNode(context) {
       const s = m.series;
       const valueName = s?.metadata?.source_column || 'value';
       const df = (s?.date_features && typeof s.date_features === 'object') ? s.date_features : {};
-      const colNames = [valueName, ...Object.keys(df)];
+      const colNames = [valueName, ...Object.keys(df)].filter((col, idx, arr) => arr.indexOf(col) === idx);
       for (const col of colNames) {
         const aligned = getAligned(s, col);
         if (!columnValues.has(col)) {

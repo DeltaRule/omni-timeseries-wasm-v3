@@ -411,7 +411,7 @@ export const CURATED_MANIFESTS: readonly NodeManifest[] = Object.freeze([
     "transform.split_columns",
     "Transform",
     "Split a series set into one output per selected value column, keeping shared columns.",
-    [port("data", "Table", "Input table or series set")],
+    [port("data", "TimeSeriesSet", "Input series set")],
     [],
     [
       param("valueColumns", "JSON", false, [], "Value/feature columns to emit as separate outputs"),

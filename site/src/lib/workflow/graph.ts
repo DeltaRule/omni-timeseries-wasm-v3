@@ -136,7 +136,9 @@ function isDynamicPortAllowed(
     }
 
     if (manifest.name === "transform.temporal_split" && spec.prefix === "fold_") {
-      // fold_<i>_train or fold_<i>_test
+      // fold_<i>_train or fold_<i>_test (only for kfold/rolling modes)
+      const mode = typeof params?.mode === "string" ? params.mode : "fraction";
+      if (mode !== "kfold" && mode !== "rolling") return undefined;
       const m = /^(0|[1-9]\d*)_(train|test)$/.exec(suffix);
       if (!m) return undefined;
       const idx = Number(m[1]);

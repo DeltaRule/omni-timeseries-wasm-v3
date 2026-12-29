@@ -980,3 +980,106 @@ test('fixtures/dirty-weather.csv: split_columns/merge edge case on real weather-
   assert.equal(out.timestamps_ms.length, rows.length);
   assert.equal(out.values.length, rows.length);
 });
+
+test('merge: join with >2 dynamic inputs (in_0..in_2) coalesces deterministically', async () => {
+  const a = seriesSet([mkSeries([['city','A']], [0, 1000], [1, null], { source_column: 'temp', unit: null, timezone: 'UTC' })]);
+  const b = seriesSet([mkSeries([['city','A']], [0, 1000], [null, 2], { source_column: 'temp', unit: null, timezone: 'UTC' })]);
+  const c = seriesSet([mkSeries([['city','A']], [0, 1000], [null, 3], { source_column: 'humidity', unit: null, timezone: 'UTC' })]);
+  const result = await runOk(workflow([
+    { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'b', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'c', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'outer', columnCollisionPolicy: 'coalesce' }, position: null },
+  ], [
+    edge('e1','a','series','m','in_0'),
+    edge('e2','b','series','m','in_1'),
+    edge('e3','c','series','m','in_2'),
+  ]), { a, b, c });
+  const out = result.outputs.m.data.series[0];
+  assert.deepEqual(out.timestamps_ms, [0, 1000]);
+  assert.deepEqual(out.values, [1, 2]); // temp coalesced across in_0/in_1
+  assert.deepEqual(out.date_features.humidity, [null, 3]); // from in_2
+});
+
+test('split_columns: Table-path preserves dataset metadata and splitRole/stats', async () => {
+  const table = {
+    kind: 'Table',
+    row_count: 2,
+    columns: [
+      { name: 'time', type: 'Int64', values: [0, 1000] },
+      { name: 'temp', type: 'Float64', values: [10, 20] },
+      { name: 'humidity', type: 'Float64', values: [50, 60] },
+      { name: 'date_day', type: 'Int64', values: [1, 2] },
+    ],
+    metadata: { source: 'weather', labels: { splitRole: 'train' } },
+    stats: { rows: 2 },
+  };
+  const exec = getExecutor('transform.split_columns', 1);
+  const out = await exec({
+    inputs: { data: table },
+    params: { valueColumns: ['temp', 'humidity'] },
+    node: { id: 'split', kind: 'transform.split_columns' },
+  });
+  const temp = out['out:col:temp'];
+  const hum = out['out:col:humidity'];
+  assert.ok(temp);
+  assert.ok(hum);
+  assert.equal(temp.kind, 'TimeSeriesSet');
+  assert.deepEqual(temp.dataset, { source: 'weather', labels: { splitRole: 'train' } });
+  assert.equal(temp.series[0].metadata.labels.splitRole, 'train');
+  assert.deepEqual(temp.series[0].stats, { rows: 2 });
+  assert.deepEqual(temp.series[0].values, [10, 20]);
+  assert.deepEqual(temp.series[0].date_features.date_day, [1, 2]);
+  assert.deepEqual(hum.series[0].values, [50, 60]);
+  assert.equal(hum.series[0].metadata.source_column, 'humidity');
+});
+
+test('temporal_split: shuffle uses seed deterministically (fraction)', async () => {
+  const ds = seriesSet([mkSeries('a', [0,1,2,3,4,5,6,7,8,9], [0,1,2,3,4,5,6,7,8,9])]);
+  const mk = (seed) => workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.6, shuffle: true, seed }, position: null },
+  ], [edge('e1', 'in', 'series', 'sp', 'data')]);
+  const a = await runOk(mk(42), { raw0: ds });
+  const b = await runOk(mk(42), { raw0: ds });
+  const c = await runOk(mk(7), { raw0: ds });
+  assert.deepEqual(a.outputs.sp.train.series[0].values, b.outputs.sp.train.series[0].values);
+  assert.deepEqual(a.outputs.sp.test.series[0].values, b.outputs.sp.test.series[0].values);
+  assert.notDeepEqual(a.outputs.sp.train.series[0].values, c.outputs.sp.train.series[0].values);
+  // not the contiguous prefix (shuffle actually applied)
+  assert.notDeepEqual(a.outputs.sp.train.series[0].values, [0,1,2,3,4,5]);
+  const all = [...a.outputs.sp.train.series[0].values, ...a.outputs.sp.test.series[0].values].sort((x,y)=>x-y);
+  assert.deepEqual(all, [0,1,2,3,4,5,6,7,8,9]);
+});
+
+test('merge: no false collision when source_column also appears in date_features', async () => {
+  const s = mkSeries('a', [0, 1000], [1, 2], { source_column: 'value' });
+  s.date_features = { value: [1, 2], temp: [5, 6] };
+  const left = seriesSet([s]);
+  const right = seriesSet([mkSeries('a', [0, 1000], [9, 9], { source_column: 'temp2' })]);
+  const exec = getExecutor('transform.merge', 1);
+  const result = await exec({
+    inputs: { in_0: left, in_1: right },
+    params: { mode: 'join', joinType: 'outer', columnCollisionPolicy: 'error' },
+    node: { id: 'm', kind: 'transform.merge' },
+  });
+  const out = result.data.series[0];
+  assert.deepEqual(out.values, [1, 2]);
+  assert.deepEqual(out.date_features.temp, [5, 6]);
+  assert.deepEqual(out.date_features.temp2, [9, 9]);
+});
+
+test('merge: join deterministic across repeated runs', async () => {
+  const a = seriesSet([mkSeries([['id','A']], [0,1000,2000], [1,null,3], { source_column: 'temp', unit: null, timezone: 'UTC' })]);
+  const b = seriesSet([mkSeries([['id','A']], [0,1000,2000], [null,2,null], { source_column: 'temp', unit: null, timezone: 'UTC' })]);
+  const c = seriesSet([mkSeries([['id','A']], [0,1000,2000], [5,6,7], { source_column: 'hum', unit: null, timezone: 'UTC' })]);
+  const wf = workflow([
+    { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'b', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'c', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'outer', columnCollisionPolicy: 'coalesce' }, position: null },
+  ], [edge('e1','a','series','m','in_0'), edge('e2','b','series','m','in_1'), edge('e3','c','series','m','in_2')]);
+  const r1 = await runOk(wf, { a, b, c });
+  const r2 = await runOk(wf, { a, b, c });
+  assert.deepEqual(r1.outputs.m.data, r2.outputs.m.data);
+});
