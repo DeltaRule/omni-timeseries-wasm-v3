@@ -117,6 +117,35 @@ test('split_columns: dynamic port validation (wrong prefix rejected)', async () 
   assert.match(JSON.stringify(badVal.errors), /UNKNOWN_PORT|out:other:value/);
 });
 
+test('split_columns: selection change invalidates removed ports but keeps surviving IDs (edges preserved)', async () => {
+  const wf = workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'split', kind: 'transform.split_columns', params: { valueColumns: ['a', 'b', 'c'] }, position: null },
+    { id: 'oa', kind: 'output.table', params: {}, position: null },
+    { id: 'ob', kind: 'output.table', params: {}, position: null },
+    { id: 'oc', kind: 'output.table', params: {}, position: null },
+  ], [
+    edge('e1', 'in', 'series', 'split', 'data'),
+    edge('ea', 'split', 'out:col:a', 'oa', 'table'),
+    edge('eb', 'split', 'out:col:b', 'ob', 'table'),
+    edge('ec', 'split', 'out:col:c', 'oc', 'table'),
+  ]);
+  const ok = validateWorkflow(wf);
+  assert.equal(ok.valid, true, JSON.stringify(ok.errors));
+
+  // Simulate selection change: remove "b", keep "a" and "c" (surviving IDs must remain stable).
+  wf.nodes.find((n) => n.id === 'split').params.valueColumns = ['a', 'c'];
+  const bad = validateWorkflow(wf);
+  assert.equal(bad.valid, false);
+  // Removed port becomes invalid.
+  assert.match(JSON.stringify(bad.errors), /out:col:b/);
+  // Surviving ports are still valid (no errors mentioning them).
+  assert.doesNotMatch(JSON.stringify(bad.errors), /out:col:a/);
+  assert.doesNotMatch(JSON.stringify(bad.errors), /out:col:c/);
+  // Edge object is preserved for undo (not silently deleted).
+  assert.ok(wf.edges.find((e) => e.id === 'eb'), 'removed edge should be preserved');
+});
+
 test('group_by_key: partitions long-format series and exposes selected keys', async () => {
   const ds = seriesSet([
     mkSeries([['series_id', 'A']], [0, 1], [1, 2]),

@@ -2802,12 +2802,9 @@ function splitColumnsNode(context) {
     const names = cols.map((c) => c.name);
     let sharedColumns;
     if (sharedRaw === null || sharedRaw === undefined) {
+      // Default: time + all columns whose name starts with date_ (calendar features).
+      // The timestamp source column is used for timestamps_ms but is not copied as a date_feature.
       sharedColumns = ['time', ...names.filter((n) => n.startsWith('date_'))];
-      // also keep explicit time-like column if present
-      if (!byName.has('time')) {
-        const t = cols.find((c) => /^(time|timestamp|timestamps_ms|date)$/i.test(c.name));
-        if (t && !sharedColumns.includes(t.name)) sharedColumns.unshift(t.name);
-      }
     } else {
       if (!Array.isArray(sharedRaw)) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'sharedColumns must be an array or null', { sharedColumns: sharedRaw });
       sharedColumns = sharedRaw.map((c) => normalizeColumnName(c, context));
