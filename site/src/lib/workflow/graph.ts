@@ -34,8 +34,24 @@ function normalizeSelectedKeyForMatch(key: unknown): string | null {
   return key;
 }
 
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function encodeDynamicSuffix(value: string): string {
   // encodeURIComponent leaves !'()*~ unescaped, but port names only allow [A-Za-z0-9_.:%-] plus ':' / '%'.
+  // It also throws on lone surrogates; reject them explicitly (invalid port segment).
+  if (hasLoneSurrogate(value)) return "__invalid_lone_surrogate__";
   return encodeURIComponent(value).replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 

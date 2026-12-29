@@ -3778,14 +3778,16 @@ function resampleSeriesSetForMerge(seriesSet, params, context, globalOriginMs = 
     for (let i = 0; i < times.length; i++) {
       const t = times[i];
       if (!Number.isFinite(t)) continue;
-      const b = Math.floor((t - origin) / freqMs) * freqMs + origin;
-      if (!buckets.has(b)) buckets.set(b, []);
-      buckets.get(b).push(vals[i]);
+      const biKey = Math.floor((t - origin) / freqMs);
+      const b = origin + biKey * freqMs;
+      const key = String(biKey);
+      if (!buckets.has(key)) buckets.set(key, { t: b, vals: [] });
+      buckets.get(key).vals.push(vals[i]);
       for (const name of Object.keys(dfSrc)) {
         const arr = Array.isArray(dfSrc[name]) ? dfSrc[name] : [];
         const m = dfBuckets.get(name);
-        if (!m.has(b)) m.set(b, []);
-        m.get(b).push(arr[i]);
+        if (!m.has(key)) m.set(key, []);
+        m.get(key).push(arr[i]);
       }
     }
     const newTimes = [];
@@ -3794,8 +3796,9 @@ function resampleSeriesSetForMerge(seriesSet, params, context, globalOriginMs = 
     for (const name of Object.keys(dfSrc)) newDf[name] = [];
     for (let bi = startBucket; bi <= endBucket; bi++) {
       const t = origin + bi * freqMs;
+      const key = String(bi);
       newTimes.push(t);
-      const arr = buckets.get(t) || [];
+      const arr = (buckets.get(key)?.vals) || [];
       const nums = arr.filter((v) => typeof v === 'number' && Number.isFinite(v));
       let outVal = null;
       if (arr.length === 0) {
@@ -3820,7 +3823,7 @@ function resampleSeriesSetForMerge(seriesSet, params, context, globalOriginMs = 
       }
       newVals.push(outVal);
       for (const name of Object.keys(dfSrc)) {
-        const darr = (dfBuckets.get(name)?.get(t)) || [];
+        const darr = (dfBuckets.get(name)?.get(key)) || [];
         const dnums = darr.filter((v) => typeof v === 'number' && Number.isFinite(v));
         let dv = null;
         if (darr.length === 0) dv = null;
