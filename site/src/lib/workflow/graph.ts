@@ -55,6 +55,29 @@ function encodeDynamicSuffix(value: string): string {
   return encodeURIComponent(value).replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
+function isValidEncodedPortSegment(segment: string): boolean {
+  if (segment.length === 0) return false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (ch === "%") {
+      if (i + 2 >= segment.length) return false;
+      const a = segment[i + 1];
+      const b = segment[i + 2];
+      if (!/[0-9A-Fa-f]/.test(a) || !/[0-9A-Fa-f]/.test(b)) return false;
+      i += 2;
+      continue;
+    }
+    if (!/[A-Za-z0-9_.-]/.test(ch)) return false;
+  }
+  try {
+    const decoded = decodeURIComponent(segment);
+    if (hasLoneSurrogate(decoded)) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 function percentEncodeLabelPart(text: string): string {
   let out = "";
   const bytes = new TextEncoder().encode(String(text));
@@ -118,6 +141,7 @@ function isDynamicPortAllowed(
 
     // Param-aware validation for known structural nodes.
     if (manifest.name === "transform.split_columns" && spec.prefix === "out:col:") {
+      if (!isValidEncodedPortSegment(suffix)) return undefined;
       const cols = Array.isArray(params?.valueColumns) ? (params?.valueColumns as unknown[]) : [];
       // If no explicit selection is provided, we cannot prove the port from params alone; accept prefix.
       if (cols.length === 0) {
@@ -129,6 +153,7 @@ function isDynamicPortAllowed(
     }
 
     if (manifest.name === "transform.group_by_key" && spec.prefix === "out:series:") {
+      if (!isValidEncodedPortSegment(suffix)) return undefined;
       const selected = params?.selectedKeys;
       if (selected === "all" || selected === undefined) {
         return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
@@ -137,15 +162,25 @@ function isDynamicPortAllowed(
         const keyColumns = Array.isArray(params?.keyColumns) && (params?.keyColumns as unknown[]).length > 0
           ? (params?.keyColumns as unknown[]).filter((v): v is string => typeof v === "string")
           : ["series_id"];
+        let hasUnresolvableRaw = false;
         const ok = selected.some((k) => {
           const s = normalizeSelectedKeyForMatch(k);
           if (s === null) return false;
           const canonical = canonicalizeSelectedGroupKey(s, keyColumns);
           if (canonical !== null && encodeDynamicSuffix(canonical) === suffix) return true;
+          if (canonical === null && !s.includes("=") && keyColumns.length > 1) {
+            // Raw value for multi-key grouping can only be resolved at runtime against actual data.
+            hasUnresolvableRaw = true;
+            return false;
+          }
           // Fallback: allow exact encoded form of the entry itself.
           if (encodeDynamicSuffix(s) === suffix) return true;
           return false;
         });
+        if (!ok && hasUnresolvableRaw) {
+          // Cannot prove invalid from params alone.
+          return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
+        }
         if (!ok) return undefined;
         return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
       }

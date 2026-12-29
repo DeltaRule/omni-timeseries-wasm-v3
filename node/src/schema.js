@@ -456,6 +456,29 @@ function encodeDynamicPortSuffix(value) {
   return encodeURIComponent(s).replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
+function isValidEncodedPortSegment(segment) {
+  if (typeof segment !== 'string' || segment.length === 0) return false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (ch === '%') {
+      if (i + 2 >= segment.length) return false;
+      const a = segment[i + 1];
+      const b = segment[i + 2];
+      if (!/[0-9A-Fa-f]/.test(a) || !/[0-9A-Fa-f]/.test(b)) return false;
+      i += 2;
+      continue;
+    }
+    if (!/[A-Za-z0-9_.-]/.test(ch)) return false;
+  }
+  try {
+    const decoded = decodeURIComponent(segment);
+    if (hasLoneSurrogate(decoded)) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 function percentEncodeLabelPart(text) {
   let out = '';
   const bytes = new TextEncoder().encode(String(text));
@@ -511,6 +534,7 @@ function isDynamicPortActiveForParams(manifest, direction, portName, params) {
     const suffix = portName.slice(spec.prefix.length);
 
     if (manifest.name === 'transform.split_columns' && spec.prefix === 'out:col:') {
+      if (!isValidEncodedPortSegment(suffix)) return undefined;
       const cols = Array.isArray(params?.valueColumns) ? params.valueColumns : [];
       // Empty/unspecified selection means runtime emits all columns; cannot prove invalid from params alone.
       if (cols.length === 0) {
@@ -522,6 +546,7 @@ function isDynamicPortActiveForParams(manifest, direction, portName, params) {
     }
 
     if (manifest.name === 'transform.group_by_key' && spec.prefix === 'out:series:') {
+      if (!isValidEncodedPortSegment(suffix)) return undefined;
       const selected = params?.selectedKeys;
       if (selected === 'all' || selected === undefined) {
         return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };

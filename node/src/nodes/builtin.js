@@ -4133,8 +4133,16 @@ function mergeNode(context) {
   // joinKeys controls row alignment (time/seriesKey columns) within each group.
   const byKey = new Map(); // key -> array of {entryIndex, series}
   const keyOrder = [];
+  const keylessCountByEntry = new Map();
   const addSeries = (entryIndex, s) => {
-    const k = seriesKeyOf(s) || `__idx_${entryIndex}`;
+    let k = seriesKeyOf(s);
+    if (!k) {
+      // Keyless series (missing/empty key) must still join across inputs.
+      // Never fall back to per-input index, which splits keyless series.
+      const n = keylessCountByEntry.get(entryIndex) || 0;
+      keylessCountByEntry.set(entryIndex, n + 1);
+      k = `__keyless__${n}`;
+    }
     if (!byKey.has(k)) { byKey.set(k, []); keyOrder.push(k); }
     byKey.get(k).push({ entryIndex, series: s });
   };
