@@ -92,6 +92,13 @@ function checkSeries(series, context, { requireOrder = true } = {}) {
     if (item.timestamps_ms.length !== item.values.length) {
       throw nodeFailed(context, 'timestamps and values must have equal length');
     }
+    for (let index = 0; index < item.timestamps_ms.length; index += 1) {
+      const t = item.timestamps_ms[index];
+      const ok = (typeof t === 'bigint') || (typeof t === 'number' && Number.isFinite(t));
+      if (!ok) {
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, `series ${seriesKeyOf(item)} has invalid timestamp at index ${index}`, { series: seriesKeyOf(item), index, timestamp: t });
+      }
+    }
     if (requireOrder) {
       for (let index = 1; index < item.timestamps_ms.length; index += 1) {
         if (compareTimestamps(item.timestamps_ms[index], item.timestamps_ms[index - 1]) <= 0) {
@@ -2307,14 +2314,20 @@ function filterRows(context) {
 
 function parseFrequencyMs(freq) {
   if (freq === null || freq === undefined) return null;
-  if (typeof freq === 'number' && Number.isFinite(freq) && freq > 0) return freq;
+  if (typeof freq === 'number') {
+    return (Number.isFinite(freq) && freq > 0) ? freq : null;
+  }
   const s = String(freq).trim().toLowerCase();
-  if (/^\d+$/.test(s)) { const n = Number(s); return n > 0 ? n : null; }
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    return (Number.isFinite(n) && n > 0) ? n : null;
+  }
   const m = s.match(/^(\d+)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/);
   if (!m) return null;
   const n = Number(m[1]); const u = m[2];
   const mult = { ms:1, s:1000, sec:1000, secs:1000, second:1000, seconds:1000, m:60000, min:60000, mins:60000, minute:60000, minutes:60000, h:3600000, hr:3600000, hrs:3600000, hour:3600000, hours:3600000, d:86400000, day:86400000, days:86400000 }[u];
-  return n > 0 ? n * mult : null;
+  const ms = n * mult;
+  return (Number.isFinite(ms) && ms > 0) ? ms : null;
 }
 
 function resampleNode(context) {
@@ -2691,6 +2704,9 @@ function isValidEncodedPortSegment(segment) {
 function normalizeColumnName(name, context) {
   if (typeof name !== 'string' || name.trim() === '') {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'column name must be a non-empty string', { column: name });
+  }
+  if (name.length > 1024) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'column name is too long (max 1024 chars)', { columnLength: name.length });
   }
   return name;
 }
@@ -3135,12 +3151,24 @@ function toTimestampMs(value, context, name) {
   }
   if (typeof value === 'string') {
     const s = value.trim();
+    if (s.length > 64) {
+      throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, `${name} timestamp string is too long`, { [name]: value });
+    }
     if (/^[+-]?\d+$/.test(s)) {
-      try { return BigInt(s); } catch { return Number(s); }
+      // Guard against absurdly large integer strings (DoS/memory).
+      const digits = s.replace(/^[+-]/, '');
+      if (digits.length > 20) {
+        try { return BigInt(s); } catch { throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, `${name} is not a valid timestamp: ${value}`, { [name]: value }); }
+      }
+      const n = Number(s);
+      if (!Number.isFinite(n) || !Number.isInteger(n)) {
+        throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, `${name} is not a valid timestamp: ${value}`, { [name]: value });
+      }
+      return n;
     }
     const ms = Date.parse(s);
     if (!Number.isFinite(ms)) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, `${name} is not a valid timestamp: ${value}`, { [name]: value });
-    return ms;
+    return Math.trunc(ms);
   }
   throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, `${name} must be a timestamp`, { [name]: value });
 }
@@ -3214,7 +3242,7 @@ function temporalSplitNode(context) {
     throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'folds must be an integer', { folds: params.folds });
   }
   const folds = (params.folds === undefined || params.folds === null) ? 5 : params.folds;
-  if (folds <= 0 || folds > 1000) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'folds must be a positive integer <= 1000', { folds });
+  if (folds <= 0 || folds > 200) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'folds must be a positive integer <= 200', { folds });
   if (params.gap !== undefined && params.gap !== null && !Number.isInteger(params.gap)) {
     throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'gap must be an integer', { gap: params.gap });
   }

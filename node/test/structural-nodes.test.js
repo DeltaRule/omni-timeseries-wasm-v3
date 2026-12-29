@@ -1818,3 +1818,36 @@ test('group_by_key: duplicate selectedKeys are rejected', async () => {
   assert.equal(r.status, 'error');
   assert.match(String(r.errors[0].code), /DUPLICATE_COLUMN|INPUT_PARSE_ERROR/);
 });
+
+test('merge: absurd resampleFrequency is rejected cleanly (DoS guard)', async () => {
+  const a = seriesSet([mkSeries('s1', [0, 1000], [1, 2])]);
+  const b = seriesSet([mkSeries('s1', [0, 1000], [10, 20])]);
+  const hugeFreq = '9'.repeat(400) + 'd';
+  const r = await runWorkflow(workflow([
+    { id: 'ia', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'ib', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'join', fill: 'resample', resampleFrequency: hugeFreq }, position: null },
+  ], [edge('e1', 'ia', 'series', 'm', 'in_0'), edge('e2', 'ib', 'series', 'm', 'in_1')]), { raw0: a, raw1: b }, { backend: 'inline' });
+  assert.equal(r.status, 'error');
+  assert.match(String(r.errors[0].code || r.errors[0].message), /RESAMPLE_FREQUENCY_INVALID|INPUT_PARSE_ERROR/);
+});
+
+test('temporal_split: overly long cutoffTime string is rejected (DoS guard)', async () => {
+  const ds = seriesSet([mkSeries('a', [0, 1, 2], [1, 2, 3])]);
+  const r = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'cutoff', cutoffTime: '1'.repeat(200) }, position: null },
+  ], [edge('e1', 'in', 'series', 'sp', 'data')]), { raw0: ds }, { backend: 'inline' });
+  assert.equal(r.status, 'error');
+  assert.match(String(r.errors[0].code || r.errors[0].message), /TEMPORAL_SPLIT_INVALID/);
+});
+
+test('structural nodes reject invalid timestamp values (NaN) in input series', async () => {
+  const bad = seriesSet([{ metadata: { key: [['series', 'a']], labels: { series: 'a' }, source_column: 'value' }, timestamps_ms: [0, NaN], values: [1, 2] }]);
+  const r = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.5 }, position: null },
+  ], [edge('e1', 'in', 'series', 'sp', 'data')]), { raw0: bad }, { backend: 'inline' });
+  assert.equal(r.status, 'error');
+  assert.match(String(r.errors[0].code || r.errors[0].message), /INPUT_PARSE_ERROR|NODE_EXECUTION_FAILED/);
+});
