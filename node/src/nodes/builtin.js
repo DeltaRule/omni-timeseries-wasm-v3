@@ -3040,8 +3040,8 @@ function groupByKeyNode(context) {
     if (selectedKeys.length > 1000) throw nodeFailCode(context, ERROR_TOO_MANY_SERIES, `selectedKeys exceeds maximum of 1000`, { count: selectedKeys.length, max: 1000 });
     exposeKeys = selectedKeys.map((k) => {
       if (typeof k !== 'string') throw nodeFailCode(context, ERROR_INPUT_PARSE, 'selectedKeys entries must be strings', { key: k });
-      // Accept canonical key string ("col=val" sorted form) or a raw value.
-      // For raw values, normalize using configured keyColumns (unambiguous when one key column).
+      // Accept canonical key string ("label=value|..." sorted, percent-encoded like dataset keys),
+      // or a raw value. For raw values, normalize using configured keyColumns (unambiguous when one key column).
       if (k.includes('=')) {
         // Accept canonical key string form ("label=value|...") or "label=value,..." (legacy).
         try {
@@ -3051,7 +3051,13 @@ function groupByKeyNode(context) {
             if (!part) continue;
             const idx = part.indexOf('=');
             if (idx <= 0) throw new Error('bad');
-            parsed[part.slice(0, idx)] = part.slice(idx + 1);
+            const rawK = part.slice(0, idx);
+            const rawV = part.slice(idx + 1);
+            let label;
+            let value;
+            try { label = decodeURIComponent(rawK); } catch { label = rawK; }
+            try { value = decodeURIComponent(rawV); } catch { value = rawV; }
+            parsed[label] = value;
           }
           if (Object.keys(parsed).length === 0) throw new Error('empty');
           return canonicalSeriesKey(parsed);
@@ -3063,7 +3069,14 @@ function groupByKeyNode(context) {
         return canonicalSeriesKey({ [keyColumns[0]]: k });
       }
       // Multiple key columns: try to match an existing group by unique raw-value suffix/label; otherwise require canonical key.
-      const matches = sortedKeys.filter((gk) => gk.split('|').some((part) => part.endsWith('=' + k) || part.endsWith('=' + encodeURIComponent(k))));
+      const matches = sortedKeys.filter((gk) => gk.split('|').some((part) => {
+        const idx = part.indexOf('=');
+        if (idx <= 0) return false;
+        const rawV = part.slice(idx + 1);
+        let decoded = rawV;
+        try { decoded = decodeURIComponent(rawV); } catch { /* keep raw */ }
+        return rawV === k || decoded === k || rawV === encodeURIComponent(k);
+      }));
       if (matches.length === 1) return matches[0];
       throw nodeFailCode(context, ERROR_INPUT_PARSE, `selectedKeys entry "${k}" is ambiguous for keyColumns [${keyColumns.join(', ')}]; provide a canonical key like "${keyColumns.map((c)=>`${c}=...`).join('|')}"`, { key: k, keyColumns });
     });

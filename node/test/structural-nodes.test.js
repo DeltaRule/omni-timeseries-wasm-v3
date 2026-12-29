@@ -181,6 +181,18 @@ test('temporal_split: cutoff mode named outputs and deterministic split', async 
   assert.deepEqual(result.outputs.sp.test.series[0].timestamps_ms, [300, 400]);
 });
 
+test('temporal_split: fraction mode respects explicit testHorizon', async () => {
+  const ds = seriesSet([mkSeries('a', [0, 1, 2, 3, 4, 5], [10, 20, 30, 40, 50, 60])]);
+  const result = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.2, testHorizon: 2 }, position: null },
+  ], [edge('e1', 'in', 'series', 'sp', 'data')]), { raw0: ds });
+  assert.deepEqual(result.outputs.sp.train.series[0].values, [10, 20, 30, 40]);
+  assert.deepEqual(result.outputs.sp.test.series[0].values, [50, 60]);
+  assert.equal(result.outputs.sp.train.series[0].metadata.labels.splitRole, 'train');
+  assert.equal(result.outputs.sp.test.series[0].metadata.labels.splitRole, 'test');
+});
+
 test('temporal_split: kfold/rolling produce fold_*_train/test outputs', async () => {
   const ds = seriesSet([mkSeries('a', [0,1,2,3,4,5,6,7,8,9], [0,1,2,3,4,5,6,7,8,9])]);
   const kfold = await runOk(workflow([
@@ -200,6 +212,18 @@ test('temporal_split: kfold/rolling produce fold_*_train/test outputs', async ()
   ], [edge('e1', 'in', 'series', 'sp', 'data')]), { raw0: ds });
   assert.ok(rolling.outputs.sp.fold_0_train);
   assert.ok(rolling.outputs.sp.fold_1_test);
+});
+
+test('temporal_split: rolling mode respects explicit testHorizon', async () => {
+  const ds = seriesSet([mkSeries('a', [0,1,2,3,4,5,6,7,8,9], [0,1,2,3,4,5,6,7,8,9])]);
+  const result = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'rolling', folds: 2, testHorizon: 2 }, position: null },
+  ], [edge('e1', 'in', 'series', 'sp', 'data')]), { raw0: ds });
+  assert.deepEqual(result.outputs.sp.fold_0_test.series[0].values, [3, 4]);
+  assert.deepEqual(result.outputs.sp.fold_1_test.series[0].values, [6, 7]);
+  assert.deepEqual(result.outputs.sp.fold_0_train.series[0].values, [0, 1, 2]);
+  assert.deepEqual(result.outputs.sp.fold_1_train.series[0].values, [0, 1, 2, 3, 4, 5]);
 });
 
 test('temporal_split: group mode splits by groupColumn (from table date_features)', async () => {

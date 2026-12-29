@@ -915,7 +915,13 @@ impl Workflow {
                     .ok_or_else(|| WorkflowError::UnknownNodeType {
                         kind: node.kind.clone(),
                     })?;
-            if manifest.output(&output.source.port).is_none() {
+            let effective = manifest
+                .effective_params(node.id.as_str(), &node.params)
+                .unwrap_or_else(|_| node.params.clone());
+            if manifest
+                .output_for_params(&output.source.port, &effective)
+                .is_none()
+            {
                 return Err(WorkflowError::UnknownPort {
                     node_id: node.id.to_string(),
                     port: output.source.port.clone(),
@@ -965,16 +971,21 @@ impl Workflow {
                 .ok_or_else(|| WorkflowError::UnknownNodeType {
                     kind: to_node.kind.clone(),
                 })?;
-        let from_port =
-            from_manifest
-                .output(&from.port)
-                .ok_or_else(|| WorkflowError::UnknownPort {
-                    node_id: from.node.to_string(),
-                    port: from.port.clone(),
-                    direction: "output",
-                })?;
+        let from_effective = from_manifest
+            .effective_params(from_node.id.as_str(), &from_node.params)
+            .unwrap_or_else(|_| from_node.params.clone());
+        let to_effective = to_manifest
+            .effective_params(to_node.id.as_str(), &to_node.params)
+            .unwrap_or_else(|_| to_node.params.clone());
+        let from_port = from_manifest
+            .output_for_params(&from.port, &from_effective)
+            .ok_or_else(|| WorkflowError::UnknownPort {
+                node_id: from.node.to_string(),
+                port: from.port.clone(),
+                direction: "output",
+            })?;
         let to_port = to_manifest
-            .input(&to.port)
+            .input_for_params(&to.port, &to_effective)
             .ok_or_else(|| WorkflowError::UnknownPort {
                 node_id: to.node.to_string(),
                 port: to.port.clone(),

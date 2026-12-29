@@ -359,6 +359,130 @@ fn is_valid_dynamic_port_suffix(prefix: &str, suffix: &str) -> bool {
     }
 }
 
+fn encode_dynamic_port_suffix(value: &str) -> String {
+    // Must match JS encodeURIComponent + percent-encode !'()*~
+    let mut out = String::with_capacity(value.len());
+    for b in value.as_bytes() {
+        let ch = *b as char;
+        let unreserved = ch.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(ch);
+        } else {
+            // encodeURIComponent leaves !'()*-._~ unescaped except we must also encode !'()* for port-name safety.
+            // JS: encodeURIComponent leaves A-Z a-z 0-9 - _ . ! ~ * ' ( )
+            // Then we additionally percent-encode ! ' ( ) * ~
+            // So final unescaped set is A-Z a-z 0-9 - _ .
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{:02X}", b);
+        }
+    }
+    // But the above encodes !'()*~ too, which is what we want. It also encodes characters
+    // that encodeURIComponent would leave unescaped but that are safe to encode.
+    // For compatibility with the JS path (encodeURIComponent then replace !'()*~), we must
+    // produce the same bytes for the same UTF-8 input. encodeURIComponent leaves
+    // A-Z a-z 0-9 - _ . ! ~ * ' ( ) unescaped; our JS then encodes !'()*~.
+    // So the only chars left unescaped are A-Z a-z 0-9 - _ . which matches above.
+    out
+}
+
+fn percent_encode_label_part(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.as_bytes() {
+        let ch = *b as char;
+        if ch.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-' | b'~') {
+            out.push(ch);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{:02X}", b);
+        }
+    }
+    out
+}
+
+fn canonical_series_key_from_labels(labels: &std::collections::BTreeMap<String, String>) -> String {
+    let mut parts: Vec<String> = labels
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                percent_encode_label_part(k),
+                percent_encode_label_part(v)
+            )
+        })
+        .collect();
+    parts.sort();
+    parts.join("|")
+}
+
+fn parse_canonical_series_key_string(
+    key: &str,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    if !key.contains('=') {
+        return None;
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for part in key.split('|') {
+        let idx = part.find('=')?;
+        if idx == 0 {
+            return None;
+        }
+        let raw_k = &part[..idx];
+        let raw_v = &part[idx + 1..];
+        let k = percent_decode_lossy(raw_k);
+        let v = percent_decode_lossy(raw_v);
+        out.insert(k, v);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn percent_decode_lossy(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
+}
+
+fn canonicalize_selected_group_key(entry: &str, key_columns: &[String]) -> Option<String> {
+    if let Some(parsed) = parse_canonical_series_key_string(entry) {
+        return Some(canonical_series_key_from_labels(&parsed));
+    }
+    if key_columns.len() == 1 {
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert(key_columns[0].clone(), entry.to_owned());
+        return Some(canonical_series_key_from_labels(&labels));
+    }
+    None
+}
+
+fn json_string(value: &JsonValue) -> Option<String> {
+    match value {
+        JsonValue::String(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn json_i64(value: &JsonValue) -> Option<i64> {
+    value.as_i64()
+}
+
 impl NodeManifest {
     /// Look up an input port.
     pub(crate) fn input(&self, name: &str) -> Option<PortSpec> {
@@ -392,6 +516,142 @@ impl NodeManifest {
             if name.starts_with(&spec.prefix) && name.len() > spec.prefix.len() {
                 let suffix = &name[spec.prefix.len()..];
                 if !is_valid_dynamic_port_suffix(&spec.prefix, suffix) {
+                    return None;
+                }
+                Some(PortSpec {
+                    name: name.to_owned(),
+                    ty: spec.ty,
+                    optional: spec.optional,
+                    description: spec.description.clone(),
+                })
+            } else {
+                None
+            }
+        })
+    }
+
+    fn dynamic_port_active_for_params(
+        &self,
+        spec: &DynamicPortSpec,
+        suffix: &str,
+        params: &std::collections::BTreeMap<String, JsonValue>,
+    ) -> bool {
+        match self.name.as_str() {
+            "transform.split_columns" if spec.prefix == "out:col:" => {
+                let cols = params.get("valueColumns").and_then(|v| v.as_array());
+                match cols {
+                    None => true, // unspecified => runtime emits all columns; cannot prove invalid
+                    Some([]) => true,
+                    Some(arr) => arr.iter().any(|v| match v {
+                        JsonValue::String(s) => encode_dynamic_port_suffix(s) == suffix,
+                        _ => false,
+                    }),
+                }
+            }
+            "transform.group_by_key" if spec.prefix == "out:series:" => {
+                let selected = params.get("selectedKeys");
+                match selected {
+                    None => true,
+                    Some(JsonValue::String(s)) if s == "all" => true,
+                    Some(JsonValue::Array(arr)) => {
+                        let key_columns: Vec<String> = params
+                            .get("keyColumns")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(json_string).collect())
+                            .filter(|v: &Vec<String>| !v.is_empty())
+                            .unwrap_or_else(|| vec!["series_id".to_owned()]);
+                        arr.iter().any(|v| {
+                            let Some(k) = json_string(v) else {
+                                return false;
+                            };
+                            if let Some(canonical) =
+                                canonicalize_selected_group_key(&k, &key_columns)
+                            {
+                                if encode_dynamic_port_suffix(&canonical) == suffix {
+                                    return true;
+                                }
+                            }
+                            encode_dynamic_port_suffix(&k) == suffix
+                        })
+                    }
+                    _ => true,
+                }
+            }
+            "transform.temporal_split" if spec.prefix == "fold_" => {
+                let mode = params
+                    .get("mode")
+                    .and_then(json_string)
+                    .unwrap_or_else(|| "fraction".to_owned());
+                if mode != "kfold" && mode != "rolling" {
+                    return false;
+                }
+                let (n_str, _kind) = if let Some(r) = suffix.strip_suffix("_train") {
+                    (r, "train")
+                } else if let Some(r) = suffix.strip_suffix("_test") {
+                    (r, "test")
+                } else {
+                    return false;
+                };
+                let Ok(idx) = n_str.parse::<i64>() else {
+                    return false;
+                };
+                let folds = params.get("folds").and_then(json_i64).unwrap_or(5);
+                idx >= 0 && idx < folds
+            }
+            "transform.merge" if spec.prefix == "in_" => {
+                // Any valid in_<n> is acceptable; count is dynamic.
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Look up an output port with param-aware dynamic-port validation.
+    pub(crate) fn output_for_params(
+        &self,
+        name: &str,
+        params: &std::collections::BTreeMap<String, JsonValue>,
+    ) -> Option<PortSpec> {
+        if let Some(port) = self.outputs.iter().find(|port| port.name == name) {
+            return Some(port.clone());
+        }
+        self.dynamic_outputs.iter().find_map(|spec| {
+            if name.starts_with(&spec.prefix) && name.len() > spec.prefix.len() {
+                let suffix = &name[spec.prefix.len()..];
+                if !is_valid_dynamic_port_suffix(&spec.prefix, suffix) {
+                    return None;
+                }
+                if !self.dynamic_port_active_for_params(spec, suffix, params) {
+                    return None;
+                }
+                Some(PortSpec {
+                    name: name.to_owned(),
+                    ty: spec.ty,
+                    optional: spec.optional,
+                    description: spec.description.clone(),
+                })
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Look up an input port with param-aware dynamic-port validation.
+    pub(crate) fn input_for_params(
+        &self,
+        name: &str,
+        params: &std::collections::BTreeMap<String, JsonValue>,
+    ) -> Option<PortSpec> {
+        if let Some(port) = self.inputs.iter().find(|port| port.name == name) {
+            return Some(port.clone());
+        }
+        self.dynamic_inputs.iter().find_map(|spec| {
+            if name.starts_with(&spec.prefix) && name.len() > spec.prefix.len() {
+                let suffix = &name[spec.prefix.len()..];
+                if !is_valid_dynamic_port_suffix(&spec.prefix, suffix) {
+                    return None;
+                }
+                if !self.dynamic_port_active_for_params(spec, suffix, params) {
                     return None;
                 }
                 Some(PortSpec {
