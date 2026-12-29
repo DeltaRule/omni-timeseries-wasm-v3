@@ -2941,78 +2941,71 @@ function splitColumnsNode(context) {
   const sharedSet = new Set(sharedColumns);
   sharedSet.add('time');
   for (const col of selected) {
-    const anyHas = seriesList.some((s) => getColumnArray(s, col) !== undefined);
     const matchingSeries = seriesList.filter((s) => (s?.metadata?.source_column || 'value') === col);
+    // Detect mixed identity+date_feature layout: if any series carries the column as a
+    // date_feature, treat as projection across ALL series (every series must provide it;
+    // missing => COLUMN_MISSING, no silent drop). Otherwise use pure identity selection
+    // (one-series-per-column by source_column).
+    const anyHasAsDateFeature = seriesList.some((s) => {
+      const df = s?.date_features;
+      return df && typeof df === 'object' && Object.prototype.hasOwnProperty.call(df, col);
+    });
+    const anyHas = anyHasAsDateFeature || seriesList.some((s) => getColumnArray(s, col) !== undefined);
+
+    const projectOne = (s) => {
+      const arr = getColumnArray(s, col);
+      if (arr === undefined) {
+        throw nodeFailCode(context, ERROR_COLUMN_MISSING, `column "${col}" not found in series ${seriesKeyOf(s)}`, { column: col, series: seriesKeyOf(s) });
+      }
+      const metaBase = includeSeriesMetadata ? safeClone(s.metadata || {}) : { key: safeClone(s?.metadata?.key || [['series', seriesKeyOf(s) || '0']]), unit: null, timezone: null, frequency: null, source_column: col, labels: {} };
+      metaBase.source_column = col;
+      if (!metaBase.labels) metaBase.labels = {};
+      if (s?.metadata?.labels?.splitRole && !metaBase.labels.splitRole) metaBase.labels.splitRole = s.metadata.labels.splitRole;
+      const srcDf = (s?.date_features && typeof s.date_features === 'object') ? s.date_features : {};
+      const outDf = {};
+      for (const [name, vals] of Object.entries(srcDf)) {
+        if (name === col) continue;
+        if (sharedSet.has(name) || (sharedRaw === null || sharedRaw === undefined ? name.startsWith('date_') : false)) {
+          outDf[name] = Array.isArray(vals) ? vals.slice() : vals;
+        }
+      }
+      const outS = { metadata: metaBase, timestamps_ms: (s.timestamps_ms || []).slice(), values: Array.isArray(arr) ? arr.slice() : arr };
+      if (Object.keys(outDf).length > 0) outS.date_features = outDf;
+      if (s.stats !== undefined && includeSeriesMetadata) outS.stats = safeClone(s.stats);
+      return outS;
+    };
+
+    const identityOne = (s) => {
+      const metaBase = includeSeriesMetadata ? safeClone(s.metadata || {}) : { key: safeClone(s?.metadata?.key || [['series', seriesKeyOf(s) || '0']]), unit: null, timezone: null, frequency: null, source_column: col, labels: {} };
+      metaBase.source_column = col;
+      if (!metaBase.labels) metaBase.labels = {};
+      if (s?.metadata?.labels?.splitRole && !metaBase.labels.splitRole) metaBase.labels.splitRole = s.metadata.labels.splitRole;
+      const srcDf = (s?.date_features && typeof s.date_features === 'object') ? s.date_features : {};
+      const outDf = {};
+      for (const [name, vals] of Object.entries(srcDf)) {
+        if (name === col) continue;
+        if (sharedSet.has(name) || (sharedRaw === null || sharedRaw === undefined ? name.startsWith('date_') : false)) outDf[name] = Array.isArray(vals) ? vals.slice() : vals;
+      }
+      const outS = { metadata: metaBase, timestamps_ms: (s.timestamps_ms || []).slice(), values: (s.values || []).slice() };
+      if (Object.keys(outDf).length > 0) outS.date_features = outDf;
+      if (s.stats !== undefined && includeSeriesMetadata) outS.stats = safeClone(s.stats);
+      return outS;
+    };
+
     let outSeries;
-    const allHave = seriesList.length > 0 && seriesList.every((s) => getColumnArray(s, col) !== undefined);
-    if (anyHas && allHave) {
-      // Case A: column exists as a value/date_feature inside each series -> project per series
-      outSeries = seriesList.map((s) => {
-        const arr = getColumnArray(s, col);
-        if (arr === undefined) {
-          throw nodeFailCode(context, ERROR_COLUMN_MISSING, `column "${col}" not found in series ${seriesKeyOf(s)}`, { column: col, series: seriesKeyOf(s) });
-        }
-        const metaBase = includeSeriesMetadata ? safeClone(s.metadata || {}) : { key: safeClone(s?.metadata?.key || [['series', seriesKeyOf(s) || '0']]), unit: null, timezone: null, frequency: null, source_column: col, labels: {} };
-        metaBase.source_column = col;
-        if (!metaBase.labels) metaBase.labels = {};
-        if (s?.metadata?.labels?.splitRole && !metaBase.labels.splitRole) metaBase.labels.splitRole = s.metadata.labels.splitRole;
-        const srcDf = (s?.date_features && typeof s.date_features === 'object') ? s.date_features : {};
-        const outDf = {};
-        for (const [name, vals] of Object.entries(srcDf)) {
-          if (name === col) continue;
-          if (sharedSet.has(name) || (sharedRaw === null || sharedRaw === undefined ? name.startsWith('date_') : false)) {
-            outDf[name] = Array.isArray(vals) ? vals.slice() : vals;
-          }
-        }
-        const outS = { metadata: metaBase, timestamps_ms: (s.timestamps_ms || []).slice(), values: Array.isArray(arr) ? arr.slice() : arr };
-        if (Object.keys(outDf).length > 0) outS.date_features = outDf;
-        if (s.stats !== undefined && includeSeriesMetadata) outS.stats = safeClone(s.stats);
-        return outS;
-      });
+    if (anyHasAsDateFeature) {
+      // Projection/mixed layout: project across ALL series; missing column is an error.
+      outSeries = seriesList.map(projectOne);
     } else if (matchingSeries.length > 0) {
-      // Case B: one-series-per-column identity
-      outSeries = matchingSeries.map((s) => {
-        const metaBase = includeSeriesMetadata ? safeClone(s.metadata || {}) : { key: safeClone(s?.metadata?.key || [['series', seriesKeyOf(s) || '0']]), unit: null, timezone: null, frequency: null, source_column: col, labels: {} };
-        metaBase.source_column = col;
-        if (!metaBase.labels) metaBase.labels = {};
-        if (s?.metadata?.labels?.splitRole && !metaBase.labels.splitRole) metaBase.labels.splitRole = s.metadata.labels.splitRole;
-        const srcDf = (s?.date_features && typeof s.date_features === 'object') ? s.date_features : {};
-        const outDf = {};
-        for (const [name, vals] of Object.entries(srcDf)) {
-          if (name === col) continue;
-          if (sharedSet.has(name) || (sharedRaw === null || sharedRaw === undefined ? name.startsWith('date_') : false)) outDf[name] = Array.isArray(vals)?vals.slice():vals;
-        }
-        const outS = { metadata: metaBase, timestamps_ms: (s.timestamps_ms||[]).slice(), values: (s.values||[]).slice() };
-        if (Object.keys(outDf).length > 0) outS.date_features = outDf;
-        if (s.stats !== undefined && includeSeriesMetadata) outS.stats = safeClone(s.stats);
-        return outS;
-      });
+      // Pure identity layout: one-series-per-column selection by source_column.
+      outSeries = matchingSeries.map(identityOne);
     } else if (anyHas) {
-      // partial - project where present
-      outSeries = seriesList.map((s) => {
-        const arr = getColumnArray(s, col);
-        if (arr === undefined) {
-          throw nodeFailCode(context, ERROR_COLUMN_MISSING, `column "${col}" not found in series ${seriesKeyOf(s)}`, { column: col, series: seriesKeyOf(s) });
-        }
-        const metaBase = includeSeriesMetadata ? safeClone(s.metadata || {}) : { key: safeClone(s?.metadata?.key || [['series', seriesKeyOf(s) || '0']]), unit: null, timezone: null, frequency: null, source_column: col, labels: {} };
-        metaBase.source_column = col;
-        if (!metaBase.labels) metaBase.labels = {};
-        if (s?.metadata?.labels?.splitRole && !metaBase.labels.splitRole) metaBase.labels.splitRole = s.metadata.labels.splitRole;
-        const srcDf = (s?.date_features && typeof s.date_features === 'object') ? s.date_features : {};
-        const outDf = {};
-        for (const [name, vals] of Object.entries(srcDf)) {
-          if (name === col) continue;
-          if (sharedSet.has(name) || (sharedRaw === null || sharedRaw === undefined ? name.startsWith('date_') : false)) outDf[name] = Array.isArray(vals)?vals.slice():vals;
-        }
-        const outS = { metadata: metaBase, timestamps_ms: (s.timestamps_ms||[]).slice(), values: Array.isArray(arr)?arr.slice():arr };
-        if (Object.keys(outDf).length > 0) outS.date_features = outDf;
-        if (s.stats !== undefined && includeSeriesMetadata) outS.stats = safeClone(s.stats);
-        return outS;
-      });
+      // Fallback (column resolved via getColumnArray but not as date_feature/identity match) - project all.
+      outSeries = seriesList.map(projectOne);
     } else {
       throw nodeFailCode(context, ERROR_COLUMN_MISSING, `column "${col}" not found`, { column: col, available: [...available].sort() });
     }
-        outputs[`out:col:${encodePortSegment(col)}`] = cloneSeriesSetForOutput(input, outSeries);
+    outputs[`out:col:${encodePortSegment(col)}`] = cloneSeriesSetForOutput(input, outSeries);
   }
   return outputs;
 }

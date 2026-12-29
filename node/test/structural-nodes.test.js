@@ -134,6 +134,41 @@ test('split_columns: sharedColumns customization and metadata preservation', asy
   assert.equal(outCustom.series[0].metadata.source_column, 'temp');
 });
 
+test('split_columns: mixed identity+date_feature layout projects all series and errors on missing (no silent drop)', async () => {
+  // Mixed layout: one series carries the column as a date_feature, another as identity (source_column).
+  // Both must be included in the output (no data drop). Exercises the executor directly because
+  // date_features are an extension field not accepted by the strict input.timeseries schema.
+  const exec = getExecutor('transform.split_columns', 1);
+  const ctx = (valueColumns, data) => ({ node: { id: 'split' }, params: { valueColumns }, inputs: { data }, backend: 'inline', options: {} });
+
+  const mixedOk = seriesSet([
+    {
+      metadata: { key: [['series', 'wide']], unit: null, timezone: null, frequency: null, source_column: 'pressure', labels: {} },
+      timestamps_ms: [0, 1000],
+      values: [100, 200],
+      date_features: { temp: [10, 20] },
+    },
+    mkSeries([['series', 'temp']], [0, 1000], [30, 40], { source_column: 'temp' }),
+  ]);
+  const out = exec(ctx(['temp'], mixedOk))['out:col:temp'];
+  assert.equal(out.series.length, 2, 'both series must be projected (no silent drop)');
+  const vals = out.series.map((s) => s.values).sort((a, b) => a[0] - b[0]);
+  assert.deepEqual(vals, [[10, 20], [30, 40]]);
+
+  // If any series in the mixed layout lacks the column entirely, COLUMN_MISSING (no silent skip).
+  const mixedMissing = seriesSet([
+    {
+      metadata: { key: [['series', 'wide']], unit: null, timezone: null, frequency: null, source_column: 'pressure', labels: {} },
+      timestamps_ms: [0, 1000],
+      values: [100, 200],
+      date_features: { temp: [10, 20] },
+    },
+    mkSeries([['series', 'temp']], [0, 1000], [30, 40], { source_column: 'temp' }),
+    mkSeries([['series', 'other']], [0, 1000], [5, 6], { source_column: 'pressure2' }),
+  ]);
+  assert.throws(() => exec(ctx(['temp'], mixedMissing)), (err) => err?.code === 'COLUMN_MISSING');
+});
+
 test('split_columns: COLUMN_MISSING and DUPLICATE_COLUMN errors', async () => {
   const ds = seriesSet([mkSeries([['series','value']], [0], [1], { source_column: 'value' })]);
   const missing = await runWorkflow(workflow([
