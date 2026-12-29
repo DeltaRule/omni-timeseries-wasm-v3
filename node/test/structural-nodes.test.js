@@ -2,8 +2,12 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { runWorkflow, validateWorkflow, lintWorkflow, getNodeManifest, getExecutor } from '../src/index.js';
 import { baseWorkflow } from './helpers.js';
+
+const FIXTURES = path.resolve(import.meta.dirname, 'fixtures');
 
 function workflow(nodes, edges = []) {
   return baseWorkflow({ id: 'wf_structural', nodes, edges });
@@ -258,6 +262,173 @@ test('merge: concat mode and series key collision policies', async () => {
     { id: 'm', kind: 'transform.merge', params: { mode: 'concat', seriesKeyCollisionPolicy: 'rename' }, position: null },
   ], [edge('e1','a','series','m','in_0'), edge('e2','b','series','m','in_1')]), { a: a, b: collision });
   assert.equal(renamed.outputs.m.data.series.length, 2);
+});
+
+test('merge: concat allows different source_column series (schema compat by structure)', async () => {
+  const a = seriesSet([mkSeries([['series_id','A']], [0,1], [10,20], { source_column: 'temp' })]);
+  const b = seriesSet([mkSeries([['series_id','B']], [0,1], [30,40], { source_column: 'humidity' })]);
+  const result = await runOk(workflow([
+    { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'b', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'concat' }, position: null },
+  ], [edge('e1','a','series','m','in_0'), edge('e2','b','series','m','in_1')]), { a, b });
+  assert.equal(result.outputs.m.data.series.length, 2);
+  assert.deepEqual(result.outputs.m.data.series.map((s)=>s.metadata.source_column).sort(), ['humidity','temp']);
+});
+
+test('merge: inner/left/right joins do not emit spurious empty series for non-matching keys', async () => {
+  const left = seriesSet([
+    mkSeries([['series_id','A']], [0,1], [1,2], { source_column: 'v' }),
+    mkSeries([['series_id','LEFT_ONLY']], [0,1], [9,9], { source_column: 'v' }),
+  ]);
+  const right = seriesSet([
+    mkSeries([['series_id','A']], [1,2], [10,20], { source_column: 'w' }),
+    mkSeries([['series_id','RIGHT_ONLY']], [1,2], [8,8], { source_column: 'w' }),
+  ]);
+  const runJoin = async (joinType) => (await runOk(workflow([
+    { id: 'l', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'r', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType, columnCollisionPolicy: 'suffix' }, position: null },
+  ], [edge('e1','l','series','m','in_0'), edge('e2','r','series','m','in_1')]), { l: left, r: right })).outputs.m.data.series;
+
+  const inner = await runJoin('inner');
+  assert.deepEqual(inner.map((s)=>s.metadata.key).map((k)=>JSON.stringify(k)), [JSON.stringify([['series_id','A']])]);
+  assert.deepEqual(inner[0].timestamps_ms, [1]);
+
+  const leftRes = await runJoin('left');
+  assert.deepEqual(leftRes.map((s)=>JSON.stringify(s.metadata.key)).sort(), [JSON.stringify([['series_id','A']]), JSON.stringify([['series_id','LEFT_ONLY']])].sort());
+  const leftOnly = leftRes.find((s)=>s.metadata.key[0][1]==='LEFT_ONLY');
+  assert.deepEqual(leftOnly.timestamps_ms, [0,1]);
+
+  const rightRes = await runJoin('right');
+  assert.deepEqual(rightRes.map((s)=>JSON.stringify(s.metadata.key)).sort(), [JSON.stringify([['series_id','A']]), JSON.stringify([['series_id','RIGHT_ONLY']])].sort());
+});
+
+test('merge: resample uses shared origin across inputs (alignment not per-series minT)', async () => {
+  // left starts at 0, right starts at 500ms; 1s resample should align on same grid (0,1000,...) not right's own 500-origin.
+  const left = seriesSet([mkSeries('a', [0, 1000, 2000], [1, 2, 3], { source_column: 'v', frequency: '1000ms' })]);
+  const right = seriesSet([mkSeries('a', [500, 1500, 2500], [10, 20, 30], { source_column: 'w', frequency: '1000ms' })]);
+  const result = await runOk(workflow([
+    { id: 'l', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'r', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'outer', fill: 'resample', resampleFrequency: '1000ms', resampleAggregation: 'last', columnCollisionPolicy: 'suffix' }, position: null },
+  ], [edge('e1','l','series','m','in_0'), edge('e2','r','series','m','in_1')]), { l: left, r: right });
+  const out = result.outputs.m.data.series[0];
+  // Shared origin 0 => buckets 0,1000,2000. Right's 500 falls into bucket 0, 1500->1000, 2500->2000.
+  assert.deepEqual(out.timestamps_ms, [0, 1000, 2000]);
+  assert.deepEqual(out.values, [1,2,3]);
+  // suffix policy: right value column becomes w__in1
+  assert.deepEqual(out.date_features.w__in1 ?? out.date_features.w, [10,20,30]);
+});
+
+test('merge: unknown joinKeys rejected (no silent ignore)', async () => {
+  const left = seriesSet([mkSeries('a', [0], [1])]);
+  const right = seriesSet([mkSeries('a', [0], [2])]);
+  const result = await runWorkflow(workflow([
+    { id: 'l', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'r', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinKeys: ['time', 'bogus'] }, position: null },
+  ], [edge('e1','l','series','m','in_0'), edge('e2','r','series','m','in_1')]), { l: left, r: right }, { backend: 'inline' });
+  assert.equal(result.status, 'error');
+  assert.match(String(result.errors[0].code), /MERGE_SCHEMA_MISMATCH|INVALID/);
+});
+
+test('merge: leading-zero dynamic input port is rejected by validation', async () => {
+  const bad = workflow([
+    { id: 'l', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'r', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'join' }, position: null },
+  ], [edge('e1','l','series','m','in_00'), edge('e2','r','series','m','in_1')]);
+  const val = validateWorkflow(bad);
+  assert.equal(val.valid, false);
+  assert.match(JSON.stringify(val.errors), /UNKNOWN_PORT|in_00/);
+});
+
+test('temporal_split: invalid param types are rejected (no silent coercion)', async () => {
+  const ds = seriesSet([mkSeries('a', [0,1,2,3], [1,2,3,4])]);
+  try {
+    const bad = await runWorkflow(workflow([
+      { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.5, folds: '3' }, position: null },
+    ], [edge('e1','in','series','sp','data')]), { raw0: ds }, { backend: 'inline' });
+    assert.equal(bad.status, 'error');
+    assert.match(String(bad.errors[0].code), /TEMPORAL_SPLIT_INVALID|INVALID_PARAM/);
+  } catch (e) {
+    assert.match(String(e.code || e.message), /TEMPORAL_SPLIT_INVALID|INVALID_PARAM|expected an integer/);
+  }
+});
+
+test('split_columns manifest declares TimeSeriesSet input (ticket contract)', () => {
+  const m = getNodeManifest('transform.split_columns');
+  assert.equal(m.inputs[0].type, 'TimeSeriesSet');
+});
+
+test('multi-series fixture: group_by_key + temporal_split + merge edge cases', async () => {
+  // Build a multi-series long-format dataset (like fixture shape) as TimeSeriesSet.
+  // alpha: 0,1000,2000,3000 / 1,2,4,7 ; beta: 0,1000,2000,3000 / 10,20,40,70
+  const ds = seriesSet([
+    mkSeries([['series_id', 'alpha']], [0,1000,2000,3000], [1,2,4,7], { source_column: 'value', frequency: '1000ms', timezone: 'UTC' }),
+    mkSeries([['series_id', 'beta']], [0,1000,2000,3000], [10,20,40,70], { source_column: 'value', frequency: '1000ms', timezone: 'UTC' }),
+  ]);
+  // group by series_id
+  const grouped = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'g', kind: 'transform.group_by_key', params: { keyColumns: ['series_id'], selectedKeys: 'all', maxDynamicOutputs: 50 }, position: null },
+  ], [edge('e1','in','series','g','data')]), { raw0: ds });
+  assert.equal(grouped.outputs.g.partitioned.series.length, 2);
+  const alphaPort = 'out:series:' + encodeURIComponent('series_id=alpha');
+  const betaPort = 'out:series:' + encodeURIComponent('series_id=beta');
+  assert.ok(grouped.outputs.g[alphaPort]);
+  assert.ok(grouped.outputs.g[betaPort]);
+
+  // temporal split on grouped partitioned data (perSeries) preserves both series
+  const split = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.5, seriesMode: 'perSeries' }, position: null },
+  ], [edge('e1','in','series','sp','data')]), { raw0: grouped.outputs.g.partitioned });
+  assert.equal(split.outputs.sp.train.series.length, 2);
+  assert.equal(split.outputs.sp.test.series.length, 2);
+  for (const s of split.outputs.sp.train.series) assert.equal(s.metadata.labels.splitRole, 'train');
+  for (const s of split.outputs.sp.test.series) assert.equal(s.metadata.labels.splitRole, 'test');
+
+  // merge the two per-key outputs back (concat) - different keys ok
+  const merged = await runOk(workflow([
+    { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'b', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'concat' }, position: null },
+  ], [edge('e1','a','series','m','in_0'), edge('e2','b','series','m','in_1')]), { a: grouped.outputs.g[alphaPort], b: grouped.outputs.g[betaPort] });
+  assert.equal(merged.outputs.m.data.series.length, 2);
+});
+
+test('weather fixture edge case: split_columns and merge handle multi-column weather-shaped series', async () => {
+  // Weather-shaped data: 3 columns as separate series (one per column), with null edge cases.
+  // Same unit/zone so merge is allowed (unit mismatch is tested separately).
+  const ds = seriesSet([
+    mkSeries([['city','A'], ['col','temperature_c']], [0,3600000,7200000], [5.1,5.4,6.0], { source_column: 'temperature_c', unit: 'C', timezone: 'UTC' }),
+    mkSeries([['city','A'], ['col','dewpoint_c']], [0,3600000,7200000], [2.0,null,2.5], { source_column: 'dewpoint_c', unit: 'C', timezone: 'UTC' }),
+    mkSeries([['city','A'], ['col','feelslike_c']], [0,3600000,7200000], [4.0,4.2,null], { source_column: 'feelslike_c', unit: 'C', timezone: 'UTC' }),
+  ]);
+  // split_columns selects 3 columns
+  const split = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'split', kind: 'transform.split_columns', params: { valueColumns: ['temperature_c','dewpoint_c','feelslike_c'] }, position: null },
+  ], [edge('e1','in','series','split','data')]), { raw0: ds });
+  assert.deepEqual(split.outputs.split['out:col:temperature_c'].series[0].values, [5.1,5.4,6.0]);
+  assert.deepEqual(split.outputs.split['out:col:dewpoint_c'].series[0].values, [2.0,null,2.5]);
+
+  // merge join outer by time aligns on time for same-entity series (same key) from separate inputs.
+  const left = seriesSet([mkSeries([['city','A']], [0,3600000,7200000], [5.1,5.4,6.0], { source_column: 'temperature_c', unit: 'C', timezone: 'UTC' })]);
+  const right = seriesSet([mkSeries([['city','A']], [0,3600000,7200000], [2.0,null,2.5], { source_column: 'dewpoint_c', unit: 'C', timezone: 'UTC' })]);
+  const merged = await runOk(workflow([
+    { id: 'l', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'r', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'outer', columnCollisionPolicy: 'suffix' }, position: null },
+  ], [edge('e1','l','series','m','in_0'), edge('e2','r','series','m','in_1')]), { l: left, r: right });
+  const out = merged.outputs.m.data.series[0];
+  assert.deepEqual(out.timestamps_ms, [0,3600000,7200000]);
+  assert.deepEqual(out.values, [5.1,5.4,6.0]); // temperature_c primary (left)
+  const dp = out.date_features?.dewpoint_c ?? out.date_features?.dewpoint_c__in1;
+  assert.deepEqual(dp, [2.0,null,2.5]);
 });
 
 test('merge: fill options ffill/bfill/linear/nearest/asof/extrapolate/none', async () => {
@@ -623,25 +794,25 @@ test('merge: resample fill aligns mismatched frequencies and aggregates', async 
   assert.deepEqual(out.date_features.w, [10, 30]);
 });
 
-test('merge: concat rejects incompatible schemas unless columnUnion is true', async () => {
+test('merge: concat allows different source_column series and supports columnUnion flag', async () => {
+  // Different source_column names are not a schema mismatch for concat (they are series metadata).
   const a = seriesSet([mkSeries([['series_id','A']], [0],[1], { source_column: 'temp' })]);
-  // different source_column name => incompatible schema
   const b = seriesSet([mkSeries([['series_id','B']], [0],[2], { source_column: 'humidity' })]);
-
-  const err = await runWorkflow(workflow([
-    { id: 'a', kind: 'input.timeseries', params: {}, position: null },
-    { id: 'b', kind: 'input.timeseries', params: {}, position: null },
-    { id: 'm', kind: 'transform.merge', params: { mode: 'concat' }, position: null },
-  ], [edge('e1','a','series','m','in_0'), edge('e2','b','series','m','in_1')]), { a: a, b: b }, { backend: 'inline' });
-  assert.equal(err.status, 'error');
-  assert.equal(err.errors[0].code, 'MERGE_SCHEMA_MISMATCH');
 
   const ok = await runOk(workflow([
     { id: 'a', kind: 'input.timeseries', params: {}, position: null },
     { id: 'b', kind: 'input.timeseries', params: {}, position: null },
-    { id: 'm', kind: 'transform.merge', params: { mode: 'concat', columnUnion: true }, position: null },
-  ], [edge('e1','a','series','m','in_0'), edge('e2','b','series','m','in_1')]), { a: a, b: b });
+    { id: 'm', kind: 'transform.merge', params: { mode: 'concat' }, position: null },
+  ], [edge('e1','a','series','m','in_0'), edge('e2','b','series','m','in_1')]), { a, b });
   assert.equal(ok.outputs.m.data.series.length, 2);
+
+  // columnUnion also accepted
+  const ok2 = await runOk(workflow([
+    { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'b', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'concat', columnUnion: true }, position: null },
+  ], [edge('e1','a','series','m','in_0'), edge('e2','b','series','m','in_1')]), { a, b });
+  assert.equal(ok2.outputs.m.data.series.length, 2);
 });
 
 test('merge: frequency mismatch is a hard error without explicit resample', async () => {
@@ -732,4 +903,80 @@ test('merge rejects invalid fill gap params', () => {
     () => execMerge(ctx({ in_0: s, in_1: s }, { mode:'join', fill:'ffill', ffillMaxGap:-1 })),
     (err) => err.code === 'FILL_INVALID'
   );
+});
+
+function parseCsv(text) {
+  const lines = text.trim().split(/\r?\n/);
+  const headers = lines[0].split(',');
+  return lines.slice(1).filter(Boolean).map((line) => {
+    const cols = line.split(',');
+    const out = {};
+    headers.forEach((h, i) => out[h] = cols[i] ?? '');
+    return out;
+  });
+}
+
+test('fixtures/multi-series.csv: group_by_key and temporal_split operate on real fixture data', async () => {
+  const rows = parseCsv(fs.readFileSync(path.join(FIXTURES, 'multi-series.csv'), 'utf8'));
+  const byId = new Map();
+  for (const r of rows) {
+    const id = r.series_id;
+    if (!byId.has(id)) byId.set(id, { ts: [], v: [] });
+    byId.get(id).ts.push(Number(r.timestamp));
+    byId.get(id).v.push(Number(r.value));
+  }
+  const ds = seriesSet([...byId.entries()].map(([id, d]) => mkSeries([['series_id', id]], d.ts, d.v, { source_column: 'value' })));
+  const grouped = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'g', kind: 'transform.group_by_key', params: { keyColumns: ['series_id'], selectedKeys: 'all' }, position: null },
+  ], [edge('e1','in','series','g','data')]), { raw0: ds });
+  assert.equal(grouped.outputs.g.partitioned.series.length, 2);
+  assert.ok(grouped.outputs.g['out:series:' + encodeURIComponent('series_id=alpha')]);
+  assert.ok(grouped.outputs.g['out:series:' + encodeURIComponent('series_id=beta')]);
+
+  const split = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.5 }, position: null },
+  ], [edge('e1','in','series','sp','data')]), { raw0: grouped.outputs.g.partitioned });
+  assert.equal(split.outputs.sp.train.series.length, 2);
+  assert.equal(split.outputs.sp.test.series.length, 2);
+});
+
+test('fixtures/dirty-weather.csv: split_columns/merge edge case on real weather-shaped fixture', async () => {
+  const rows = parseCsv(fs.readFileSync(path.join(FIXTURES, 'dirty-weather.csv'), 'utf8'));
+  // Build 3 weather columns as separate series (one per column) from fixture.
+  // Use null units to allow cross-column merge (unit mismatch behavior tested elsewhere).
+  const ts = rows.map((_, i) => i * 3600000); // hourly index ms for test determinism
+  const num = (v) => {
+  if (v === '' || v === 'NA' || v === 'NaN' || v === undefined || v === null) return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+  const ds = seriesSet([
+    mkSeries([['city','A'], ['col','temperature_c']], ts, rows.map((r)=>num(r.temperature_c)), { source_column: 'temperature_c', unit: null }),
+    mkSeries([['city','A'], ['col','humidity_pct']], ts, rows.map((r)=>num(r.humidity_pct)), { source_column: 'humidity_pct', unit: null }),
+    mkSeries([['city','A'], ['col','wind_kph']], ts, rows.map((r)=>num(r.wind_kph)), { source_column: 'wind_kph', unit: null }),
+  ]);
+  const split = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 's', kind: 'transform.split_columns', params: { valueColumns: ['temperature_c','humidity_pct','wind_kph'] }, position: null },
+  ], [edge('e1','in','series','s','data')]), { raw0: ds });
+  assert.ok(split.outputs.s['out:col:temperature_c']);
+  assert.ok(split.outputs.s['out:col:humidity_pct']);
+  assert.ok(split.outputs.s['out:col:wind_kph']);
+
+  // Merge same-entity columns (same series key) from the fixture columns.
+  const left = seriesSet([mkSeries([['city','A']], ts, rows.map((r)=>num(r.temperature_c)), { source_column: 'temperature_c', unit: null, timezone: 'UTC' })]);
+  const right = seriesSet([mkSeries([['city','A']], ts, rows.map((r)=>num(r.humidity_pct)), { source_column: 'humidity_pct', unit: null, timezone: 'UTC' })]);
+  const merged = await runOk(workflow([
+    { id: 'l', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'r', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'outer', columnCollisionPolicy: 'suffix' }, position: null },
+  ], [
+    edge('e1','l','series','m','in_0'),
+    edge('e2','r','series','m','in_1'),
+  ]), { l: left, r: right });
+  const out = merged.outputs.m.data.series[0];
+  assert.equal(out.timestamps_ms.length, rows.length);
+  assert.equal(out.values.length, rows.length);
 });

@@ -2699,8 +2699,7 @@ function splitColumnsNode(context) {
       sharedColumns = sharedRaw.map((c) => normalizeColumnName(c, context));
     }
     if (sharedColumns.length > 2000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'sharedColumns exceeds maximum of 2000', { count: sharedColumns.length });
-    if (sharedColumns.length > 2000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'sharedColumns exceeds maximum of 2000', { count: sharedColumns.length });
-  uniqueStrings(sharedColumns, context, ERROR_DUPLICATE_COLUMN, 'shared column');
+    uniqueStrings(sharedColumns, context, ERROR_DUPLICATE_COLUMN, 'shared column');
 
     let selected = valueColumns;
     const sharedSet = new Set(sharedColumns);
@@ -3030,23 +3029,44 @@ function temporalSplitNode(context) {
   if (!allowedModes.has(mode)) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, `unsupported temporal split mode "${mode}"`, { mode });
   const cutoffTime = toTimestampMs(params.cutoffTime ?? null, context, 'cutoffTime');
   const trainFraction = params.trainFraction ?? 0.8;
-  if (typeof trainFraction !== 'number' || !Number.isFinite(trainFraction) || trainFraction <= 0 || trainFraction >= 1) {
-    if (!(mode === 'cutoff' || mode === 'group' || mode === 'kfold' || mode === 'rolling') || params.trainFraction !== undefined) {
-      // fraction mode requires valid fraction
-      if (mode === 'fraction') throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'trainFraction must be a number between 0 and 1 (exclusive)', { trainFraction });
+  if (params.trainFraction !== undefined && params.trainFraction !== null) {
+    if (typeof params.trainFraction !== 'number' || !Number.isFinite(params.trainFraction) || params.trainFraction <= 0 || params.trainFraction >= 1) {
+      throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'trainFraction must be a number between 0 and 1 (exclusive)', { trainFraction: params.trainFraction });
+    }
+  } else if (mode === 'fraction') {
+    // default 0.8 is valid
+  }
+  if (mode === 'fraction') {
+    if (typeof trainFraction !== 'number' || !Number.isFinite(trainFraction) || trainFraction <= 0 || trainFraction >= 1) {
+      throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'trainFraction must be a number between 0 and 1 (exclusive)', { trainFraction });
     }
   }
-  const testHorizon = params.testHorizon === null || params.testHorizon === undefined ? null : Number(params.testHorizon);
-  if (testHorizon !== null && (!Number.isInteger(testHorizon) || testHorizon <= 0)) {
-    throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'testHorizon must be a positive integer or null', { testHorizon: params.testHorizon });
+  let testHorizon = null;
+  if (params.testHorizon !== null && params.testHorizon !== undefined) {
+    if (!Number.isInteger(params.testHorizon) || params.testHorizon <= 0) {
+      throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'testHorizon must be a positive integer or null', { testHorizon: params.testHorizon });
+    }
+    testHorizon = params.testHorizon;
   }
-  const folds = Number.isInteger(params.folds) ? params.folds : 5;
+  if (params.folds !== undefined && params.folds !== null && !Number.isInteger(params.folds)) {
+    throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'folds must be an integer', { folds: params.folds });
+  }
+  const folds = (params.folds === undefined || params.folds === null) ? 5 : params.folds;
   if (folds <= 0 || folds > 1000) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'folds must be a positive integer <= 1000', { folds });
-  const gap = Number.isInteger(params.gap) ? params.gap : 0;
+  if (params.gap !== undefined && params.gap !== null && !Number.isInteger(params.gap)) {
+    throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'gap must be an integer', { gap: params.gap });
+  }
+  const gap = (params.gap === undefined || params.gap === null) ? 0 : params.gap;
   if (gap < 0) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'gap must be a non-negative integer', { gap });
   const seriesMode = params.seriesMode ?? 'global';
   if (seriesMode !== 'global' && seriesMode !== 'perSeries') throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, `unsupported seriesMode "${seriesMode}"`, { seriesMode });
-  const seed = Number.isInteger(params.seed) ? params.seed : 42;
+  if (params.seed !== undefined && params.seed !== null && !Number.isInteger(params.seed)) {
+    throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'seed must be an integer', { seed: params.seed });
+  }
+  const seed = (params.seed === undefined || params.seed === null) ? 42 : params.seed;
+  if (params.shuffle !== undefined && params.shuffle !== null && typeof params.shuffle !== 'boolean') {
+    throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'shuffle must be a boolean', { shuffle: params.shuffle });
+  }
   const shuffle = params.shuffle === true;
   const groupColumn = params.groupColumn ?? null;
 
@@ -3379,15 +3399,32 @@ function fillNumericArray(values, fill, params, context, timestamps = null) {
       } else i++;
     }
   } else if (fill === 'nearest') {
-    // nearest known value (prefer left on tie)
+    // nearest known value (prefer left on tie) - O(n) two-pointer sweep
     const known = [];
     for (let i=0;i<out.length;i++) if (isNum(out[i])) known.push(i);
-    for (let i=0;i<out.length;i++) {
-      if (!(out[i] === null || out[i] === undefined)) continue;
-      if (known.length === 0) continue;
-      let best = known[0]; let bestDist = Math.abs(i-best);
-      for (const k of known) { const d=Math.abs(i-k); if (d < bestDist || (d===bestDist && k<best)) { best=k; bestDist=d; } }
-      out[i] = out[best]; report.filled++;
+    if (known.length > 0) {
+      let p = 0;
+      for (let i=0;i<out.length;i++) {
+        if (!(out[i] === null || out[i] === undefined)) continue;
+        while (p + 1 < known.length) {
+          const dCur = Math.abs(i - known[p]);
+          const dNext = Math.abs(i - known[p + 1]);
+          if (dNext < dCur || (dNext === dCur && known[p + 1] < known[p])) p++;
+          else break;
+        }
+        let best = known[p];
+        let bestDist = Math.abs(i - best);
+        if (p > 0) {
+          const dPrev = Math.abs(i - known[p - 1]);
+          if (dPrev < bestDist || (dPrev === bestDist && known[p - 1] < best)) { best = known[p - 1]; bestDist = dPrev; }
+        }
+        if (p + 1 < known.length) {
+          const dNext = Math.abs(i - known[p + 1]);
+          if (dNext < bestDist || (dNext === bestDist && known[p + 1] < best)) { best = known[p + 1]; bestDist = dNext; }
+        }
+        out[i] = out[best];
+        report.filled++;
+      }
     }
   } else if (fill === 'asof') {
     // asof: forward fill within tolerance (ms when timestamps provided)
@@ -3429,7 +3466,7 @@ function fillNumericArray(values, fill, params, context, timestamps = null) {
   return { values: out, report };
 }
 
-function resampleSeriesSetForMerge(seriesSet, params, context) {
+function resampleSeriesSetForMerge(seriesSet, params, context, globalOriginMs = null, globalMaxMs = null) {
   const freqMs = parseFrequencyMs(params.resampleFrequency);
   if (!freqMs) {
     throw nodeFailCode(context, ERROR_RESAMPLE_FREQUENCY_INVALID, `fill="resample" requires a valid resampleFrequency`, { resampleFrequency: params.resampleFrequency });
@@ -3452,7 +3489,12 @@ function resampleSeriesSetForMerge(seriesSet, params, context) {
       if (t > maxT) maxT = t;
     }
     if (!Number.isFinite(minT) || !Number.isFinite(maxT)) continue;
-    const bucketCount = Math.floor((maxT - minT) / freqMs) + 1;
+    // Use a shared origin across all inputs/series when provided so bucket grids align.
+    const origin = (typeof globalOriginMs === 'number' && Number.isFinite(globalOriginMs)) ? globalOriginMs : minT;
+    const rangeMax = (typeof globalMaxMs === 'number' && Number.isFinite(globalMaxMs)) ? Math.max(maxT, globalMaxMs) : maxT;
+    const startBucket = Math.floor((minT - origin) / freqMs);
+    const endBucket = Math.floor((rangeMax - origin) / freqMs);
+    const bucketCount = endBucket - startBucket + 1;
     if (bucketCount > 200000) {
       throw nodeFailCode(context, ERROR_RESAMPLE_FREQUENCY_INVALID, `resample would create ${bucketCount} buckets; choose a coarser frequency or narrower range`, { frequency: params.resampleFrequency, bucketCount });
     }
@@ -3463,7 +3505,7 @@ function resampleSeriesSetForMerge(seriesSet, params, context) {
     for (let i = 0; i < times.length; i++) {
       const t = times[i];
       if (!Number.isFinite(t)) continue;
-      const b = Math.floor((t - minT) / freqMs) * freqMs + minT;
+      const b = Math.floor((t - origin) / freqMs) * freqMs + origin;
       if (!buckets.has(b)) buckets.set(b, []);
       buckets.get(b).push(vals[i]);
       for (const name of Object.keys(dfSrc)) {
@@ -3477,7 +3519,8 @@ function resampleSeriesSetForMerge(seriesSet, params, context) {
     const newVals = [];
     const newDf = {};
     for (const name of Object.keys(dfSrc)) newDf[name] = [];
-    for (let bi = 0, t = minT; bi < bucketCount; bi++, t = minT + bi * freqMs) {
+    for (let bi = startBucket; bi <= endBucket; bi++) {
+      const t = origin + bi * freqMs;
       newTimes.push(t);
       const arr = buckets.get(t) || [];
       const nums = arr.filter((v) => typeof v === 'number' && Number.isFinite(v));
@@ -3547,6 +3590,12 @@ function mergeNode(context) {
   if (!Array.isArray(joinKeys) || joinKeys.length === 0 || !joinKeys.every((k) => typeof k === 'string' && k.length > 0)) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'joinKeys must be a non-empty array of strings', { joinKeys: params.joinKeys });
   }
+  const allowedJoinKeys = new Set(['time', 'seriesKey', 'series_key', 'key']);
+  for (const k of joinKeys) {
+    if (!allowedJoinKeys.has(k)) {
+      throw nodeFailCode(context, ERROR_MERGE_SCHEMA_MISMATCH, `unsupported join key "${k}"`, { joinKeys, allowed: [...allowedJoinKeys] });
+    }
+  }
   const fill = params.fill ?? 'none';
   const allowedFill = new Set(['none','ffill','bfill','linear','nearest','asof','extrapolate','resample']);
   if (!allowedFill.has(fill)) throw nodeFailCode(context, ERROR_FILL_INVALID, `unsupported fill "${fill}"`, { fill });
@@ -3571,21 +3620,41 @@ function mergeNode(context) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'merge supports at most 64 inputs', { inputCount: collected.length });
   }
   // normalize to series sets
-  let inputs = collected.map((e) => ({ ...e, value: ensureSeriesSet(e.value, context) }));
+  let inputs = collected.map((e) => {
+    const value = ensureSeriesSet(e.value, context);
+    checkSeries(value.series || [], context, { requireOrder: false });
+    return { ...e, value };
+  });
   checkMergeCompatibility(inputs, params, context);
   const wantsResample = fill === 'resample' || (params.resampleFrequency !== null && params.resampleFrequency !== undefined);
   if (wantsResample) {
     // Resample is an explicit alignment/conversion step: resample each input before join/concat.
-    inputs = inputs.map((e) => ({ ...e, value: resampleSeriesSetForMerge(e.value, params, context) }));
+    // Use a shared origin/max across all inputs so bucket grids align across series/inputs.
+    let globalOriginMs = Infinity;
+    let globalMaxMs = -Infinity;
+    for (const e of inputs) {
+      for (const s of (e.value.series || [])) {
+        for (const t of (s.timestamps_ms || [])) {
+          const n = typeof t === 'bigint' ? Number(t) : Number(t);
+          if (!Number.isFinite(n)) continue;
+          if (n < globalOriginMs) globalOriginMs = n;
+          if (n > globalMaxMs) globalMaxMs = n;
+        }
+      }
+    }
+    if (!Number.isFinite(globalOriginMs)) globalOriginMs = null;
+    if (!Number.isFinite(globalMaxMs)) globalMaxMs = null;
+    inputs = inputs.map((e) => ({ ...e, value: resampleSeriesSetForMerge(e.value, params, context, globalOriginMs, globalMaxMs) }));
   }
 
   if (mode === 'concat') {
     // Concatenate series lists. Schema compatibility: require same column shape or explicit columnUnion.
     const columnUnion = params.columnUnion === true;
     const schemaSig = (s) => {
-      const valueName = s?.metadata?.source_column || 'value';
       const df = (s?.date_features && typeof s.date_features === 'object') ? Object.keys(s.date_features).sort() : [];
-      return JSON.stringify({ valueName, dateFeatures: df });
+      // Schema compatibility for concat: date_feature column shape must match (or be unioned).
+      // source_column is per-series metadata, not a structural schema constraint for concatenation.
+      return JSON.stringify({ dateFeatures: df });
     };
     const sigs = [];
     for (const entry of inputs) {
@@ -3707,6 +3776,11 @@ function mergeNode(context) {
     const inputIndices = inputs.map((e)=>e.index);
     const leftIndex = inputIndices[0];
     const rightIndex = inputIndices[inputIndices.length-1];
+    // Key-level join semantics: do not emit spurious series for keys that do not participate.
+    const presentInput = (idx) => members.some((m) => m.entryIndex === idx);
+    if (joinType === 'inner' && !inputIndices.every((idx) => presentInput(idx))) continue;
+    if (joinType === 'left' && !presentInput(leftIndex)) continue;
+    if (joinType === 'right' && !presentInput(rightIndex)) continue;
     const keepTs = allTs.filter((t) => {
       const kk = tsKey(t);
       if (joinType === 'outer') return true;

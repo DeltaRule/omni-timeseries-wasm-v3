@@ -420,7 +420,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     'transform.split_columns',
     'Transform',
     'Split a series set into one output per selected value column, keeping shared columns.',
-    [port('data', 'Table', 'Input table or series set')],
+    [port('data', 'TimeSeriesSet', 'Input series set')],
     [],
     [
       param('valueColumns', 'JSON', false, [], 'Value/feature columns to emit as separate outputs'),
@@ -872,8 +872,8 @@ export function listNodes(filter = {}) {
 
 function isValidDynamicPortSuffix(prefix, suffix) {
   if (suffix.length === 0) return false;
-  if (prefix === 'in_') return /^\d+$/.test(suffix);
-  if (prefix === 'fold_') return /^\d+_(train|test)$/.test(suffix);
+  if (prefix === 'in_') return /^(0|[1-9]\d*)$/.test(suffix);
+  if (prefix === 'fold_') return /^(0|[1-9]\d*)_(train|test)$/.test(suffix);
   if (prefix === 'out:col:' || prefix === 'out:series:') return suffix.length > 0;
   return suffix.length > 0;
 }
