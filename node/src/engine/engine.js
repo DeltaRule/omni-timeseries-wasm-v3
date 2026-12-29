@@ -19,7 +19,7 @@
 import '../nodes/builtin.js';
 import { canonicalClone, canonicalJson, compareScalars } from '../json.js';
 import { loadWorkflow, topologicalOrder } from '../schema.js';
-import { effectiveParams, getExecutor, getNodeManifest, isCuratedExecutor } from '../registry.js';
+import { effectiveParams, getExecutor, getNodeManifest, isCuratedExecutor, resolvePortSpec } from '../registry.js';
 import { deriveSeed } from '../ids.js';
 import { SessionCache, VersionStore, cacheKey, inputPortRef, OutputVersion } from './cache.js';
 import { normalizeSettings } from './settings.js';
@@ -591,11 +591,9 @@ export class Engine {
           continue;
         }
         const result = settled.result ?? {};
-        const dynOut = Array.isArray(manifest.dynamicOutputs) ? manifest.dynamicOutputs : [];
-        const isDynOut = (port) => dynOut.some((spec) => typeof spec?.prefix === 'string' && port.startsWith(spec.prefix) && port.length > spec.prefix.length);
         let invalidPort = null;
         for (const port of Object.keys(result)) {
-          if (!manifest.outputs.some((item) => item.name === port) && !isDynOut(port)) invalidPort = port;
+          if (!resolvePortSpec(manifest, 'output', port)) invalidPort = port;
         }
         if (invalidPort !== null) {
           errors.push({

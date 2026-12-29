@@ -870,11 +870,48 @@ export function listNodes(filter = {}) {
     );
 }
 
+function hasLoneSurrogate(value) {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xDC00 && next <= 0xDFFF)) return true;
+      i++;
+    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValidEncodedPortSegment(segment) {
+  if (typeof segment !== 'string' || segment.length === 0) return false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (ch === '%') {
+      if (i + 2 >= segment.length) return false;
+      const a = segment[i + 1];
+      const b = segment[i + 2];
+      if (!/[0-9A-Fa-f]/.test(a) || !/[0-9A-Fa-f]/.test(b)) return false;
+      i += 2;
+      continue;
+    }
+    if (!/[A-Za-z0-9_.-]/.test(ch)) return false;
+  }
+  try {
+    const decoded = decodeURIComponent(segment);
+    if (hasLoneSurrogate(decoded)) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 function isValidDynamicPortSuffix(prefix, suffix) {
   if (suffix.length === 0) return false;
   if (prefix === 'in_') return /^(0|[1-9]\d*)$/.test(suffix);
   if (prefix === 'fold_') return /^(0|[1-9]\d*)_(train|test)$/.test(suffix);
-  if (prefix === 'out:col:' || prefix === 'out:series:') return suffix.length > 0;
+  if (prefix === 'out:col:' || prefix === 'out:series:') return isValidEncodedPortSegment(suffix);
   return suffix.length > 0;
 }
 

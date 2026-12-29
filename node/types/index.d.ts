@@ -24,6 +24,13 @@ export interface PortSpec {
   description: string;
 }
 
+export interface DynamicPortSpec {
+  prefix: string;
+  type: PortType;
+  optional: boolean;
+  description: string;
+}
+
 export interface ParamSpec {
   name: string;
   type: string;
@@ -65,6 +72,8 @@ export interface NodeManifest {
     | { kind: 'Curated' }
     | { kind: 'RawWasm'; export: string }
     | { kind: 'Custom' };
+  dynamicInputs?: DynamicPortSpec[];
+  dynamicOutputs?: DynamicPortSpec[];
 }
 
 export interface PortRef {

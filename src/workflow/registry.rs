@@ -276,6 +276,89 @@ pub(crate) struct NodeManifest {
     pub(crate) dynamic_outputs: Vec<DynamicPortSpec>,
 }
 
+fn is_valid_encoded_port_segment(segment: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return false;
+            }
+            let h1 = bytes[i + 1];
+            let h2 = bytes[i + 2];
+            if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        let ok = b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    // Percent-decoding must produce valid UTF-8. (Rust strings are UTF-8, but the decoded
+    // bytes could form an invalid sequence if someone encoded bad bytes.)
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut j = 0usize;
+    while j < bytes.len() {
+        if bytes[j] == b'%' {
+            let hi = (bytes[j + 1] as char).to_digit(16).unwrap() as u8;
+            let lo = (bytes[j + 2] as char).to_digit(16).unwrap() as u8;
+            decoded.push((hi << 4) | lo);
+            j += 3;
+        } else {
+            decoded.push(bytes[j]);
+            j += 1;
+        }
+    }
+    std::str::from_utf8(&decoded).is_ok()
+}
+
+fn is_valid_dynamic_port_suffix(prefix: &str, suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    match prefix {
+        "in_" => {
+            let bytes = suffix.as_bytes();
+            if bytes.is_empty() {
+                return false;
+            }
+            if bytes.len() == 1 {
+                return bytes[0].is_ascii_digit();
+            }
+            bytes[0] > b'0' && bytes[0] <= b'9' && bytes.iter().all(u8::is_ascii_digit)
+        }
+        "fold_" => {
+            // <digits>_(train|test)
+            let (n, rest) = if let Some(r) = suffix.strip_suffix("_train") {
+                (r, "_train")
+            } else if let Some(r) = suffix.strip_suffix("_test") {
+                (r, "_test")
+            } else {
+                return false;
+            };
+            let _ = rest;
+            let bytes = n.as_bytes();
+            if bytes.is_empty() {
+                return false;
+            }
+            if bytes.len() == 1 {
+                return bytes[0].is_ascii_digit();
+            }
+            bytes[0] > b'0' && bytes[0] <= b'9' && bytes.iter().all(u8::is_ascii_digit)
+        }
+        "out:col:" | "out:series:" => is_valid_encoded_port_segment(suffix),
+        _ => !suffix.is_empty(),
+    }
+}
+
 impl NodeManifest {
     /// Look up an input port.
     pub(crate) fn input(&self, name: &str) -> Option<PortSpec> {
@@ -284,6 +367,10 @@ impl NodeManifest {
         }
         self.dynamic_inputs.iter().find_map(|spec| {
             if name.starts_with(&spec.prefix) && name.len() > spec.prefix.len() {
+                let suffix = &name[spec.prefix.len()..];
+                if !is_valid_dynamic_port_suffix(&spec.prefix, suffix) {
+                    return None;
+                }
                 Some(PortSpec {
                     name: name.to_owned(),
                     ty: spec.ty,
@@ -303,6 +390,10 @@ impl NodeManifest {
         }
         self.dynamic_outputs.iter().find_map(|spec| {
             if name.starts_with(&spec.prefix) && name.len() > spec.prefix.len() {
+                let suffix = &name[spec.prefix.len()..];
+                if !is_valid_dynamic_port_suffix(&spec.prefix, suffix) {
+                    return None;
+                }
                 Some(PortSpec {
                     name: name.to_owned(),
                     ty: spec.ty,
@@ -622,11 +713,11 @@ fn curated_dynamic(
     }
 }
 
-fn dyn_port(prefix: &str, ty: PortType, description: &str) -> DynamicPortSpec {
+fn dyn_port(prefix: &str, ty: PortType, optional: bool, description: &str) -> DynamicPortSpec {
     DynamicPortSpec {
         prefix: prefix.to_owned(),
         ty,
-        optional: true,
+        optional,
         description: description.to_owned(),
     }
 }
@@ -1526,7 +1617,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
             WorkBudget::Unbounded,
             CancellationSupport::Unsupported { reason: "column split is a bounded in-memory projection".to_owned() },
             vec![],
-            vec![dyn_port("out:col:", TimeSeriesSet, "One output per selected column (out:col:<encoded column>)")],
+            vec![dyn_port("out:col:", TimeSeriesSet, false, "One output per selected column (out:col:<encoded column>)")],
         ),
         curated_dynamic(
             "transform.group_by_key",
@@ -1542,7 +1633,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
             WorkBudget::Unbounded,
             CancellationSupport::Unsupported { reason: "grouping is a bounded in-memory partition".to_owned() },
             vec![],
-            vec![dyn_port("out:series:", TimeSeriesSet, "One output per selected series key (out:series:<encoded key>)")],
+            vec![dyn_port("out:series:", TimeSeriesSet, false, "One output per selected series key (out:series:<encoded key>)")],
         ),
         curated_dynamic(
             "transform.temporal_split",
@@ -1568,7 +1659,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
             WorkBudget::Unbounded,
             CancellationSupport::Unsupported { reason: "temporal split is a bounded in-memory partition".to_owned() },
             vec![],
-            vec![dyn_port("fold_", TimeSeriesSet, "Fold outputs named fold_<i>_train / fold_<i>_test")],
+            vec![dyn_port("fold_", TimeSeriesSet, true, "Fold outputs named fold_<i>_train / fold_<i>_test")],
         ),
         curated_dynamic(
             "transform.merge",
@@ -1597,7 +1688,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
             ],
             WorkBudget::Unbounded,
             CancellationSupport::Unsupported { reason: "merge is a bounded in-memory operation".to_owned() },
-            vec![dyn_port("in_", TimeSeriesSet, "Additional merge inputs (in_0, in_1, ..., in_N)")],
+            vec![dyn_port("in_", TimeSeriesSet, true, "Additional merge inputs (in_0, in_1, ..., in_N)")],
             vec![],
         ),
     ]

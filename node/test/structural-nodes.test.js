@@ -1442,3 +1442,152 @@ test('dirty-weather fixture: split_columns exposes selected weather columns', as
   assert.ok(t.series[0].timestamps_ms.length > 0);
   assert.deepEqual(t.series[0].timestamps_ms, h.series[0].timestamps_ms);
 });
+
+test('split_columns: rejects malformed table input instead of throwing raw errors', async () => {
+  const badTables = [
+    { kind: 'Table', columns: 'nope' },
+    { kind: 'Table', columns: [null] },
+    { kind: 'Table', columns: [{ name: 'time', values: [1] }, { name: 'time', values: [2] }] },
+    { kind: 'Table', columns: [{ name: 'x', values: {} }] },
+    { kind: 'Table', row_count: 2, columns: [{ name: 'time', values: [1] }] },
+  ];
+  for (const raw0 of badTables) {
+    const result = await runWorkflow(workflow([
+      { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'split', kind: 'transform.split_columns', params: { valueColumns: ['x'] }, position: null },
+    ], [edge('e1', 'in', 'series', 'split', 'data')]), { raw0 }, { backend: 'inline' });
+    assert.equal(result.status, 'error');
+    assert.ok(result.errors?.length > 0);
+    // should be a structured error code, not an uncaught TypeError
+    assert.match(String(result.errors[0].code), /INPUT_PARSE|DUPLICATE_COLUMN|INVALID_/);
+  }
+});
+
+test('split_columns: lone-surrogate column name does not throw raw URIError', async () => {
+  const lone = 'bad\uD800col';
+  const ds = {
+    kind: 'Table',
+    row_count: 2,
+    columns: [
+      { name: 'time', type: 'Int64', values: [0, 1] },
+      { name: lone, type: 'Float64', values: [10, 20] },
+    ],
+    metadata: {},
+  };
+  // valueColumns omitted so the lone-surrogate column is selected by default and encoded into a port name.
+  const result = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'split', kind: 'transform.split_columns', params: {}, position: null },
+  ], [edge('e1', 'in', 'series', 'split', 'data')]), { raw0: ds }, { backend: 'inline' });
+  // Must not crash the process with URIError; should return structured error.
+  assert.equal(result.status, 'error');
+  assert.ok(result.errors?.length > 0);
+  assert.notEqual(result.errors[0].code, undefined);
+});
+
+test('group_by_key: lone-surrogate key does not throw raw URIError', async () => {
+  const lone = 'x\uD800y';
+  const ds = seriesSet([
+    mkSeries([['series_id', lone]], [0, 1], [1, 2], { source_column: 'value' }),
+  ]);
+  // selectedKeys=all exposes the key derived from data; key contains lone surrogate.
+  const result = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'g', kind: 'transform.group_by_key', params: { keyColumns: ['series_id'], selectedKeys: 'all' }, position: null },
+  ], [edge('e1', 'in', 'series', 'g', 'data')]), { raw0: ds }, { backend: 'inline' });
+  assert.equal(result.status, 'error');
+  assert.ok(result.errors?.length > 0);
+});
+
+test('temporal_split: cutoff+shuffle is rejected explicitly (unsupported combo)', async () => {
+  const ds = seriesSet([mkSeries([['series','value']], [0, 1, 2, 3], [10, 20, 30, 40])]);
+  const result = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'ts', kind: 'transform.temporal_split', params: { mode: 'cutoff', cutoffTime: 2, shuffle: true }, position: null },
+  ], [edge('e1', 'in', 'series', 'ts', 'data')]), { raw0: ds }, { backend: 'inline' });
+  assert.equal(result.status, 'error');
+  assert.equal(result.errors?.[0]?.code, 'TEMPORAL_SPLIT_INVALID');
+  assert.match(String(result.errors?.[0]?.message || ''), /shuffle|cutoff/i);
+});
+
+test('temporal_split: global fraction with uneven series lengths uses global reference index', async () => {
+  const ds = seriesSet([
+    mkSeries([['series','a']], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [0,1,2,3,4,5,6,7,8,9]),
+    mkSeries([['series','b']], [0, 1, 2, 3, 4], [10,11,12,13,14]),
+  ]);
+  const result = await runOk(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'ts', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.8, seriesMode: 'global' }, position: null },
+  ], [edge('e1', 'in', 'series', 'ts', 'data')]), { raw0: ds });
+  const train = result.outputs.ts.train;
+  const test = result.outputs.ts.test;
+  // Reference series has length 10, global index = floor(10*0.8)=8.
+  // Series a (len 10) should get 8 train / 2 test.
+  // Series b (len 5) should be clamped to global index 8 => 5 train / 0 test (not per-series 4/1).
+  const aTrain = train.series.find(s => String(s.metadata.key).includes('a'));
+  const aTest = test.series.find(s => String(s.metadata.key).includes('a'));
+  const bTrain = train.series.find(s => String(s.metadata.key).includes('b'));
+  const bTest = test.series.find(s => String(s.metadata.key).includes('b'));
+  assert.equal(aTrain.values.length, 8);
+  assert.equal(aTest.values.length, 2);
+  assert.equal(bTrain.values.length, 5);
+  assert.equal(bTest.values.length, 0);
+});
+
+test('temporal_split: group mode rejects gap and groupColumn length mismatch', async () => {
+  const exec = getExecutor('transform.temporal_split', 1);
+  const node = { id: 'ts', kind: 'transform.temporal_split' };
+  const ds = seriesSet([
+    { ...mkSeries([['series','value']], [0,1,2], [1,2,3]), date_features: { grp: ['a','a'] } }, // length mismatch
+  ]);
+  await assert.rejects(
+    async () => exec({ node, params: { mode: 'group', groupColumn: 'grp' }, inputs: { data: ds } }),
+    { code: 'TEMPORAL_SPLIT_INVALID' }
+  );
+
+  const ds2 = seriesSet([
+    { ...mkSeries([['series','value']], [0,1,2,3], [1,2,3,4]), date_features: { grp: ['a','a','b','b'] } },
+  ]);
+  await assert.rejects(
+    async () => exec({ node, params: { mode: 'group', groupColumn: 'grp', gap: 1 }, inputs: { data: ds2 } }),
+    { code: 'TEMPORAL_SPLIT_INVALID' }
+  );
+});
+
+test('merge: resample preserves bigint timestamps', async () => {
+  const exec = getExecutor('transform.merge', 1);
+  const a = seriesSet([mkSeries([['series','a']], [0n, 10n, 20n], [1, 2, 3], { source_column: 'a', frequency: '10ms' })]);
+  const b = seriesSet([mkSeries([['series','b']], [0n, 10n, 20n], [4, 5, 6], { source_column: 'b', frequency: '10ms' })]);
+  const out = await exec({
+    params: { mode: 'join', joinType: 'outer', joinKeys: ['time'], fill: 'resample', resampleFrequency: '10ms', resampleAggregation: 'last' },
+    inputs: { in_0: a, in_1: b },
+  });
+  const ts = out.data.series[0].timestamps_ms;
+  assert.ok(ts.length > 0);
+  assert.equal(typeof ts[0], 'bigint');
+  assert.deepEqual(ts, [0n, 10n, 20n]);
+});
+
+test('merge: suffix collision on same-input duplicate members does not silently overwrite', async () => {
+  // Bypass input validation to simulate same-input duplicate members contributing same column name.
+  const exec = getExecutor('transform.merge', 1);
+  const mk = (vals) => ({ kind: 'TimeSeriesSet', series: [{ metadata: { key: [['series','s1']], unit: null, timezone: null, frequency: null, source_column: 'v', labels: {} }, timestamps_ms: [0,1], values: vals }] });
+  const ctx = {
+    params: { mode: 'join', joinType: 'outer', joinKeys: ['time'], columnCollisionPolicy: 'suffix' },
+    inputs: {
+      in_0: { kind: 'TimeSeriesSet', series: [mk([1,2]).series[0], mk([3,4]).series[0]] },
+      in_1: mk([5,6]),
+    },
+  };
+  const out = await exec(ctx);
+  const s = out.data.series[0];
+  const df = s.date_features || {};
+  const keys = Object.keys(df);
+  assert.ok(keys.length >= 2, `expected >=2 suffixed columns, got ${JSON.stringify(keys)}`);
+  const allVals = [s.values, ...keys.map(k => df[k])];
+  const serialized = JSON.stringify(allVals);
+  assert.ok(serialized.includes('3'));
+  assert.ok(serialized.includes('4'));
+  assert.ok(serialized.includes('5'));
+  assert.ok(serialized.includes('6'));
+});

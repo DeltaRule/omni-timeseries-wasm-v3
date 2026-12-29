@@ -950,11 +950,17 @@ function ensureTable(value, context) {
 }
 
 function cloneSeriesSet(payload) {
-  return JSON.parse(JSON.stringify(payload, (k, v) => {
-    if (typeof v === 'bigint') return Number(v);
-    if (typeof v === 'number' && Number.isNaN(v)) return 'NaN';
-    return v;
-  }));
+  if (payload === null || payload === undefined) return payload;
+  try {
+    return structuredClone(payload);
+  } catch (_e) {
+    // Fallback: preserve as much as possible; bigint precision may be lost here.
+    return JSON.parse(JSON.stringify(payload, (k, v) => {
+      if (typeof v === 'bigint') return v.toString();
+      if (typeof v === 'number' && Number.isNaN(v)) return 'NaN';
+      return v;
+    }));
+  }
 }
 
 function getSeriesValueColumns(seriesItem) {
@@ -2628,9 +2634,55 @@ function shuffledIndices(n, seed) {
   return arr;
 }
 
+function hasLoneSurrogate(value) {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xDC00 && next <= 0xDFFF)) return true;
+      i++;
+    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function encodePortSegment(value) {
   // encodeURIComponent leaves !'()*~ unescaped, but port names only allow [A-Za-z0-9_.:%-] plus ':' / '%'.
-  return encodeURIComponent(String(value)).replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+  // It also throws URIError on lone surrogates; reject them explicitly with a clean error.
+  const s = String(value);
+  if (hasLoneSurrogate(s)) {
+    const err = new Error(`invalid dynamic port segment: lone surrogate`);
+    err.code = 'INVALID_INPUT';
+    throw err;
+  }
+  return encodeURIComponent(s).replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function isValidEncodedPortSegment(segment) {
+  if (typeof segment !== 'string' || segment.length === 0) return false;
+  // Only allow chars that validatePortName permits and percent-encoding must be well-formed.
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (ch === '%') {
+      if (i + 2 >= segment.length) return false;
+      const a = segment[i + 1];
+      const b = segment[i + 2];
+      if (!/[0-9A-Fa-f]/.test(a) || !/[0-9A-Fa-f]/.test(b)) return false;
+      i += 2;
+      continue;
+    }
+    if (!/[A-Za-z0-9_.-]/.test(ch)) return false;
+  }
+  // Reject malformed UTF-8 / lone surrogate decoded forms.
+  try {
+    const decoded = decodeURIComponent(segment);
+    if (hasLoneSurrogate(decoded)) return false;
+  } catch {
+    return false;
+  }
+  return true;
 }
 
 function normalizeColumnName(name, context) {
@@ -2708,9 +2760,41 @@ function splitColumnsNode(context) {
   const includeSeriesMetadata = params.includeSeriesMetadata !== false;
 
   // Table-native path (preserves multi-column semantics)
-  if (raw.kind === 'Table' && Array.isArray(raw.columns)) {
+  if (raw.kind === 'Table') {
+    if (!Array.isArray(raw.columns)) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, 'Table input columns must be an array', { path: 'data.columns' });
+    }
     const table = raw;
-    const cols = table.columns || [];
+    const cols = table.columns;
+    const seenNames = new Set();
+    for (let i = 0; i < cols.length; i++) {
+      const c = cols[i];
+      if (!c || typeof c !== 'object' || Array.isArray(c)) {
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, `Table column at index ${i} must be an object`, { index: i });
+      }
+      if (typeof c.name !== 'string' || c.name.trim() === '') {
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, `Table column at index ${i} must have a non-empty string name`, { index: i });
+      }
+      if (seenNames.has(c.name)) {
+        throw nodeFailCode(context, ERROR_DUPLICATE_COLUMN, `duplicate table column "${c.name}"`, { column: c.name });
+      }
+      seenNames.add(c.name);
+      if (!Array.isArray(c.values)) {
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, `Table column "${c.name}" values must be an array`, { column: c.name });
+      }
+    }
+    const declaredRowCount = table.row_count;
+    const n = declaredRowCount ?? (cols[0]?.values?.length ?? 0);
+    if (declaredRowCount !== undefined && declaredRowCount !== null) {
+      if (!Number.isInteger(declaredRowCount) || declaredRowCount < 0) {
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, 'Table row_count must be a non-negative integer', { row_count: declaredRowCount });
+      }
+    }
+    for (const c of cols) {
+      if (c.values.length !== n) {
+        throw nodeFailCode(context, ERROR_INPUT_PARSE, `Table column "${c.name}" length ${c.values.length} does not match row_count ${n}`, { column: c.name, length: c.values.length, row_count: n });
+      }
+    }
     const byName = new Map(cols.map((c) => [c.name, c]));
     const names = cols.map((c) => c.name);
     let sharedColumns;
@@ -2743,7 +2827,6 @@ function splitColumnsNode(context) {
       || cols.find((c) => /^(time|timestamp|timestamps_ms|date|datetime|ts)$/i.test(c.name) && !String(c.name).startsWith('date_'))
       || cols.find((c) => c.type === 'Int64' && /time|ts|timestamp|datetime/i.test(c.name) && !String(c.name).startsWith('date_'))
       || null;
-    const n = table.row_count ?? (cols[0]?.values?.length ?? 0);
     const timestamps = timeCol ? (timeCol.values || []).slice() : Array.from({ length: n }, (_, i) => i);
 
     const outputs = {};
@@ -3112,7 +3195,10 @@ function temporalSplitNode(context) {
 
   const seriesList = input.series || [];
   const warnings = [];
-  if (shuffle && (mode === 'kfold' || mode === 'rolling' || mode === 'fraction' || mode === 'cutoff')) {
+  if (shuffle && mode === 'cutoff') {
+    throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'shuffle=true is not supported with cutoff mode; use an explicit fraction/kfold/rolling shuffle or disable shuffle', { mode, shuffle });
+  }
+  if (shuffle && (mode === 'kfold' || mode === 'rolling' || mode === 'fraction')) {
     // Deterministic shuffle is allowed only when explicitly requested; warn about leakage risk.
     warnings.push({ code: ERROR_LEAKAGE_RISK, message: 'shuffle=true on temporal split can leak future information; ensure this is intentional and deterministic.' });
   }
@@ -3177,6 +3263,7 @@ function temporalSplitNode(context) {
 
   if (mode === 'group') {
     if (typeof groupColumn !== 'string' || groupColumn === '') throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'group mode requires groupColumn string', { groupColumn });
+    if (gap !== 0) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'gap is not supported for group mode', { gap, mode });
     // Split by group column values: deterministic - sort group values, last group(s) become test.
     // Use trainFraction to decide split of groups.
     const groupValues = [];
@@ -3185,6 +3272,10 @@ function temporalSplitNode(context) {
       const df = s?.date_features && typeof s.date_features === 'object' ? s.date_features : {};
       const arr = df[groupColumn];
       if (!Array.isArray(arr)) throw nodeFailCode(context, ERROR_COLUMN_MISSING, `groupColumn "${groupColumn}" not found`, { column: groupColumn });
+      const n = (s.timestamps_ms || []).length;
+      if (arr.length !== n) {
+        throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, `groupColumn "${groupColumn}" length ${arr.length} does not match series length ${n}`, { column: groupColumn, length: arr.length, expected: n, series: seriesKeyOf(s) });
+      }
       for (const v of arr) {
         const key = String(v);
         if (!groupSet.has(key)) { groupSet.add(key); groupValues.push(key); }
@@ -3192,6 +3283,7 @@ function temporalSplitNode(context) {
     }
     const sortedGroups = groupValues.slice().sort();
     const frac = (typeof trainFraction === 'number' && trainFraction > 0 && trainFraction < 1) ? trainFraction : 0.8;
+    if (sortedGroups.length < 2) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'group mode requires at least 2 distinct group values', { groupColumn, groupCount: sortedGroups.length });
     const cut = Math.max(1, Math.min(sortedGroups.length - 1, Math.floor(sortedGroups.length * frac)));
     const trainGroups = new Set(sortedGroups.slice(0, cut));
     const testGroups = new Set(sortedGroups.slice(cut));
@@ -3230,8 +3322,11 @@ function temporalSplitNode(context) {
           splitIndex = testHorizon !== null ? Math.max(0, n - testHorizon) : Math.floor(n * trainFraction);
         }
       } else if (mode === 'fraction') {
-        // global splitIndex was computed against ref series length; clamp per series
-        splitIndex = testHorizon !== null ? Math.max(0, n - testHorizon) : Math.floor(n * trainFraction);
+        // seriesMode=global: honor the reference/global split index (clamp to this series length).
+        splitIndex = Math.max(0, Math.min(n, global?.splitIndex ?? 0));
+      } else if (mode === 'cutoff') {
+        // seriesMode=global: same cutoff timestamp applies to all series.
+        splitTs = global?.splitTs ?? cutoffTime;
       }
 
       let trainMask;
@@ -3554,10 +3649,108 @@ function resampleSeriesSetForMerge(seriesSet, params, context, globalOriginMs = 
     throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported resampleAggregation "${aggregation}"`, { aggregation });
   }
   const out = cloneSeriesSet(seriesSet);
+  const toNum = (t) => typeof t === 'bigint' ? Number(t) : Number(t);
+  const isIntLike = (n) => Number.isFinite(n) && Math.floor(n) === n;
   for (const s of (out.series || [])) {
-    const times = (s.timestamps_ms || []).map((t) => typeof t === 'bigint' ? Number(t) : Number(t));
+    const rawTimes = (s.timestamps_ms || []).slice();
     const vals = (s.values || []).slice();
-    if (times.length === 0) continue;
+    if (rawTimes.length === 0) continue;
+    const useBigInt = rawTimes.some((t) => typeof t === 'bigint')
+      && isIntLike(freqMs)
+      && rawTimes.every((t) => typeof t === 'bigint' || (Number.isInteger(t) && Number.isFinite(t)))
+      && (globalOriginMs === null || globalOriginMs === undefined || typeof globalOriginMs === 'bigint' || isIntLike(Number(globalOriginMs)))
+      && (globalMaxMs === null || globalMaxMs === undefined || typeof globalMaxMs === 'bigint' || isIntLike(Number(globalMaxMs)));
+
+    if (useBigInt) {
+      const freqB = BigInt(Math.trunc(freqMs));
+      if (freqB <= 0n) throw nodeFailCode(context, ERROR_RESAMPLE_FREQUENCY_INVALID, 'resampleFrequency must be positive', { resampleFrequency: params.resampleFrequency });
+      const timesB = rawTimes.map((t) => typeof t === 'bigint' ? t : BigInt(Math.trunc(Number(t))));
+      let minT = timesB[0];
+      let maxT = timesB[0];
+      for (const t of timesB) { if (t < minT) minT = t; if (t > maxT) maxT = t; }
+      const originB = (typeof globalOriginMs === 'bigint') ? globalOriginMs
+        : (typeof globalOriginMs === 'number' && Number.isFinite(globalOriginMs)) ? BigInt(Math.trunc(globalOriginMs))
+        : minT;
+      const gMaxB = (typeof globalMaxMs === 'bigint') ? globalMaxMs
+        : (typeof globalMaxMs === 'number' && Number.isFinite(globalMaxMs)) ? BigInt(Math.trunc(globalMaxMs))
+        : maxT;
+      const rangeMax = maxT > gMaxB ? maxT : gMaxB;
+      const floorDiv = (a, b) => {
+        // floor division for bigint (b > 0)
+        if (a >= 0n) return a / b;
+        const r = (-a) % b;
+        return -((-a) / b) - (r === 0n ? 0n : 1n);
+      };
+      const startBucket = floorDiv(minT - originB, freqB);
+      const endBucket = floorDiv(rangeMax - originB, freqB);
+      const bucketCount = endBucket - startBucket + 1n;
+      if (bucketCount > 200000n) {
+        throw nodeFailCode(context, ERROR_RESAMPLE_FREQUENCY_INVALID, `resample would create ${bucketCount.toString()} buckets; choose a coarser frequency or narrower range`, { frequency: params.resampleFrequency, bucketCount: bucketCount.toString() });
+      }
+      const buckets = new Map();
+      const dfSrc = (s.date_features && typeof s.date_features === 'object') ? s.date_features : {};
+      const dfBuckets = new Map();
+      for (const name of Object.keys(dfSrc)) dfBuckets.set(name, new Map());
+      for (let i = 0; i < timesB.length; i++) {
+        const t = timesB[i];
+        const b = floorDiv(t - originB, freqB) * freqB + originB;
+        const key = b.toString();
+        if (!buckets.has(key)) buckets.set(key, { t: b, vals: [] });
+        buckets.get(key).vals.push(vals[i]);
+        for (const name of Object.keys(dfSrc)) {
+          const arr = Array.isArray(dfSrc[name]) ? dfSrc[name] : [];
+          const m = dfBuckets.get(name);
+          if (!m.has(key)) m.set(key, []);
+          m.get(key).push(arr[i]);
+        }
+      }
+      const newTimes = [];
+      const newVals = [];
+      const newDf = {};
+      for (const name of Object.keys(dfSrc)) newDf[name] = [];
+      for (let bi = startBucket; bi <= endBucket; bi++) {
+        const t = originB + bi * freqB;
+        const key = t.toString();
+        newTimes.push(t);
+        const arr = (buckets.get(key)?.vals) || [];
+        const nums = arr.filter((v) => typeof v === 'number' && Number.isFinite(v));
+        let outVal = null;
+        if (arr.length === 0) outVal = null;
+        else {
+          switch (aggregation) {
+            case 'sum': outVal = nums.length ? nums.reduce((a,b)=>a+b,0) : null; break;
+            case 'min': outVal = nums.length ? Math.min(...nums) : null; break;
+            case 'max': outVal = nums.length ? Math.max(...nums) : null; break;
+            case 'count': outVal = arr.length; break;
+            case 'last': { let last = null; for (let j=arr.length-1;j>=0;j--) { if (arr[j]!==null&&arr[j]!==undefined) { last=arr[j]; break; } } outVal = last; break; }
+            case 'mean': default: outVal = nums.length ? nums.reduce((a,b)=>a+b,0) / nums.length : null; break;
+          }
+        }
+        newVals.push(outVal);
+        for (const name of Object.keys(dfSrc)) {
+          const darr = (dfBuckets.get(name)?.get(key)) || [];
+          const dnums = darr.filter((v) => typeof v === 'number' && Number.isFinite(v));
+          let dv = null;
+          if (darr.length === 0) dv = null;
+          else if (aggregation === 'count') dv = darr.length;
+          else if (aggregation === 'last') { for (let j=darr.length-1;j>=0;j--) { if (darr[j]!==null && darr[j]!==undefined) { dv=darr[j]; break; } } }
+          else if (aggregation === 'sum') dv = dnums.length ? dnums.reduce((a,b)=>a+b,0) : null;
+          else if (aggregation === 'min') dv = dnums.length ? Math.min(...dnums) : null;
+          else if (aggregation === 'max') dv = dnums.length ? Math.max(...dnums) : null;
+          else dv = dnums.length ? dnums.reduce((a,b)=>a+b,0) / dnums.length : (darr.find((v)=>v!==null&&v!==undefined) ?? null);
+          newDf[name].push(dv);
+        }
+      }
+      s.timestamps_ms = newTimes;
+      s.values = newVals;
+      if (Object.keys(newDf).length > 0) s.date_features = newDf;
+      if (s.metadata && typeof s.metadata === 'object') {
+        s.metadata = { ...s.metadata, frequency: params.resampleFrequency ?? s.metadata.frequency ?? null };
+      }
+      continue;
+    }
+
+    const times = rawTimes.map(toNum);
     let minT = Infinity;
     let maxT = -Infinity;
     for (const t of times) {
@@ -3567,8 +3760,11 @@ function resampleSeriesSetForMerge(seriesSet, params, context, globalOriginMs = 
     }
     if (!Number.isFinite(minT) || !Number.isFinite(maxT)) continue;
     // Use a shared origin across all inputs/series when provided so bucket grids align.
-    const origin = (typeof globalOriginMs === 'number' && Number.isFinite(globalOriginMs)) ? globalOriginMs : minT;
-    const rangeMax = (typeof globalMaxMs === 'number' && Number.isFinite(globalMaxMs)) ? Math.max(maxT, globalMaxMs) : maxT;
+    const origin = (typeof globalOriginMs === 'number' && Number.isFinite(globalOriginMs)) ? globalOriginMs
+      : (typeof globalOriginMs === 'bigint') ? Number(globalOriginMs) : minT;
+    const rangeMaxRaw = (typeof globalMaxMs === 'number' && Number.isFinite(globalMaxMs)) ? globalMaxMs
+      : (typeof globalMaxMs === 'bigint') ? Number(globalMaxMs) : maxT;
+    const rangeMax = Math.max(maxT, rangeMaxRaw);
     const startBucket = Math.floor((minT - origin) / freqMs);
     const endBucket = Math.floor((rangeMax - origin) / freqMs);
     const bucketCount = endBucket - startBucket + 1;
@@ -3707,20 +3903,51 @@ function mergeNode(context) {
   if (wantsResample) {
     // Resample is an explicit alignment/conversion step: resample each input before join/concat.
     // Use a shared origin/max across all inputs so bucket grids align across series/inputs.
-    let globalOriginMs = Infinity;
-    let globalMaxMs = -Infinity;
+    let globalOriginMs = null;
+    let globalMaxMs = null;
+    let sawBigIntTs = false;
+    let sawNumberTs = false;
     for (const e of inputs) {
       for (const s of (e.value.series || [])) {
         for (const t of (s.timestamps_ms || [])) {
-          const n = typeof t === 'bigint' ? Number(t) : Number(t);
-          if (!Number.isFinite(n)) continue;
-          if (n < globalOriginMs) globalOriginMs = n;
-          if (n > globalMaxMs) globalMaxMs = n;
+          if (typeof t === 'bigint') {
+            sawBigIntTs = true;
+            if (globalOriginMs === null || (typeof globalOriginMs === 'bigint' ? t < globalOriginMs : t < BigInt(Math.trunc(Number(globalOriginMs))))) {
+              // store as bigint when any bigint seen
+            }
+            if (typeof globalOriginMs !== 'bigint') {
+              // convert existing numeric origin/max to bigint domain only when safe
+              globalOriginMs = (globalOriginMs === null) ? t : (BigInt(Math.trunc(Number(globalOriginMs))) < t ? BigInt(Math.trunc(Number(globalOriginMs))) : t);
+              globalMaxMs = (globalMaxMs === null) ? t : (BigInt(Math.trunc(Number(globalMaxMs))) > t ? BigInt(Math.trunc(Number(globalMaxMs))) : t);
+            } else {
+              if (t < globalOriginMs) globalOriginMs = t;
+              if (t > globalMaxMs) globalMaxMs = t;
+            }
+          } else {
+            const n = Number(t);
+            if (!Number.isFinite(n)) continue;
+            sawNumberTs = true;
+            if (sawBigIntTs) {
+              // keep bigint min/max; compare as numbers for mixed case
+              const bt = BigInt(Math.trunc(n));
+              if (typeof globalOriginMs !== 'bigint') { globalOriginMs = bt; globalMaxMs = bt; }
+              else { if (bt < globalOriginMs) globalOriginMs = bt; if (bt > globalMaxMs) globalMaxMs = bt; }
+            } else {
+              if (globalOriginMs === null || n < globalOriginMs) globalOriginMs = n;
+              if (globalMaxMs === null || n > globalMaxMs) globalMaxMs = n;
+            }
+          }
         }
       }
     }
-    if (!Number.isFinite(globalOriginMs)) globalOriginMs = null;
-    if (!Number.isFinite(globalMaxMs)) globalMaxMs = null;
+    // Prefer bigint origin/max only when all timestamps were bigint-safe; resample function decides.
+    if (sawBigIntTs && !sawNumberTs) {
+      // keep bigint
+    } else if (sawBigIntTs && sawNumberTs) {
+      // mixed: prefer numeric to avoid precision surprises in bigint math
+      if (typeof globalOriginMs === 'bigint') globalOriginMs = Number(globalOriginMs);
+      if (typeof globalMaxMs === 'bigint') globalMaxMs = Number(globalMaxMs);
+    }
     inputs = inputs.map((e) => ({ ...e, value: resampleSeriesSetForMerge(e.value, params, context, globalOriginMs, globalMaxMs) }));
   }
 
@@ -3905,7 +4132,12 @@ function mergeNode(context) {
             // error means error on collision
             throw nodeFailCode(context, ERROR_MERGE_SCHEMA_MISMATCH, `column collision on "${col}"`, { column: col });
           } else if (columnCollisionPolicy === 'suffix') {
-            const newName = `${col}__in${m.entryIndex}`;
+            let newName = `${col}__in${m.entryIndex}`;
+            if (columnValues.has(newName)) {
+              let n = 2;
+              while (columnValues.has(`${newName}__${n}`)) n++;
+              newName = `${newName}__${n}`;
+            }
             columnValues.set(newName, aligned);
             columnSourceCount.set(newName, 1);
           } else {
