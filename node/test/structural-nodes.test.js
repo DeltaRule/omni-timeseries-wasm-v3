@@ -147,6 +147,16 @@ test('group_by_key: TOO_MANY_SERIES when all exceeds maxDynamicOutputs', async (
   assert.equal(result.errors[0].code, 'TOO_MANY_SERIES');
 });
 
+test('group_by_key: duplicate keyColumns rejected (no silent semantic change)', async () => {
+  const ds = seriesSet([mkSeries([['series_id', 'A']], [0, 1], [1, 2])]);
+  const result = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'g', kind: 'transform.group_by_key', params: { keyColumns: ['series_id', 'series_id'] }, position: null },
+  ], [edge('e1', 'in', 'series', 'g', 'data')]), { raw0: ds }, { backend: 'inline' });
+  assert.equal(result.status, 'error');
+  assert.equal(result.errors[0].code, 'DUPLICATE_COLUMN');
+});
+
 test('temporal_split: fraction mode produces train/test with splitRole', async () => {
   const ds = seriesSet([mkSeries('a', [0, 1, 2, 3, 4], [10, 20, 30, 40, 50])]);
   const result = await runOk(workflow([
@@ -500,21 +510,36 @@ test('merge: deterministic by input port index and fill report counts present', 
   const r1 = await runOk(wf, { a: a, b: b });
   const r2 = await runOk(wf, { a: a, b: b });
   assert.deepEqual(r1.outputs.m.data, r2.outputs.m.data);
-  assert.ok(r1.outputs.m.data.merge_report);
+  // fill report contract: per-series column fill counts
+  const report = r1.outputs.m.data.merge_report;
+  assert.ok(report && Array.isArray(report.fill), 'merge_report.fill must be an array');
+  assert.equal(report.fill.length, 1);
+  const seriesReport = report.fill[0];
+  // v: [1, null] -> ffill => [1,1] (1 filled, 0 remaining nulls)
+  assert.deepEqual(seriesReport.v, { filled: 1, nulls: 0 });
+  // w: [null, 2] -> ffill cannot fill leading null (0 filled, 1 remaining null)
+  assert.deepEqual(seriesReport.w, { filled: 0, nulls: 1 });
 });
 
 test('temporal_split: invalid params produce TEMPORAL_SPLIT_INVALID', async () => {
   const ds = seriesSet([mkSeries('a',[0,1,2],[1,2,3])]);
-  try {
-    const bad = await runWorkflow(workflow([
-      { id: 'in', kind: 'input.timeseries', params: {}, position: null },
-      { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'nope' }, position: null },
-    ], [edge('e1','in','series','sp','data')]), { raw0: ds }, { backend: 'inline' });
-    assert.equal(bad.status, 'error');
-    assert.ok(['TEMPORAL_SPLIT_INVALID','INVALID_PARAM'].includes(bad.errors[0].code), bad.errors[0].code);
-  } catch (e) {
-    assert.ok(['TEMPORAL_SPLIT_INVALID','INVALID_PARAM','UNKNOWN_NODE_TYPE'].includes(e.code) || /expected one of/.test(String(e.message)));
-  }
+  // cutoff mode requires cutoffTime -> runtime validation
+  const bad = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'cutoff' }, position: null },
+  ], [edge('e1','in','series','sp','data')]), { raw0: ds }, { backend: 'inline' });
+  assert.equal(bad.status, 'error');
+  assert.equal(bad.errors[0].code, 'TEMPORAL_SPLIT_INVALID');
+});
+
+test('temporal_split: non-integer numeric cutoffTime is rejected (no silent truncation)', async () => {
+  const ds = seriesSet([mkSeries('a',[0,1000,2000,3000],[1,2,3,4])]);
+  const bad = await runWorkflow(workflow([
+    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+    { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'cutoff', cutoffTime: 1500.5 }, position: null },
+  ], [edge('e1','in','series','sp','data')]), { raw0: ds }, { backend: 'inline' });
+  assert.equal(bad.status, 'error');
+  assert.equal(bad.errors[0].code, 'TEMPORAL_SPLIT_INVALID');
 });
 
 
@@ -598,6 +623,53 @@ test('leakage lint: warns when fit-dependent node consumes full data before temp
   const v3 = validateWorkflow(wf3);
   const warnings3 = (v3.warnings || []).filter(w => w.code === 'LEAKAGE_RISK' && w.nodeId === 'norm');
   assert.equal(warnings3.length, 0, 'fitOn=train on train split should not be flagged');
+});
+
+test('leakage lint: imputation is linted and Predict internal holdout is exempt', () => {
+  // Imputation consuming full/pre-split data before temporal split must be flagged.
+  const imputeBeforeSplit = {
+    nodes: [
+      { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'imp', kind: 'clean.impute', params: {}, position: null },
+      { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.8 }, position: null },
+    ],
+    edges: [
+      { id: 'e1', from: { node: 'in', port: 'series' }, to: { node: 'imp', port: 'data' } },
+      { id: 'e2', from: { node: 'imp', port: 'data' }, to: { node: 'sp', port: 'data' } },
+    ],
+  };
+  const w1 = lintWorkflow(imputeBeforeSplit).filter(w => w.code === 'LEAKAGE_RISK');
+  assert.ok(w1.some(w => w.nodeId === 'imp'), 'expected LEAKAGE_RISK for imputation on full/pre-split data');
+
+  // Imputation consuming test split output must be flagged.
+  const imputeOnTest = {
+    nodes: [
+      { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.8 }, position: null },
+      { id: 'imp', kind: 'transform.impute', params: {}, position: null },
+    ],
+    edges: [
+      { id: 'e1', from: { node: 'in', port: 'series' }, to: { node: 'sp', port: 'data' } },
+      { id: 'e2', from: { node: 'sp', port: 'test' }, to: { node: 'imp', port: 'data' } },
+    ],
+  };
+  const w2 = lintWorkflow(imputeOnTest).filter(w => w.code === 'LEAKAGE_RISK');
+  assert.ok(w2.some(w => w.nodeId === 'imp' && String(w.message).includes('test')), 'expected LEAKAGE_RISK for imputation on test data');
+
+  // Predict internal holdout is exempt (must not be flagged even when fed full/pre-split data).
+  const predictExempt = {
+    nodes: [
+      { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'pred', kind: 'model.predict', params: {}, position: null },
+      { id: 'sp', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.8 }, position: null },
+    ],
+    edges: [
+      { id: 'e1', from: { node: 'in', port: 'series' }, to: { node: 'pred', port: 'data' } },
+      { id: 'e2', from: { node: 'in', port: 'series' }, to: { node: 'sp', port: 'data' } },
+    ],
+  };
+  const w3 = lintWorkflow(predictExempt).filter(w => w.code === 'LEAKAGE_RISK' && w.nodeId === 'pred');
+  assert.equal(w3.length, 0, 'Predict internal holdout must be exempt from leakage lint');
 });
 
 test('merge/join determinism property: same inputs produce identical outputs across random cases', async () => {

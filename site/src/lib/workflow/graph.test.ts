@@ -344,6 +344,58 @@ describe("graph reconciliation", () => {
     expect(restored.edges.find((e) => e.id === "e2")!.invalidReason ?? null).toBeNull();
   });
 
+  it("encodes dynamic split/group port names like runtime (encodes !'()*~)", () => {
+    const splitManifest: NodeManifest = {
+      name: "transform.split_columns",
+      category: "Transform",
+      description: "split",
+      inputs: [{ name: "data", type: "Table", optional: false, description: "" }],
+      outputs: [],
+      params: [],
+      source: { kind: "Curated" },
+      dynamicOutputs: [{ prefix: "out:col:", type: "TimeSeriesSet", optional: false, description: "col" }],
+    };
+    const groupManifest: NodeManifest = {
+      name: "transform.group_by_key",
+      category: "Transform",
+      description: "group",
+      inputs: [{ name: "data", type: "TimeSeriesSet", optional: false, description: "" }],
+      outputs: [{ name: "partitioned", type: "TimeSeriesSet", optional: false, description: "" }],
+      params: [],
+      source: { kind: "Curated" },
+      dynamicOutputs: [{ prefix: "out:series:", type: "TimeSeriesSet", optional: false, description: "series" }],
+    };
+    const sinkManifest = manifest("sink", [{ name: "series", type: "TimeSeriesSet", optional: false, description: "" }]);
+    const lookup = manifestMap([splitManifest, groupManifest, sinkManifest]);
+
+    // split_columns: chars that raw encodeURIComponent leaves unescaped must be encoded.
+    const colName = "temp C!(ok)'*~";
+    const g1: WorkflowGraph = {
+      nodes: [
+        { id: "s", kind: "transform.split_columns", params: { valueColumns: [colName] }, position: { x: 0, y: 0 } },
+        { id: "t", kind: "sink", params: {}, position: { x: 0, y: 0 } },
+      ],
+      edges: [
+        { id: "e1", from: { node: "s", port: "out:col:temp%20C%21%28ok%29%27%2A%7E" }, to: { node: "t", port: "series" } },
+      ],
+    };
+    const r1 = reconcileEdges(g1, lookup);
+    expect(r1.edges[0].invalidReason ?? null).toBeNull();
+
+    // group_by_key: same chars inside selected key value (double-encoded through key+port encoding).
+    const g2: WorkflowGraph = {
+      nodes: [
+        { id: "g", kind: "transform.group_by_key", params: { keyColumns: ["region"], selectedKeys: ["US east!"] }, position: { x: 0, y: 0 } },
+        { id: "t", kind: "sink", params: {}, position: { x: 0, y: 0 } },
+      ],
+      edges: [
+        { id: "e1", from: { node: "g", port: "out:series:region%3DUS%2520east%2521" }, to: { node: "t", port: "series" } },
+      ],
+    };
+    const r2 = reconcileEdges(g2, lookup);
+    expect(r2.edges[0].invalidReason ?? null).toBeNull();
+  });
+
   it("invalidates removed merge dynamic input ports but preserves edges for undo", () => {
     const mergeManifest: NodeManifest = {
       name: "transform.merge",

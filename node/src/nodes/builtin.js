@@ -2904,6 +2904,7 @@ function groupByKeyNode(context) {
   const keyColumns = Array.isArray(params.keyColumns) && params.keyColumns.length > 0 ? params.keyColumns : ['series_id'];
   if (keyColumns.length > 100) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'keyColumns exceeds maximum of 100', { count: keyColumns.length });
   for (const k of keyColumns) normalizeColumnName(k, context);
+  uniqueStrings(keyColumns, context, ERROR_DUPLICATE_COLUMN, 'keyColumn');
   const selectedKeys = params.selectedKeys ?? 'all';
   const maxDynamicOutputs = Number.isInteger(params.maxDynamicOutputs) ? params.maxDynamicOutputs : 50;
   if (maxDynamicOutputs < 0 || maxDynamicOutputs > 1000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'maxDynamicOutputs must be between 0 and 1000', { maxDynamicOutputs });
@@ -3005,8 +3006,10 @@ function toTimestampMs(value, context, name) {
   if (value === null || value === undefined) return null;
   if (typeof value === 'bigint') return value;
   if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, `${name} must be a finite timestamp`, { [name]: value });
-    return Math.trunc(value);
+    if (!Number.isFinite(value) || !Number.isInteger(value)) {
+      throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, `${name} must be a finite integer timestamp (ms)`, { [name]: value });
+    }
+    return value;
   }
   if (typeof value === 'string') {
     const s = value.trim();

@@ -35,7 +35,8 @@ function normalizeSelectedKeyForMatch(key: unknown): string | null {
 }
 
 function encodeDynamicSuffix(value: string): string {
-  return encodeURIComponent(value);
+  // encodeURIComponent leaves !'()*~ unescaped, but port names only allow [A-Za-z0-9_.:%-] plus ':' / '%'.
+  return encodeURIComponent(value).replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
 function percentEncodeLabelPart(text: string): string {
