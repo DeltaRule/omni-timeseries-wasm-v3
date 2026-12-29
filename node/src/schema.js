@@ -706,6 +706,34 @@ export function lintWorkflow(workflow) {
   }
   const hasTemporalSplit = workflow.nodes.some((n) => n && n.kind === 'transform.temporal_split');
 
+  // Nodes that can reach a temporal_split are on the "pre-split" path and are relevant
+  // for leakage linting. This avoids false positives for unrelated branches in graphs
+  // that merely contain a temporal split somewhere else.
+  const edgesByFrom = new Map();
+  for (const e of workflow.edges) {
+    const key = e?.from?.node;
+    if (!key) continue;
+    if (!edgesByFrom.has(key)) edgesByFrom.set(key, []);
+    edgesByFrom.get(key).push(e);
+  }
+  const reachesTemporalSplit = new Map();
+  function nodeReachesTemporalSplit(nodeId, stack = new Set()) {
+    if (reachesTemporalSplit.has(nodeId)) return reachesTemporalSplit.get(nodeId);
+    if (stack.has(nodeId)) return false;
+    stack.add(nodeId);
+    const node = nodes.get(nodeId);
+    if (!node) { reachesTemporalSplit.set(nodeId, false); return false; }
+    if (node.kind === 'transform.temporal_split') { reachesTemporalSplit.set(nodeId, true); return true; }
+    for (const e of (edgesByFrom.get(nodeId) || [])) {
+      if (nodeReachesTemporalSplit(e.to?.node, stack)) { reachesTemporalSplit.set(nodeId, true); return true; }
+    }
+    reachesTemporalSplit.set(nodeId, false);
+    return false;
+  }
+  if (hasTemporalSplit) {
+    for (const n of workflow.nodes) nodeReachesTemporalSplit(n?.id);
+  }
+
   // Determine provenance of a (node, port) value: 'train' | 'test' | 'full' | 'unknown'
   const provenanceCache = new Map();
   function provenance(nodeId, port, stack = new Set()) {
@@ -724,8 +752,8 @@ export function lintWorkflow(workflow) {
     // If all upstream are train -> train. If any full/pre-split source and no split boundary -> full.
     const inEdges = edgesByTo.get(nodeId) || [];
     if (inEdges.length === 0) {
-      // source/input node: if graph has a temporal split elsewhere, this is pre-split/full data
-      const p = hasTemporalSplit ? 'full' : 'unknown';
+      // Source/input node: only treat as pre-split/full when this source feeds into a temporal split.
+      const p = (hasTemporalSplit && nodeReachesTemporalSplit(nodeId)) ? 'full' : 'unknown';
       provenanceCache.set(cacheKey, p);
       return p;
     }
@@ -745,7 +773,7 @@ export function lintWorkflow(workflow) {
     else if (sawFull) p = 'full';
     else if (sawTrain && !sawUnknown) p = 'train';
     else if (sawTrain) p = 'train'; // conservative
-    else p = hasTemporalSplit ? 'full' : 'unknown';
+    else p = (hasTemporalSplit && nodeReachesTemporalSplit(nodeId)) ? 'full' : 'unknown';
     provenanceCache.set(cacheKey, p);
     return p;
   }
@@ -790,12 +818,15 @@ export function lintWorkflow(workflow) {
       }
     }
 
-    // Special case: normalize with fitOn=full and there is a temporal split in graph
+    // Special case: normalize with fitOn=full in a split-relevant branch.
+    // Avoid false positives for normalize nodes unrelated to any temporal split path.
     if (kind === 'transform.normalize' && (node.params?.fitOn ?? 'full') === 'full' && hasTemporalSplit) {
-      // if it consumes train-only data it's still suspicious if fitOn=full? fitOn=full means compute stats on full.
-      // warn regardless when in a graph with a split.
+      const splitRelevant = nodeReachesTemporalSplit(node.id) || edgesToCheck.some((e) => {
+        const p = provenance(e.from.node, e.from.port);
+        return p === 'train' || p === 'test' || p === 'full';
+      });
       const already = warnings.some((w) => w.nodeId === node.id);
-      if (!already) {
+      if (splitRelevant && !already) {
         warnings.push({
           code: 'LEAKAGE_RISK',
           nodeId: node.id,

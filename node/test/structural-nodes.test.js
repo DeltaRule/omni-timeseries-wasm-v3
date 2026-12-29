@@ -2,7 +2,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runWorkflow, validateWorkflow, lintWorkflow } from '../src/index.js';
+import { runWorkflow, validateWorkflow, lintWorkflow, getNodeManifest, getExecutor } from '../src/index.js';
 import { baseWorkflow } from './helpers.js';
 
 function workflow(nodes, edges = []) {
@@ -654,4 +654,82 @@ test('merge: frequency mismatch is a hard error without explicit resample', asyn
   ], [edge('e1','l','series','m','in_0'), edge('e2','r','series','m','in_1')]), { l: left, r: right }, { backend: 'inline' });
   assert.equal(err.status, 'error');
   assert.equal(err.errors[0].code, 'FREQUENCY_MISMATCH');
+});
+
+test('merge join collision policy error on real collision', () => {
+  const execMerge = getExecutor('transform.merge', 1);
+  const ctx = (inputs, params={}) => ({ node: { id: 'm', kind: 'transform.merge' }, inputs, params, workflow: { nodes: [] } });
+  const left = { kind:'TimeSeriesSet', series: [{ metadata:{key:[['id','s']],source_column:'value',labels:{}}, timestamps_ms:[1,2], values:[10,20], date_features:{} }] };
+  const right = { kind:'TimeSeriesSet', series: [{ metadata:{key:[['id','s']],source_column:'value',labels:{}}, timestamps_ms:[1,2], values:[1,2], date_features:{} }] };
+  assert.throws(
+    () => execMerge(ctx({ in_0: left, in_1: right }, { mode:'join', columnCollisionPolicy:'error', joinKeys:['time'] })),
+    (err) => err.code === 'MERGE_SCHEMA_MISMATCH'
+  );
+});
+
+test('merge join collision policy suffix on real collision', () => {
+  const execMerge = getExecutor('transform.merge', 1);
+  const ctx = (inputs, params={}) => ({ node: { id: 'm', kind: 'transform.merge' }, inputs, params, workflow: { nodes: [] } });
+  const left = { kind:'TimeSeriesSet', series: [{ metadata:{key:[['id','s']],source_column:'value',labels:{}}, timestamps_ms:[1,2], values:[10,20], date_features:{} }] };
+  const right = { kind:'TimeSeriesSet', series: [{ metadata:{key:[['id','s']],source_column:'value',labels:{}}, timestamps_ms:[1,2], values:[1,2], date_features:{} }] };
+  const r = execMerge(ctx({ in_0: left, in_1: right }, { mode:'join', columnCollisionPolicy:'suffix', joinKeys:['time'] }));
+  const s = r.data.series[0];
+  assert.deepEqual(s.values, [10,20]); // left primary
+  const dfKeys = Object.keys(s.date_features || {});
+  const suffixed = dfKeys.find((k) => k.includes('__in1'));
+  assert.ok(suffixed, `expected suffixed collision column, got ${JSON.stringify(dfKeys)}`);
+  assert.deepEqual(s.date_features[suffixed], [1,2]);
+});
+
+test('merge join coalesce conflicting non-null keeps deterministic left value', () => {
+  const execMerge = getExecutor('transform.merge', 1);
+  const ctx = (inputs, params={}) => ({ node: { id: 'm', kind: 'transform.merge' }, inputs, params, workflow: { nodes: [] } });
+  const left = { kind:'TimeSeriesSet', series: [{ metadata:{key:[['id','s']],source_column:'value',labels:{}}, timestamps_ms:[1,2], values:[10,null], date_features:{} }] };
+  const right = { kind:'TimeSeriesSet', series: [{ metadata:{key:[['id','s']],source_column:'value',labels:{}}, timestamps_ms:[1,2], values:[99,2], date_features:{} }] };
+  const r = execMerge(ctx({ in_0: left, in_1: right }, { mode:'join', columnCollisionPolicy:'coalesce', joinKeys:['time'] }));
+  const s = r.data.series[0];
+  assert.deepEqual(s.values, [10,2]);
+});
+
+test('merge join aligns multi-series by series key and time', () => {
+  const execMerge = getExecutor('transform.merge', 1);
+  const ctx = (inputs, params={}) => ({ node: { id: 'm', kind: 'transform.merge' }, inputs, params, workflow: { nodes: [] } });
+  const a = { kind:'TimeSeriesSet', series: [
+    { metadata:{key:[['id','A']],source_column:'x',labels:{}}, timestamps_ms:[1,2], values:[1,2], date_features:{} },
+    { metadata:{key:[['id','B']],source_column:'x',labels:{}}, timestamps_ms:[1,2], values:[10,20], date_features:{} },
+  ]};
+  const b = { kind:'TimeSeriesSet', series: [
+    { metadata:{key:[['id','A']],source_column:'y',labels:{}}, timestamps_ms:[2,3], values:[200,300], date_features:{} },
+    { metadata:{key:[['id','B']],source_column:'y',labels:{}}, timestamps_ms:[2,3], values:[2000,3000], date_features:{} },
+  ]};
+  const r = execMerge(ctx({ in_0: a, in_1: b }, { mode:'join', joinType:'outer', joinKeys:['time'] }));
+  assert.equal(r.data.series.length, 2);
+  const sA = r.data.series.find((s) => s.metadata.key[0][1] === 'A');
+  const sB = r.data.series.find((s) => s.metadata.key[0][1] === 'B');
+  assert.deepEqual(sA.timestamps_ms, [1,2,3]);
+  assert.deepEqual(sA.values, [1,2,null]);
+  assert.deepEqual(sA.date_features.y, [null,200,300]);
+  assert.deepEqual(sB.timestamps_ms, [1,2,3]);
+  assert.deepEqual(sB.values, [10,20,null]);
+  assert.deepEqual(sB.date_features.y, [null,2000,3000]);
+});
+
+test('merge rejects invalid dynamic input port name (no silent drop)', () => {
+  const execMerge = getExecutor('transform.merge', 1);
+  const ctx = (inputs, params={}) => ({ node: { id: 'm', kind: 'transform.merge' }, inputs, params, workflow: { nodes: [] } });
+  const s = { kind:'TimeSeriesSet', series: [{ metadata:{key:[['id','s']],source_column:'v',labels:{}}, timestamps_ms:[1], values:[1], date_features:{} }] };
+  assert.throws(
+    () => execMerge(ctx({ in_0: s, in_1: s, in_foo: s }, { mode:'join' })),
+    (err) => err.code === 'INPUT_PARSE_ERROR'
+  );
+});
+
+test('merge rejects invalid fill gap params', () => {
+  const execMerge = getExecutor('transform.merge', 1);
+  const ctx = (inputs, params={}) => ({ node: { id: 'm', kind: 'transform.merge' }, inputs, params, workflow: { nodes: [] } });
+  const s = { kind:'TimeSeriesSet', series: [{ metadata:{key:[['id','s']],source_column:'v',labels:{}}, timestamps_ms:[1], values:[1], date_features:{} }] };
+  assert.throws(
+    () => execMerge(ctx({ in_0: s, in_1: s }, { mode:'join', fill:'ffill', ffillMaxGap:-1 })),
+    (err) => err.code === 'FILL_INVALID'
+  );
 });

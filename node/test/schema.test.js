@@ -197,3 +197,37 @@ test('metadata keys such as __proto__ survive parsing and canonical round-trip',
   assert.equal(again.metadata['__proto__'], 'p');
   assert.equal(again.metadata.constructor, 'c');
 });
+
+test('dynamic merge input port names are validated (invalid suffix rejected)', () => {
+  const workflow = baseWorkflow({
+    nodes: [
+      { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'b', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'm', kind: 'transform.merge', params: { mode: 'join' }, position: null },
+    ],
+    edges: [
+      { id: 'e0', from: { node: 'a', port: 'series' }, to: { node: 'm', port: 'in_0' } },
+      { id: 'e1', from: { node: 'b', port: 'series' }, to: { node: 'm', port: 'in_foo' } },
+    ],
+  });
+  const report = validateWorkflow(workflow);
+  assert.equal(report.valid, false);
+  assert.equal(report.errors[0].code, 'UNKNOWN_PORT');
+});
+
+test('dynamic fold output port names are validated', () => {
+  const workflow = baseWorkflow({
+    nodes: [
+      { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+      { id: 's', kind: 'transform.temporal_split', params: { mode: 'kfold', folds: 2 }, position: null },
+      { id: 'o', kind: 'output.dataset', params: {}, position: null },
+    ],
+    edges: [
+      { id: 'e0', from: { node: 'a', port: 'series' }, to: { node: 's', port: 'data' } },
+      { id: 'e1', from: { node: 's', port: 'fold_bad_train' }, to: { node: 'o', port: 'dataset' } },
+    ],
+  });
+  const report = validateWorkflow(workflow);
+  assert.equal(report.valid, false);
+  assert.equal(report.errors[0].code, 'UNKNOWN_PORT');
+});

@@ -38,6 +38,55 @@ function encodeDynamicSuffix(value: string): string {
   return encodeURIComponent(value);
 }
 
+function percentEncodeLabelPart(text: string): string {
+  let out = "";
+  const bytes = new TextEncoder().encode(String(text));
+  for (const byte of bytes) {
+    const ch = String.fromCharCode(byte);
+    if (/[A-Za-z0-9_.~-]/.test(ch)) out += ch;
+    else out += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  return out;
+}
+
+function canonicalSeriesKeyFromLabels(labels: Record<string, string>): string {
+  return Object.entries(labels)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${percentEncodeLabelPart(k)}=${percentEncodeLabelPart(v)}`)
+    .join("|");
+}
+
+function parseCanonicalSeriesKeyString(key: string): Record<string, string> | null {
+  // Accept "a=1|b=2" (canonical) form.
+  if (!key.includes("=")) return null;
+  const out: Record<string, string> = {};
+  for (const part of key.split("|")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) return null;
+    const rawK = part.slice(0, idx);
+    const rawV = part.slice(idx + 1);
+    try {
+      out[decodeURIComponent(rawK)] = decodeURIComponent(rawV);
+    } catch {
+      out[rawK] = rawV;
+    }
+  }
+  return out;
+}
+
+function canonicalizeSelectedGroupKey(
+  entry: string,
+  keyColumns: readonly string[],
+): string | null {
+  // Mirror runtime: canonical "k=v|..." accepted; raw value accepted only when unambiguous.
+  const parsed = parseCanonicalSeriesKeyString(entry);
+  if (parsed) return canonicalSeriesKeyFromLabels(parsed);
+  if (keyColumns.length === 1) {
+    return canonicalSeriesKeyFromLabels({ [keyColumns[0]]: entry });
+  }
+  return null;
+}
+
 function isDynamicPortAllowed(
   manifest: NodeManifest,
   direction: "input" | "output",
@@ -68,18 +117,17 @@ function isDynamicPortAllowed(
         return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
       }
       if (Array.isArray(selected)) {
+        const keyColumns = Array.isArray(params?.keyColumns) && (params?.keyColumns as unknown[]).length > 0
+          ? (params?.keyColumns as unknown[]).filter((v): v is string => typeof v === "string")
+          : ["series_id"];
         const ok = selected.some((k) => {
           const s = normalizeSelectedKeyForMatch(k);
           if (s === null) return false;
-          // Accept exact encoded canonical key, or encoded raw key, or raw key that already equals suffix.
+          const canonical = canonicalizeSelectedGroupKey(s, keyColumns);
+          if (canonical !== null && encodeDynamicSuffix(canonical) === suffix) return true;
+          // Fallback: allow exact encoded form of the entry itself.
           if (encodeDynamicSuffix(s) === suffix) return true;
-          try {
-            // Common form: user passes "A" but port is encoded canonical "series_id=A".
-            const canonical = `series_id=${s}`;
-            return encodeDynamicSuffix(canonical) === suffix;
-          } catch {
-            return false;
-          }
+          return false;
         });
         if (!ok) return undefined;
         return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
@@ -89,7 +137,7 @@ function isDynamicPortAllowed(
 
     if (manifest.name === "transform.temporal_split" && spec.prefix === "fold_") {
       // fold_<i>_train or fold_<i>_test
-      const m = /^(\d+)_(train|test)$/.exec(suffix);
+      const m = /^(0|[1-9]\d*)_(train|test)$/.exec(suffix);
       if (!m) return undefined;
       const idx = Number(m[1]);
       const foldsRaw = params?.folds;
@@ -99,7 +147,7 @@ function isDynamicPortAllowed(
     }
 
     if (manifest.name === "transform.merge" && spec.prefix === "in_") {
-      if (!/^\d+$/.test(suffix)) return undefined;
+      if (!/^(0|[1-9]\d*)$/.test(suffix)) return undefined;
       return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
     }
 

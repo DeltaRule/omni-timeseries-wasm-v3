@@ -491,6 +491,7 @@ export const CURATED_MANIFESTS: readonly NodeManifest[] = Object.freeze([
       param("resampleAggregation", "Enum(mean|sum|min|max|count|last)", false, "mean", "Aggregation for resample fill"),
       param("columnCollisionPolicy", "Enum(error|coalesce|suffix)", false, "coalesce", "Policy for same-name value columns"),
       param("seriesKeyCollisionPolicy", "Enum(error|rename)", false, "error", "Policy for series key collisions in concat mode"),
+      param("columnUnion", "Boolean", false, false, "Allow concat of inputs with different column schemas by unioning columns (missing values become null)"),
     ],
     {
       dynamicInputs: [

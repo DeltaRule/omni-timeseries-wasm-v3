@@ -2674,6 +2674,7 @@ function splitColumnsNode(context) {
   if (!Array.isArray(valueColumnsRaw)) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'valueColumns must be an array of strings', { valueColumns: valueColumnsRaw });
   }
+  if (valueColumnsRaw.length > 1000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'valueColumns exceeds maximum of 1000', { count: valueColumnsRaw.length });
   const valueColumns = valueColumnsRaw.map((c) => normalizeColumnName(c, context));
   uniqueStrings(valueColumns, context, ERROR_DUPLICATE_COLUMN, 'column');
   const sharedRaw = params.sharedColumns;
@@ -2697,7 +2698,9 @@ function splitColumnsNode(context) {
       if (!Array.isArray(sharedRaw)) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'sharedColumns must be an array or null', { sharedColumns: sharedRaw });
       sharedColumns = sharedRaw.map((c) => normalizeColumnName(c, context));
     }
-    uniqueStrings(sharedColumns, context, ERROR_DUPLICATE_COLUMN, 'shared column');
+    if (sharedColumns.length > 2000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'sharedColumns exceeds maximum of 2000', { count: sharedColumns.length });
+    if (sharedColumns.length > 2000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'sharedColumns exceeds maximum of 2000', { count: sharedColumns.length });
+  uniqueStrings(sharedColumns, context, ERROR_DUPLICATE_COLUMN, 'shared column');
 
     let selected = valueColumns;
     const sharedSet = new Set(sharedColumns);
@@ -2707,6 +2710,7 @@ function splitColumnsNode(context) {
     for (const col of selected) {
       if (!byName.has(col)) throw nodeFailCode(context, ERROR_COLUMN_MISSING, `column "${col}" not found`, { column: col, available: names });
     }
+    if (selected.length > 500) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'split_columns would produce too many outputs (max 500)', { count: selected.length });
 
     // find time column (never treat derived date_* feature columns as the timestamp source)
     let timeCol = byName.get('time') || byName.get('timestamp') || byName.get('timestamps_ms')
@@ -2764,6 +2768,7 @@ function splitColumnsNode(context) {
     if (!Array.isArray(sharedRaw)) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'sharedColumns must be an array or null', { sharedColumns: sharedRaw });
     sharedColumns = sharedRaw.map((c) => normalizeColumnName(c, context));
   }
+  if (sharedColumns.length > 2000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'sharedColumns exceeds maximum of 2000', { count: sharedColumns.length });
   uniqueStrings(sharedColumns, context, ERROR_DUPLICATE_COLUMN, 'shared column');
   const available = allColumnNamesForSeries(seriesList);
   for (const s of seriesList) { const n=s?.metadata?.source_column; if (n) available.add(n); }
@@ -2780,6 +2785,7 @@ function splitColumnsNode(context) {
     }
     if (!found) throw nodeFailCode(context, ERROR_COLUMN_MISSING, `column "${col}" not found`, { column: col, available: [...available].sort() });
   }
+  if (selected.length > 500) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'split_columns would produce too many outputs (max 500)', { count: selected.length });
   const outputs = {};
   const sharedSet = new Set(sharedColumns);
   sharedSet.add('time');
@@ -2864,10 +2870,11 @@ function groupByKeyNode(context) {
   const input = ensureSeriesSet(context.inputs.data, context);
   const params = context.params || {};
   const keyColumns = Array.isArray(params.keyColumns) && params.keyColumns.length > 0 ? params.keyColumns : ['series_id'];
+  if (keyColumns.length > 100) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'keyColumns exceeds maximum of 100', { count: keyColumns.length });
   for (const k of keyColumns) normalizeColumnName(k, context);
   const selectedKeys = params.selectedKeys ?? 'all';
   const maxDynamicOutputs = Number.isInteger(params.maxDynamicOutputs) ? params.maxDynamicOutputs : 50;
-  if (maxDynamicOutputs < 0) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'maxDynamicOutputs must be >= 0', { maxDynamicOutputs });
+  if (maxDynamicOutputs < 0 || maxDynamicOutputs > 1000) throw nodeFailCode(context, ERROR_INPUT_PARSE, 'maxDynamicOutputs must be between 0 and 1000', { maxDynamicOutputs });
 
   const seriesList = input.series || [];
   const groups = new Map(); // canonicalKey -> series[]
@@ -2914,6 +2921,7 @@ function groupByKeyNode(context) {
     }
     exposeKeys = sortedKeys;
   } else if (Array.isArray(selectedKeys)) {
+    if (selectedKeys.length > 1000) throw nodeFailCode(context, ERROR_TOO_MANY_SERIES, `selectedKeys exceeds maximum of 1000`, { count: selectedKeys.length, max: 1000 });
     exposeKeys = selectedKeys.map((k) => {
       if (typeof k !== 'string') throw nodeFailCode(context, ERROR_INPUT_PARSE, 'selectedKeys entries must be strings', { key: k });
       // Accept canonical key string ("col=val" sorted form) or a raw value.
@@ -3033,7 +3041,7 @@ function temporalSplitNode(context) {
     throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'testHorizon must be a positive integer or null', { testHorizon: params.testHorizon });
   }
   const folds = Number.isInteger(params.folds) ? params.folds : 5;
-  if (folds <= 0) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'folds must be a positive integer', { folds });
+  if (folds <= 0 || folds > 1000) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'folds must be a positive integer <= 1000', { folds });
   const gap = Number.isInteger(params.gap) ? params.gap : 0;
   if (gap < 0) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'gap must be a non-negative integer', { gap });
   const seriesMode = params.seriesMode ?? 'global';
@@ -3108,7 +3116,7 @@ function temporalSplitNode(context) {
   };
 
   if (mode === 'group') {
-    if (!groupColumn) throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'group mode requires groupColumn', { groupColumn });
+    if (typeof groupColumn !== 'string' || groupColumn === '') throw nodeFailCode(context, ERROR_TEMPORAL_SPLIT_INVALID, 'group mode requires groupColumn string', { groupColumn });
     // Split by group column values: deterministic - sort group values, last group(s) become test.
     // Use trainFraction to decide split of groups.
     const groupValues = [];
@@ -3242,9 +3250,22 @@ function temporalSplitNode(context) {
 function collectMergeInputs(context) {
   const inputs = context.inputs || {};
   const entries = [];
+  const seenIndices = new Set();
   for (const [name, value] of Object.entries(inputs)) {
-    const m = /^in_(\d+)$/.exec(name);
-    if (m) entries.push({ index: Number(m[1]), name, value });
+    if (!name.startsWith('in_')) continue;
+    const m = /^in_(0|[1-9]\d*)$/.exec(name);
+    if (!m) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `invalid merge input port "${name}"; expected in_<non-negative integer>`, { port: name });
+    }
+    const index = Number(m[1]);
+    if (!Number.isSafeInteger(index) || index < 0) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `invalid merge input port "${name}"`, { port: name, index });
+    }
+    if (seenIndices.has(index)) {
+      throw nodeFailCode(context, ERROR_INPUT_PARSE, `duplicate merge input index ${index}`, { index, port: name });
+    }
+    seenIndices.add(index);
+    entries.push({ index, name, value });
   }
   entries.sort((a, b) => a.index - b.index || a.name.localeCompare(b.name));
   // fallback: if no in_ ports, accept 'data' or 'left'/'right'
@@ -3253,6 +3274,10 @@ function collectMergeInputs(context) {
       if (inputs.left !== undefined) entries.push({ index: 0, name: 'left', value: inputs.left });
       if (inputs.right !== undefined) entries.push({ index: 1, name: 'right', value: inputs.right });
     }
+  }
+  if (entries.length === 0 && Object.keys(inputs).length > 0) {
+    // Unknown inputs were provided but none were recognized merge inputs.
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'merge received no recognized inputs (expected in_0..in_N)', { inputPorts: Object.keys(inputs).sort() });
   }
   return entries;
 }
@@ -3502,12 +3527,26 @@ function resampleSeriesSetForMerge(seriesSet, params, context) {
   return out;
 }
 
+function requireFiniteNonNegativeNumber(name, value, context, code = ERROR_INPUT_PARSE) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'boolean' || typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw nodeFailCode(context, code, `${name} must be a non-negative finite number or null`, { [name]: value });
+  }
+  return value;
+}
+
 function mergeNode(context) {
   const params = context.params || {};
   const mode = params.mode ?? 'join';
   if (mode !== 'join' && mode !== 'concat') throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported merge mode "${mode}"`, { mode });
   const joinType = params.joinType ?? 'outer';
+  if (!['outer','inner','left','right'].includes(joinType)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported joinType "${joinType}"`, { joinType });
+  }
   const joinKeys = Array.isArray(params.joinKeys) && params.joinKeys.length ? params.joinKeys : ['time'];
+  if (!Array.isArray(joinKeys) || joinKeys.length === 0 || !joinKeys.every((k) => typeof k === 'string' && k.length > 0)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'joinKeys must be a non-empty array of strings', { joinKeys: params.joinKeys });
+  }
   const fill = params.fill ?? 'none';
   const allowedFill = new Set(['none','ffill','bfill','linear','nearest','asof','extrapolate','resample']);
   if (!allowedFill.has(fill)) throw nodeFailCode(context, ERROR_FILL_INVALID, `unsupported fill "${fill}"`, { fill });
@@ -3515,10 +3554,21 @@ function mergeNode(context) {
   if (!['error','coalesce','suffix'].includes(columnCollisionPolicy)) throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported columnCollisionPolicy "${columnCollisionPolicy}"`, { columnCollisionPolicy });
   const seriesKeyCollisionPolicy = params.seriesKeyCollisionPolicy ?? 'error';
   if (!['error','rename'].includes(seriesKeyCollisionPolicy)) throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported seriesKeyCollisionPolicy "${seriesKeyCollisionPolicy}"`, { seriesKeyCollisionPolicy });
+  requireFiniteNonNegativeNumber('ffillMaxGap', params.ffillMaxGap ?? null, context, ERROR_FILL_INVALID);
+  requireFiniteNonNegativeNumber('bfillMaxGap', params.bfillMaxGap ?? null, context, ERROR_FILL_INVALID);
+  requireFiniteNonNegativeNumber('linearMaxGap', params.linearMaxGap ?? null, context, ERROR_FILL_INVALID);
+  requireFiniteNonNegativeNumber('asofToleranceMs', params.asofToleranceMs ?? null, context, ERROR_FILL_INVALID);
+  requireFiniteNonNegativeNumber('extrapolateMaxGap', params.extrapolateMaxGap ?? null, context, ERROR_FILL_INVALID);
+  if (params.resampleFrequency !== null && params.resampleFrequency !== undefined && typeof params.resampleFrequency !== 'string' && typeof params.resampleFrequency !== 'number') {
+    throw nodeFailCode(context, ERROR_RESAMPLE_FREQUENCY_INVALID, 'resampleFrequency must be a string, number, or null', { resampleFrequency: params.resampleFrequency });
+  }
 
   const collected = collectMergeInputs(context);
   if (collected.length < 2) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'merge requires at least 2 inputs (in_0..in_N)', { inputCount: collected.length });
+  }
+  if (collected.length > 64) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, 'merge supports at most 64 inputs', { inputCount: collected.length });
   }
   // normalize to series sets
   let inputs = collected.map((e) => ({ ...e, value: ensureSeriesSet(e.value, context) }));

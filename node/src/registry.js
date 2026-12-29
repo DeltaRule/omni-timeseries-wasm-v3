@@ -870,11 +870,21 @@ export function listNodes(filter = {}) {
     );
 }
 
+function isValidDynamicPortSuffix(prefix, suffix) {
+  if (suffix.length === 0) return false;
+  if (prefix === 'in_') return /^\d+$/.test(suffix);
+  if (prefix === 'fold_') return /^\d+_(train|test)$/.test(suffix);
+  if (prefix === 'out:col:' || prefix === 'out:series:') return suffix.length > 0;
+  return suffix.length > 0;
+}
+
 function matchDynamicPort(dynamicSpecs, name) {
   if (!Array.isArray(dynamicSpecs)) return undefined;
   for (const spec of dynamicSpecs) {
     if (!spec || typeof spec.prefix !== 'string') continue;
     if (name.startsWith(spec.prefix) && name.length > spec.prefix.length) {
+      const suffix = name.slice(spec.prefix.length);
+      if (!isValidDynamicPortSuffix(spec.prefix, suffix)) continue;
       return {
         name,
         type: spec.type,
