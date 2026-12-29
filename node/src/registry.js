@@ -504,6 +504,8 @@ export const BUILTIN_MANIFESTS = Object.freeze([
       param('columnCollisionPolicy', 'Enum(error|coalesce|suffix)', false, 'coalesce', 'Policy for same-name value columns'),
       param('seriesKeyCollisionPolicy', 'Enum(error|rename)', false, 'error', 'Policy for series key collisions in concat mode'),
       param('columnUnion', 'Boolean', false, false, 'Allow concat of inputs with different column schemas by unioning columns (missing values become null)'),
+      param('unitMismatch', 'Enum(error|allow|convert)', false, 'error', 'Explicit resolution when input units differ: error (default), allow, or convert (explicit opt-in)'),
+      param('timezoneMismatch', 'Enum(error|allow|align)', false, 'error', 'Explicit resolution when input timezones differ: error (default), allow, or align (explicit opt-in)'),
     ],
     unbounded,
     noCancellation('merge is a bounded in-memory operation'),

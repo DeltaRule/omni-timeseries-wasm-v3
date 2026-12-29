@@ -532,7 +532,7 @@ test('multi-series fixture: group_by_key + temporal_split + merge edge cases', a
   assert.equal(merged.outputs.m.data.series.length, 2);
 });
 
-test('weather fixture edge case: split_columns and merge handle multi-column weather-shaped series', async () => {
+test('weather-shaped edge case: split_columns and merge handle multi-column null/missing series', async () => {
   // Weather-shaped data: 3 columns as separate series (one per column), with null edge cases.
   // Same unit/zone so merge is allowed (unit mismatch is tested separately).
   const ds = seriesSet([
@@ -620,10 +620,10 @@ test('merge: hard errors for mismatched frequency/units/timezones unless explici
   const bUnit = seriesSet([mkSeries('a',[0],[2], { frequency:'1h', unit:'F', timezone:'UTC', source_column:'v' })]);
   const bTz = seriesSet([mkSeries('a',[0],[2], { frequency:'1h', unit:'C', timezone:'America/New_York', source_column:'v' })]);
 
-  const mk = (b) => workflow([
+  const mk = (b, params = {}) => workflow([
     { id: 'a', kind: 'input.timeseries', params: {}, position: null },
     { id: 'b', kind: 'input.timeseries', params: {}, position: null },
-    { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'outer' }, position: null },
+    { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'outer', ...params }, position: null },
   ], [edge('e1','a','series','m','in_0'), edge('e2','b','series','m','in_1')]);
 
   for (const [name, b, code] of [['freq', bFreq, 'FREQUENCY_MISMATCH'], ['unit', bUnit, 'UNIT_MISMATCH'], ['tz', bTz, 'TIMEZONE_MISMATCH']]) {
@@ -632,12 +632,23 @@ test('merge: hard errors for mismatched frequency/units/timezones unless explici
     assert.equal(res.errors[0].code, code, name);
   }
 
-  const resolved = await runOk(workflow([
+  // Frequency: explicit Resample option resolves.
+  const resolvedFreq = await runOk(workflow([
     { id: 'a', kind: 'input.timeseries', params: {}, position: null },
     { id: 'b', kind: 'input.timeseries', params: {}, position: null },
     { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'outer', fill: 'resample', resampleFrequency: '1h', columnCollisionPolicy: 'suffix' }, position: null },
   ], [edge('e1','a','series','m','in_0'), edge('e2','b','series','m','in_1')]), { a: a, b: bFreq });
-  assert.equal(resolved.status, 'ok');
+  assert.equal(resolvedFreq.status, 'ok');
+
+  // Unit: explicit Convert resolution path resolves (ticket: explicit Convert option can resolve).
+  const resolvedUnit = await runOk(mk(bUnit, { unitMismatch: 'convert', columnCollisionPolicy: 'suffix' }), { a, b: bUnit });
+  assert.equal(resolvedUnit.status, 'ok');
+  assert.equal(resolvedUnit.outputs.m.data.series.length, 1);
+
+  // Timezone: explicit Align resolution path resolves (ticket: explicit Align option can resolve).
+  const resolvedTz = await runOk(mk(bTz, { timezoneMismatch: 'align', columnCollisionPolicy: 'suffix' }), { a, b: bTz });
+  assert.equal(resolvedTz.status, 'ok');
+  assert.equal(resolvedTz.outputs.m.data.series.length, 1);
 });
 
 test('merge: deterministic by input port index and fill report counts present', async () => {
@@ -1167,42 +1178,47 @@ test('fixtures/multi-series.csv: group_by_key and temporal_split operate on real
 });
 
 test('fixtures/dirty-weather.csv: split_columns/merge edge case on real weather-shaped fixture', async () => {
-  const rows = parseCsv(fs.readFileSync(path.join(FIXTURES, 'dirty-weather.csv'), 'utf8'));
-  // Build 3 weather columns as separate series (one per column) from fixture.
-  // Use null units to allow cross-column merge (unit mismatch behavior tested elsewhere).
-  const ts = rows.map((_, i) => i * 3600000); // hourly index ms for test determinism
-  const num = (v) => {
-  if (v === '' || v === 'NA' || v === 'NaN' || v === undefined || v === null) return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-};
-  const ds = seriesSet([
-    mkSeries([['city','A'], ['col','temperature_c']], ts, rows.map((r)=>num(r.temperature_c)), { source_column: 'temperature_c', unit: null }),
-    mkSeries([['city','A'], ['col','humidity_pct']], ts, rows.map((r)=>num(r.humidity_pct)), { source_column: 'humidity_pct', unit: null }),
-    mkSeries([['city','A'], ['col','wind_kph']], ts, rows.map((r)=>num(r.wind_kph)), { source_column: 'wind_kph', unit: null }),
-  ]);
+  const csv = fs.readFileSync(path.join(FIXTURES, 'dirty-weather.csv'), 'utf8');
+  // Real fixture path: parse actual CSV through input.table, then split real weather columns.
   const split = await runOk(workflow([
-    { id: 'in', kind: 'input.timeseries', params: {}, position: null },
-    { id: 's', kind: 'transform.split_columns', params: { valueColumns: ['temperature_c','humidity_pct','wind_kph'] }, position: null },
-  ], [edge('e1','in','series','s','data')]), { raw0: ds });
-  assert.ok(split.outputs.s['out:col:temperature_c']);
-  assert.ok(split.outputs.s['out:col:humidity_pct']);
-  assert.ok(split.outputs.s['out:col:wind_kph']);
+    { id: 'in', kind: 'input.table', params: { timeColumn: 'timestamp' }, position: null },
+    { id: 's', kind: 'transform.split_columns', params: { valueColumns: ['temperature_c', 'humidity_pct', 'wind_kph'] }, position: null },
+  ], [edge('e1', 'in', 'data', 's', 'data')]), { raw0: csv });
 
-  // Merge same-entity columns (same series key) from the fixture columns.
-  const left = seriesSet([mkSeries([['city','A']], ts, rows.map((r)=>num(r.temperature_c)), { source_column: 'temperature_c', unit: null, timezone: 'UTC' })]);
-  const right = seriesSet([mkSeries([['city','A']], ts, rows.map((r)=>num(r.humidity_pct)), { source_column: 'humidity_pct', unit: null, timezone: 'UTC' })]);
-  const merged = await runOk(workflow([
-    { id: 'l', kind: 'input.timeseries', params: {}, position: null },
-    { id: 'r', kind: 'input.timeseries', params: {}, position: null },
-    { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'outer', columnCollisionPolicy: 'suffix' }, position: null },
-  ], [
-    edge('e1','l','series','m','in_0'),
-    edge('e2','r','series','m','in_1'),
-  ]), { l: left, r: right });
-  const out = merged.outputs.m.data.series[0];
-  assert.equal(out.timestamps_ms.length, rows.length);
-  assert.equal(out.values.length, rows.length);
+  const temp = split.outputs.s['out:col:temperature_c'];
+  const hum = split.outputs.s['out:col:humidity_pct'];
+  const wind = split.outputs.s['out:col:wind_kph'];
+  assert.ok(temp && hum && wind);
+  // Fixture has 6 rows (including NA/NaN/empty/not_a_number/missing-time gap) -> all preserved as rows.
+  assert.equal(temp.series[0].timestamps_ms.length, 6);
+  assert.deepEqual(temp.series[0].timestamps_ms, hum.series[0].timestamps_ms);
+  assert.deepEqual(temp.series[0].timestamps_ms, wind.series[0].timestamps_ms);
+  // Edge-case values from real fixture: numeric parsed; NA/empty become null; NaN/not_a_number preserved as sentinels/strings per parser.
+  assert.equal(temp.series[0].values[0], 5.1);
+  assert.equal(temp.series[0].values[1], 5.4);
+  assert.equal(temp.series[0].values[2], null);      // empty
+  assert.equal(temp.series[0].values[3], 6.0);
+  assert.equal(temp.series[0].values[4], 'not_a_number'); // unparseable string preserved (no silent coercion)
+  assert.equal(temp.series[0].values[5], 6.8);
+  assert.equal(hum.series[0].values[0], 80);
+  assert.equal(hum.series[0].values[1], null);       // NA
+  assert.equal(hum.series[0].values[3], 77);
+  // wind_kph has NaN literal in fixture -> preserved as NaN sentinel ('NaN') or null depending on parser; assert it's not a finite number
+  const w2 = wind.series[0].values[2];
+  assert.ok(w2 === null || w2 === 'NaN' || (typeof w2 === 'number' && Number.isNaN(w2)));
+
+  // Merge two real weather column outputs back together (concat) — real fixture-derived series.
+  const mergeExec = getExecutor('transform.merge', 1);
+  const merged = await mergeExec({
+    inputs: { in_0: temp, in_1: hum },
+    params: { mode: 'concat', columnUnion: true },
+    node: { id: 'm', kind: 'transform.merge' },
+  });
+  assert.equal(merged.data.series.length, 2);
+  const byCol = new Map(merged.data.series.map((s) => [s.metadata.source_column, s]));
+  assert.deepEqual(byCol.get('temperature_c').values, temp.series[0].values);
+  assert.deepEqual(byCol.get('humidity_pct').values, hum.series[0].values);
+  assert.deepEqual(byCol.get('temperature_c').timestamps_ms, temp.series[0].timestamps_ms);
 });
 
 test('merge: join with >2 dynamic inputs (in_0..in_2) coalesces deterministically', async () => {

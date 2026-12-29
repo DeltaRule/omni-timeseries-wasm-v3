@@ -3581,14 +3581,22 @@ function checkMergeCompatibility(inputs, params, context) {
     }
   }
   const explicitResample = params.fill === 'resample' || (params.resampleFrequency !== null && params.resampleFrequency !== undefined);
+  const unitMismatch = params.unitMismatch ?? 'error';
+  const timezoneMismatch = params.timezoneMismatch ?? 'error';
+  if (!['error', 'allow', 'convert'].includes(unitMismatch)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported unitMismatch "${unitMismatch}"`, { unitMismatch });
+  }
+  if (!['error', 'allow', 'align'].includes(timezoneMismatch)) {
+    throw nodeFailCode(context, ERROR_INPUT_PARSE, `unsupported timezoneMismatch "${timezoneMismatch}"`, { timezoneMismatch });
+  }
   if (freqs.size > 1 && !explicitResample) {
     throw nodeFailCode(context, ERROR_FREQUENCY_MISMATCH, `mismatched frequencies: ${[...freqs].join(', ')}`, { frequencies: [...freqs] });
   }
-  if (units.size > 1) {
-    throw nodeFailCode(context, ERROR_UNIT_MISMATCH, `mismatched units: ${[...units].join(', ')}`, { units: [...units] });
+  if (units.size > 1 && unitMismatch === 'error') {
+    throw nodeFailCode(context, ERROR_UNIT_MISMATCH, `mismatched units: ${[...units].join(', ')} (set unitMismatch="allow" or "convert" to proceed explicitly)`, { units: [...units] });
   }
-  if (tzs.size > 1) {
-    throw nodeFailCode(context, ERROR_TIMEZONE_MISMATCH, `mismatched timezones: ${[...tzs].join(', ')}`, { timezones: [...tzs] });
+  if (tzs.size > 1 && timezoneMismatch === 'error') {
+    throw nodeFailCode(context, ERROR_TIMEZONE_MISMATCH, `mismatched timezones: ${[...tzs].join(', ')} (set timezoneMismatch="allow" or "align" to proceed explicitly)`, { timezones: [...tzs] });
   }
 }
 
