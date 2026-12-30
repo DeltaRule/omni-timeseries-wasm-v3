@@ -5339,8 +5339,23 @@ function evaluateBacktestNode(context) {
     if (a && p) {
       actualValues = a; predictedValues = p;
     } else if (list.length === 2) {
-      actualValues = actualColumn ? resolveSeriesValues(set, actualColumn, []) : (list[0].values || []).map(sampleNumber).map((v)=>v===null?NaN:v);
-      predictedValues = predictedColumn ? resolveSeriesValues(set, predictedColumn, []) : (list[1].values || []).map(sampleNumber).map((v)=>v===null?NaN:v);
+      const s0 = (list[0].values || []).map(sampleNumber).map((v)=>v===null?NaN:v);
+      const s1 = (list[1].values || []).map(sampleNumber).map((v)=>v===null?NaN:v);
+      if (actualColumn && !predictedColumn) {
+        actualValues = resolveSeriesValues(set, actualColumn, []);
+        // pick the series that is NOT the actual column
+        const actualKey = seriesKeyOf(list.find((s) => seriesKeyOf(s) === actualColumn || (s?.metadata?.source_column === actualColumn)) || list[0]);
+        const predSeries = list.find((s) => seriesKeyOf(s) !== actualKey) || list[1];
+        predictedValues = (predSeries.values || []).map(sampleNumber).map((v)=>v===null?NaN:v);
+      } else if (!actualColumn && predictedColumn) {
+        predictedValues = resolveSeriesValues(set, predictedColumn, []);
+        const predKey = seriesKeyOf(list.find((s) => seriesKeyOf(s) === predictedColumn || (s?.metadata?.source_column === predictedColumn)) || list[1]);
+        const actSeries = list.find((s) => seriesKeyOf(s) !== predKey) || list[0];
+        actualValues = (actSeries.values || []).map(sampleNumber).map((v)=>v===null?NaN:v);
+      } else {
+        actualValues = actualColumn ? resolveSeriesValues(set, actualColumn, []) : s0;
+        predictedValues = predictedColumn ? resolveSeriesValues(set, predictedColumn, []) : s1;
+      }
     } else if (list.length === 1 && actualColumn && predictedColumn) {
       actualValues = resolveSeriesValues(set, actualColumn, []);
       predictedValues = resolveSeriesValues(set, predictedColumn, []);
@@ -5436,6 +5451,12 @@ function decomposeNode(context) {
   const method = params.method || 'additive';
   const period = Number(params.period);
   const model = params.model || 'classical';
+  if (method !== 'additive' && method !== 'multiplicative') {
+    throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, `unsupported decomposition method "${method}"`, { method });
+  }
+  if (model !== 'classical' && model !== 'stl') {
+    throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, `unsupported decomposition model "${model}"`, { model });
+  }
   if (!Number.isFinite(period) || period < 2) {
     throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, 'invalid period', { period: params.period });
   }
@@ -5590,55 +5611,78 @@ function chartNode(context) {
   // Determine available columns and build rows for validation.
   let available = [];
   let rows = [];
-  if (input && Array.isArray(input.series)) {
-    for (const s of input.series) {
-      const name = s?.metadata?.source_column || 'value';
-      available.push('time', 'timestamp', 'value', name);
-      const ts = s.timestamps_ms || [];
-      const vals = s.values || [];
-      for (let i = 0; i < vals.length; i++) {
-        const row = { time: ts[i], timestamp: ts[i], value: vals[i], series: seriesKeyOf(s) };
+  const rec = (input && typeof input === 'object' && !Array.isArray(input)) ? input : null;
+  if (rec && Array.isArray(rec.series)) {
+    for (let si = 0; si < rec.series.length; si++) {
+      const s = rec.series[si];
+      const name = s?.metadata?.source_column || s?.metadata?.name || 'value';
+      const sk = seriesKeyOf(s) || `series-${si}`;
+      available.push('time', 'timestamp', 'value', name, sk);
+      const ts = s.timestamps_ms || s.timestamps || [];
+      const vals = s.values || s.mean || [];
+      const n = Math.max(ts.length, vals.length);
+      for (let i = 0; i < n; i++) {
+        const row = { time: ts[i], timestamp: ts[i], value: vals[i], series: sk };
         row[name] = vals[i];
+        row[sk] = vals[i];
+        if (Array.isArray(s.lower)) row.lower = s.lower[i];
+        if (Array.isArray(s.upper)) row.upper = s.upper[i];
+        if (Array.isArray(s.fitted)) row.fitted = s.fitted[i];
+        if (Array.isArray(s.actual)) row.actual = s.actual[i];
         rows.push(row);
       }
     }
-  } else if (input && Array.isArray(input.rows)) {
-    rows = input.rows;
+  } else if (rec && Array.isArray(rec.rows)) {
+    rows = rec.rows;
     available = rows.length ? Object.keys(rows[0]) : [];
-  } else if (input && Array.isArray(input.columns)) {
-    available = input.columns.map((c) => String(c?.name ?? ''));
-    const len = input.columns.reduce((m,c)=>Math.max(m,(c.values||[]).length),0);
-    for (let i=0;i<len;i++){ const row={}; for(const c of input.columns){ row[c.name]=c.values?.[i]; } rows.push(row); }
-  } else if (input && input.kind === 'Metrics' && input.values && typeof input.values === 'object') {
-    available = Object.keys(input.values);
-    rows = Object.entries(input.values).map(([k,v]) => ({ name: k, value: v }));
-    if (!yColumns.length) {
-      const spec = { kind: 'Chart', chartType, xColumn: 'name', yColumns: ['value'], rows, yScale, legend, sourceKind: input.kind, data: input };
+  } else if (rec && Array.isArray(rec.columns)) {
+    const cols = rec.columns;
+    available = cols.map((c) => c.name);
+    const len = cols.reduce((m,c)=>Math.max(m,(c.values||[]).length),0);
+    rows = Array.from({length:len}, (_,i)=>{ const r={}; for(const c of cols){ r[c.name]=c.values?.[i]; } return r; });
+  } else if (rec && (rec.kind === 'Metrics' || (rec.values && typeof rec.values === 'object' && !Array.isArray(rec.values)))) {
+    // Metrics-like payload
+    const values = (rec.values && typeof rec.values === 'object' && !Array.isArray(rec.values)) ? rec.values : rec;
+    available = Object.keys(values);
+    rows = Object.entries(values).map(([k, v]) => ({ name: k, value: v }));
+    if (yColumns.length === 0) {
+      const spec = { kind: 'Chart', chartType, xColumn: 'name', yColumns: ['value'], lowerColumn, upperColumn, yScale, legend, rows, data: input, sourceKind: rec.kind ?? 'Metrics' };
       return { chart: spec };
     }
-  } else if (input && Array.isArray(input.mean)) {
-    const mean = input.mean;
-    const ts = Array.isArray(input.timestamps) ? input.timestamps : mean.map((_,i)=>i);
+  } else if (rec && Array.isArray(rec.mean)) {
+    // Forecast-like flat payload
+    const mean = rec.mean;
+    const ts = Array.isArray(rec.timestamps) ? rec.timestamps : mean.map((_,i)=>i);
     available = ['time','mean','fitted','actual','lower','upper'];
-    rows = mean.map((v,i) => ({ time: ts[i], mean: v, fitted: Array.isArray(input.fitted) ? input.fitted[i] : null, actual: Array.isArray(input.actual) ? input.actual[i] : null }));
-  } else if (input && typeof input === 'object') {
-    available = Object.keys(input);
-    rows = [input];
+    rows = mean.map((v, i) => ({ time: ts[i], mean: v, fitted: Array.isArray(rec.fitted) ? rec.fitted[i] : null, actual: Array.isArray(rec.actual) ? rec.actual[i] : null, lower: Array.isArray(rec.lower) ? rec.lower[i] : null, upper: Array.isArray(rec.upper) ? rec.upper[i] : null }));
+  } else if (rec && Array.isArray(rec.values) && Array.isArray(rec.actual) && Array.isArray(rec.predicted)) {
+    // Residuals-like payload
+    available = ['index','residual','actual','predicted'];
+    const n = Math.max(rec.values.length, rec.actual.length, rec.predicted.length);
+    rows = Array.from({length:n}, (_,i)=>({ index:i, residual: rec.values[i], actual: rec.actual[i], predicted: rec.predicted[i] }));
+  } else if (Array.isArray(input)) {
+    rows = input;
+    available = rows.length && typeof rows[0] === 'object' ? Object.keys(rows[0]) : [];
+  } else if (rec) {
+    rows = [rec];
+    available = Object.keys(rec);
   }
 
-  const requested = [...yColumns, ...(lowerColumn ? [String(lowerColumn)] : []), ...(upperColumn ? [String(upperColumn)] : [])];
-  for (const col of requested) {
+  available = Array.from(new Set(available));
+  const requestedCols = [...yColumns, ...(lowerColumn ? [lowerColumn] : []), ...(upperColumn ? [upperColumn] : [])];
+  for (const col of requestedCols) {
     if (col === 'value' && available.includes('value')) continue;
     if (available.length > 0 && !available.includes(col)) {
-      throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `Chart column not found: ${col}`, { column: col });
+      throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `chart column not found: ${col}`, { column: col, available });
     }
   }
-  if (available.length > 0 && !available.includes(xColumn) && !(xColumn === 'time' && available.includes('timestamp')) && xColumn !== 'time') {
-    // allow default 'time'
-    throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `Chart x column not found: ${xColumn}`, { column: xColumn });
+  if (available.length > 0 && !available.includes(xColumn) && !(xColumn === 'time' && available.includes('timestamp')) && !(xColumn === 'timestamp' && available.includes('time'))) {
+    if (xColumn !== 'time') {
+      throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `chart x column not found: ${xColumn}`, { column: xColumn, available });
+    }
   }
 
-  const finalY = yColumns.length ? yColumns : (available.includes('value') ? ['value'] : available.filter((c)=>c!=='time'&&c!=='timestamp').slice(0,1));
+  const finalY = yColumns.length ? yColumns : (available.includes('value') ? ['value'] : available.filter((c)=>c!=='time'&&c!=='timestamp'&&c!=='name'&&c!=='index').slice(0,1));
   const spec = {
     kind: 'Chart',
     chartType,

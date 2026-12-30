@@ -849,7 +849,9 @@ function pickColumnFromSeriesEntries(entries: SeriesEntry[], column: string | nu
       // if multiple series, prefer a series literally named "value"
       const named = entries.find((e) => e.name === column);
       if (named) return asNumberArray(named.values as unknown[]);
-      return asNumberArray((entries[0]?.values ?? []) as unknown[]);
+      const byMeta = entries.find((e) => ((e as any).metadata?.source_column === column));
+      if (byMeta) return asNumberArray(byMeta.values as unknown[]);
+      throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, `Column "${column}" not found in dataset`);
     }
     const match = entries.find((e) => e.name === column);
     if (match) return asNumberArray(match.values as unknown[]);
@@ -1256,8 +1258,20 @@ function curatedExecutor(
           actualValues = a;
           predictedValues = p;
         } else if (entries.length === 2) {
-          actualValues = actualCol ? pickColumnFromSeriesEntries(entries, actualCol) : asNumberArray(entries[0].values as unknown[]);
-          predictedValues = predictedCol ? pickColumnFromSeriesEntries(entries, predictedCol) : asNumberArray(entries[1].values as unknown[]);
+          if (actualCol && !predictedCol) {
+            actualValues = pickColumnFromSeriesEntries(entries, actualCol);
+            const actualEntry = entries.find((e) => e.name === actualCol || ((e as any).metadata?.source_column === actualCol)) ?? entries[0];
+            const predEntry = entries.find((e) => e !== actualEntry) ?? entries[1];
+            predictedValues = asNumberArray(predEntry.values as unknown[]);
+          } else if (!actualCol && predictedCol) {
+            predictedValues = pickColumnFromSeriesEntries(entries, predictedCol);
+            const predEntry = entries.find((e) => e.name === predictedCol || ((e as any).metadata?.source_column === predictedCol)) ?? entries[1];
+            const actualEntry = entries.find((e) => e !== predEntry) ?? entries[0];
+            actualValues = asNumberArray(actualEntry.values as unknown[]);
+          } else {
+            actualValues = actualCol ? pickColumnFromSeriesEntries(entries, actualCol) : asNumberArray(entries[0].values as unknown[]);
+            predictedValues = predictedCol ? pickColumnFromSeriesEntries(entries, predictedCol) : asNumberArray(entries[1].values as unknown[]);
+          }
         } else if (entries.length === 1 && actualCol && predictedCol) {
           // Same series but different named columns not representable in this shape.
           // Best effort: if names match series name use it, else error.
@@ -1296,6 +1310,9 @@ function curatedExecutor(
       }
       if (method !== "additive" && method !== "multiplicative") {
         throw nodeError(NODE_ERROR.DECOMPOSE_INVALID_PERIOD, `Unsupported decomposition method: ${method}`);
+      }
+      if (model !== "classical" && model !== "stl") {
+        throw nodeError(NODE_ERROR.DECOMPOSE_INVALID_PERIOD, `Unsupported decomposition model: ${model}`);
       }
       const out = input.map((entry) => {
         const e: any = { ...entry, timestamps_ms: [...entry.timestamps_ms], values: [...(entry.values as unknown[])] };
@@ -1506,6 +1523,14 @@ function curatedExecutor(
         const ts = Array.isArray(rec.timestamps) ? (rec.timestamps as unknown[]) : mean.map((_,i)=>i);
         available = ["time", "mean", "fitted", "actual", "lower", "upper"];
         rows = mean.map((v, i) => ({ time: ts[i], mean: v, fitted: Array.isArray(rec.fitted) ? rec.fitted[i] : null, actual: Array.isArray(rec.actual) ? rec.actual[i] : null }));
+      } else if (rec && Array.isArray((rec as any).values) && Array.isArray((rec as any).actual) && Array.isArray((rec as any).predicted)) {
+        // Residuals-like payload
+        const rvals = (rec as any).values as unknown[];
+        const avals = (rec as any).actual as unknown[];
+        const pvals = (rec as any).predicted as unknown[];
+        available = ["index", "residual", "actual", "predicted"];
+        const n = Math.max(rvals.length, avals.length, pvals.length);
+        rows = Array.from({ length: n }, (_, i) => ({ index: i, residual: rvals[i], actual: avals[i], predicted: pvals[i] }));
       } else {
         // generic JSON
         if (Array.isArray(data)) {
