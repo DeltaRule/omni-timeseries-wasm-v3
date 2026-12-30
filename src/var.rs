@@ -570,7 +570,13 @@ fn lag_coefficients(fit: &VarFit) -> Vec<f64> {
 /// Multi-step forecasts from the last `order` observed rows
 /// (statsmodels `forecast`): each step adds the intercept, the future
 /// exogenous row and `A_i` times the previous observations/forecasts.
-pub(crate) fn compute_var_forecast(
+/// Multi-step VAR forecast (flat horizon-major, series-minor).
+///
+/// # Errors
+///
+/// Returns an error for invalid inputs, insufficient observations, or
+/// non-finite results.
+pub fn compute_var_forecast(
     endog: &[f64],
     n_series: u32,
     exog: &[f64],

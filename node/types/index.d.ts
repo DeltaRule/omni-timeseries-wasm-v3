@@ -13,7 +13,9 @@ export type PortType =
   | 'String'
   | 'JSON'
   | 'Forecast'
+  | 'Residuals'
   | 'Metrics'
+  | 'Analysis'
   | 'Boolean'
   | 'Error';
 

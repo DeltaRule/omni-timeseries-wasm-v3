@@ -638,7 +638,7 @@ fn stationary_ar_covariance(
 
 /// One fitted structural model returned to the boundary.
 #[derive(Debug, Clone)]
-pub(crate) struct UcForecastResult {
+pub struct UcForecastResult {
     pub(crate) forecasts: Vec<f64>,
     pub(crate) lower: Vec<f64>,
     pub(crate) upper: Vec<f64>,
@@ -651,7 +651,8 @@ pub(crate) struct UcForecastResult {
 impl UcForecastResult {
     /// Flat boundary layout: `[forecasts, lower, upper, log_likelihood,
     /// aic, bic, parameters]`.
-    pub(crate) fn into_flat(self) -> Vec<f64> {
+    #[must_use]
+    pub fn into_flat(self) -> Vec<f64> {
         let mut output = self.forecasts;
         output.extend(self.lower);
         output.extend(self.upper);
@@ -695,7 +696,8 @@ fn series_variance(values: &[f64]) -> Result<f64, SeriesError> {
     clippy::too_many_lines,
     reason = "the documented boundary inputs and one cohesive validate/budget/optimise/forecast pipeline; the stages share the parsed spec and scale"
 )]
-pub(crate) fn compute_uc_forecast(
+#[allow(clippy::missing_errors_doc)]
+pub fn compute_uc_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     model: &str,

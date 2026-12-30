@@ -874,7 +874,8 @@ fn arima_flat(fit: ArimaFit, spec: ArimaSpec) -> Result<Vec<f64>, SeriesError> {
     clippy::many_single_char_names,
     reason = "single-letter names mirror the ARIMA(p,d,q)(P,D,Q,s) notation at the boundary"
 )]
-pub(crate) fn compute_arima_forecast(
+#[allow(clippy::missing_errors_doc)]
+pub fn compute_arima_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     p: u32,
@@ -1082,7 +1083,8 @@ pub(crate) fn compute_arima_forecast(
     clippy::too_many_lines,
     reason = "one cohesive OLS pipeline (design, QR, recursive forecasts, intervals); splitting it would thread the fit state through helpers for no reuse"
 )]
-pub(crate) fn compute_ar_exog_forecast(
+#[allow(clippy::missing_errors_doc)]
+pub fn compute_ar_exog_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     order: u32,
@@ -1230,7 +1232,8 @@ pub(crate) fn compute_ar_exog_forecast(
     clippy::too_many_lines,
     reason = "one cohesive per-step direct pipeline (designs, QR fits, forecasts, intervals); splitting it would thread the fit state through helpers for no reuse"
 )]
-pub(crate) fn compute_ar_direct_forecast(
+#[allow(clippy::missing_errors_doc)]
+pub fn compute_ar_direct_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     order: u32,

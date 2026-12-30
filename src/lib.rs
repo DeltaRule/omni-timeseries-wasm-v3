@@ -354,7 +354,7 @@
 // run reported 213 warnings (71 `suboptimal_flops`, 128
 // `redundant_pub_crate`, 14 `wildcard_imports`). The non-test library now
 // uses explicit imports throughout — including the explicit
-// `pub use ffi::{...}` re-export below — and `wildcard_imports` is in the
+// pub use ffi::{...}` re-export below — and `wildcard_imports` is in the
 // gated subset, so that probe now reports 199 warnings in the two
 // deliberately unenforced groups above and no wildcard imports.
 // Test code — the `cfg(test)` modules (`src/tests.rs`,
@@ -392,6 +392,7 @@ mod calendar;
 mod error;
 mod ets;
 mod features;
+#[cfg(feature = "wasm")]
 mod ffi;
 mod forecast;
 mod garch;
@@ -406,11 +407,31 @@ mod statespace;
 mod stats;
 mod uc;
 mod validation;
-mod var;
+pub mod var;
 mod varmax;
 mod vecm;
 mod workflow;
 
+#[allow(unused_imports)]
+pub use arima::{compute_ar_direct_forecast, compute_ar_exog_forecast, compute_arima_forecast};
+#[allow(unused_imports)]
+pub use error::SeriesError;
+#[allow(unused_imports)]
+pub use ets::{compute_ets_forecast, EtsForecastResult};
+#[allow(unused_imports)]
+pub use forecast::{
+    compute_ar_forecast, compute_holt_forecast, compute_holt_winters_forecast,
+    compute_seasonal_naive_forecast, compute_simple_exponential_smoothing_forecast,
+    compute_theta_forecast, ForecastResult,
+};
+#[allow(unused_imports)]
+pub use garch::compute_garch_forecast;
+#[allow(unused_imports)]
+pub use uc::{compute_uc_forecast, UcForecastResult};
+#[allow(unused_imports)]
+pub use var::compute_var_forecast;
+
+#[cfg(feature = "wasm")]
 pub use ffi::{
     align_series, align_series_onto_inferred_grid, ar_direct_forecast_series,
     ar_exog_forecast_series, ar_forecast_options_series, ar_forecast_series, arch_lm_test_series,

@@ -724,6 +724,23 @@ pub(crate) fn compute_garch_volatility(
     })
 }
 
+/// Public convenience wrapper used by the workflow/WASM layer: fit a
+/// constant-mean GARCH(1,1) and return the variance forecasts together
+/// with AIC/BIC.
+/// Fit a constant-mean GARCH(1,1) and return variance forecasts with AIC/BIC.
+///
+/// # Errors
+///
+/// Returns an error for invalid inputs or a failed/non-converged fit.
+pub fn compute_garch_forecast(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+) -> Result<(Vec<f64>, f64, f64), SeriesError> {
+    let result = compute_garch_volatility(timestamps_ms, values, horizon)?;
+    Ok((result.forecasts, result.aic, result.bic))
+}
+
 /// One GJR-GARCH(1,1) conditional-variance recursion step:
 /// `omega + (alpha + gamma * asymmetric) * innovation + beta * previous`.
 /// `asymmetric` is `1` for a negative lagged innovation, `0` otherwise

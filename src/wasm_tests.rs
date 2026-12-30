@@ -4,6 +4,7 @@ use wasm_bindgen_test::wasm_bindgen_test;
 use super::*;
 use crate::error::*;
 use crate::features::*;
+#[allow(unused_imports)]
 use crate::forecast::*;
 use crate::resampling::*;
 use crate::stats::*;

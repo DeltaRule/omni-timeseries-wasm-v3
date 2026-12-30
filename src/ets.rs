@@ -237,7 +237,7 @@ impl EtsCandidate {
 
 /// Selected-model result returned to the boundary.
 #[derive(Debug, Clone)]
-pub(crate) struct EtsForecastResult {
+pub struct EtsForecastResult {
     pub(crate) forecasts: Vec<f64>,
     pub(crate) lower: Vec<f64>,
     pub(crate) upper: Vec<f64>,
@@ -248,7 +248,8 @@ pub(crate) struct EtsForecastResult {
 
 impl EtsForecastResult {
     /// Flat boundary layout: `[forecasts, lower, upper, selected, aic, bic]`.
-    pub(crate) fn into_flat(self) -> Vec<f64> {
+    #[must_use]
+    pub fn into_flat(self) -> Vec<f64> {
         let mut output = self.forecasts;
         output.extend(self.lower);
         output.extend(self.upper);
@@ -914,7 +915,8 @@ fn candidate_specs(values: &[f64], period: usize) -> Vec<EtsSpec> {
     clippy::too_many_lines,
     reason = "one cohesive grid-fit/select/forecast routine whose stages share the fitted candidate state"
 )]
-pub(crate) fn compute_ets_forecast(
+#[allow(clippy::missing_errors_doc)]
+pub fn compute_ets_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     period: u32,

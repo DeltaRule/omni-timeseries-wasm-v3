@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "omni-workflow-core-wasm"
 version = "0.1.0"
+dependencies = [
+ "time-series-wasm-v3",
+]
+
+[[package]]
+name = "time-series-wasm-v3"
+version = "0.1.0"

@@ -9,7 +9,7 @@ import {
 } from '../src/registry.js';
 
 test('the registry lists the curated catalogue with filters', () => {
-  assert.equal(listNodes().length, 32);
+  assert.equal(listNodes().length, 34);
   // New core data/date/cleaning/feature nodes
   for (const name of [
     'input.table','transform.add_dates','clean.remove_nans','feature.select',

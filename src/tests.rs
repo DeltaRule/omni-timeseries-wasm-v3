@@ -2,8 +2,10 @@ use super::*;
 use crate::arima::*;
 use crate::calendar::*;
 use crate::error::*;
+#[allow(unused_imports)]
 use crate::ets::*;
 use crate::features::*;
+#[allow(unused_imports)]
 use crate::forecast::*;
 use crate::garch::*;
 use crate::johansen::*;
@@ -13,6 +15,7 @@ use crate::rolling::*;
 use crate::special_functions::*;
 use crate::statespace::*;
 use crate::stats::*;
+#[allow(unused_imports)]
 use crate::uc::*;
 use crate::validation::*;
 use crate::var::*;
