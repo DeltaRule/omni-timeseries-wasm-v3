@@ -1,13 +1,36 @@
 // Raw WASM export node generation for Node/CLI runtime.
 // Parses src/ffi.rs (same contract as build.rs / frontend ffi-catalog.ts)
 // and produces manifests + execution helpers for every #[wasm_bindgen] export.
+//
+// IMPORTANT: no top-level node:* imports. This module is part of the shared
+// browser/Node module graph (loaded by the browser-globals parity test), so it
+// must be linkable in realms without Node builtins.
 
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+function nodeBuiltin(name) {
+  try {
+    const p = globalThis.process;
+    if (p && typeof p.getBuiltinModule === 'function') return p.getBuiltinModule(name);
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_FFI_PATH = path.resolve(here, '../../../src/ffi.rs');
+function computeDefaultFfiPath() {
+  try {
+    const metaUrl = import.meta.url;
+    if (typeof metaUrl !== 'string' || !metaUrl.startsWith('file:')) return null;
+    const urlMod = nodeBuiltin('node:url');
+    const pathMod = nodeBuiltin('node:path');
+    if (!urlMod || !pathMod || typeof urlMod.fileURLToPath !== 'function') return null;
+    const here = pathMod.dirname(urlMod.fileURLToPath(metaUrl));
+    return pathMod.resolve(here, '../../../src/ffi.rs');
+  } catch {
+    return null;
+  }
+}
+
+const DEFAULT_FFI_PATH = computeDefaultFfiPath();
 
 function compactType(t) { return String(t).replace(/\s+/g, ''); }
 
@@ -269,8 +292,16 @@ export function rawManifestFromFfi(node) {
   };
 }
 
-export function rawWasmManifests(source = readFileSync(DEFAULT_FFI_PATH, 'utf8')) {
-  return parseFfiNodes(source).map(rawManifestFromFfi);
+export function rawWasmManifests(source) {
+  let src = source;
+  if (src === undefined) {
+    const fs = nodeBuiltin('node:fs');
+    if (!fs || !DEFAULT_FFI_PATH) {
+      throw new Error('rawWasmManifests() requires an FFI source string in this environment');
+    }
+    src = fs.readFileSync(DEFAULT_FFI_PATH, 'utf8');
+  }
+  return parseFfiNodes(src).map(rawManifestFromFfi);
 }
 
 function asScalarNumber(value) {
