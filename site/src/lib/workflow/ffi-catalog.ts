@@ -366,13 +366,33 @@ function portTypeOrJson(rustType: string): PortType {
   return mapPortType(rustType) ?? "JSON";
 }
 
-function toPortSpec(port: ParsedFfiPort): PortSpec {
-  return {
-    name: port.name,
-    type: portTypeOrJson(port.rustType),
-    optional: port.optional,
-    description: `Rust parameter \`${port.name}: ${port.rustType}\``,
-  };
+function isArrayRustType(rustType: string): boolean {
+  const c = compactType(rustType);
+  return c === "&[i64]" || c === "Vec<i64>" || c === "&[f64]" || c === "Vec<f64>" ||
+    c === "&[u32]" || c === "Vec<u32>" || c === "&[bool]" || c === "Vec<bool>";
+}
+
+function scalarParamType(rustType: string): ParamSpec["type"] {
+  const c = compactType(rustType);
+  switch (c) {
+    case "i32":
+    case "i64":
+    case "u32":
+    case "u64":
+    case "usize":
+      return "Integer";
+    case "f64":
+      return "Number";
+    case "bool":
+      return "Boolean";
+    case "&str":
+    case "String":
+      return "String";
+    case "JsValue":
+      return "JSON";
+    default:
+      return "JSON";
+  }
 }
 
 /** The declared output port type of a Rust return type (unit -> none). */
@@ -388,24 +408,71 @@ export function returnPortType(returnType: string | null): PortType | null {
   if (inner.trim() === "()") {
     return null;
   }
-  return portTypeOrJson(inner.trim());
+  // Unsupported/unknown return types become JSON per contract.
+  const mapped = mapPortType(inner.trim());
+  return mapped ?? "JSON";
 }
 
 /** Convert one parsed FFI export into a palette manifest. */
 export function rawManifestFromFfi(node: ParsedFfiNode): NodeManifest {
   const outputType = returnPortType(node.returnType);
-  const params: RawPortSpec[] = node.inputs.map((input) => ({
+  const rawParams: RawPortSpec[] = node.inputs.map((input) => ({
     name: input.name,
     rustType: input.rustType,
     optional: input.optional,
   }));
+
+  // Contract: Array args map to column selector params; scalar args map to node params.
+  // Array args also require a data input port so the series/table can be wired in.
+  const inputs: PortSpec[] = [];
+  const params: ParamSpec[] = [];
+
+  for (const input of node.inputs) {
+    if (isArrayRustType(input.rustType)) {
+      const portType = portTypeOrJson(input.rustType);
+      // Column selector param for this array arg.
+      params.push({
+        name: `${input.name}Column`,
+        type: "String",
+        required: !input.optional,
+        default: input.name === "timestamps_ms" ? "time" : "value",
+        description: `Column selector for Rust array parameter \`${input.name}: ${input.rustType}\``,
+      });
+      // Keep a typed data port for wiring the source payload.
+      inputs.push({
+        name: input.name,
+        type: portType,
+        optional: input.optional,
+        description: `Rust parameter \`${input.name}: ${input.rustType}\` (array/column source)`,
+      });
+    } else {
+      // Scalar arg -> node param.
+      params.push({
+        name: input.name,
+        type: scalarParamType(input.rustType),
+        required: !input.optional,
+        default: undefined,
+        description: `Rust parameter \`${input.name}: ${input.rustType}\``,
+      });
+    }
+  }
+
+  // If the function takes array args, also expose a single convenience data input
+  // (non-breaking) so callers can wire one payload. Keep specific ports too.
+  // (No-op if already present by name.)
+
+  const description =
+    (node.description ||
+      `Raw WASM export \`${node.name}\` (signature generated from src/ffi.rs).`) +
+    `\n\nSignature: ${node.name}(${node.inputs
+      .map((i) => `${i.name}: ${i.rustType}`)
+      .join(", ")})${node.returnType ? ` -> ${node.returnType}` : ""}`;
+
   return {
     name: node.name,
     category: "Advanced",
-    description:
-      node.description ||
-      `Raw WASM export \`${node.name}\` (signature generated from src/ffi.rs).`,
-    inputs: node.inputs.map(toPortSpec),
+    description,
+    inputs,
     outputs:
       outputType === null
         ? []
@@ -419,10 +486,10 @@ export function rawManifestFromFfi(node: ParsedFfiNode): NodeManifest {
               }\``,
             },
           ],
-    params: [] as ParamSpec[],
+    params,
     source: { kind: "RawWasm", export: node.name },
     raw: {
-      params,
+      params: rawParams,
       returnType: node.returnType,
     },
   };

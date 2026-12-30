@@ -1,123 +1,262 @@
-import { describe, expect, it } from "vitest";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { beforeAll, describe, expect, it } from "vitest";
 
 import { rawWasmManifests } from "./ffi-catalog";
-import { createLocalExecutor } from "./executors";
-import type { GraphNode } from "./types";
+import { createLocalExecutor, rawOutput } from "./executors";
+import type { GraphNode, NodeManifest } from "./types";
+import type { TimeSeriesWasm } from "../wasm";
 
-function dummyForPortType(type: string): unknown {
-  switch (type) {
-    case "TimeSeriesSet":
-      return { kind: "TimeSeriesSet", series: [{ timestamps_ms: [1n, 2n, 3n], values: [1, 2, 3] }] };
-    case "Table":
-      return { kind: "Table", columns: [{ name: "value", type: "number", values: [1, 2, 3] }] };
-    case "Number":
+const here = path.dirname(fileURLToPath(import.meta.url));
+const wasmGluePath = path.join(here, "../../../public/wasm/time_series_wasm_v3.js");
+const wasmBytesPath = path.join(here, "../../../public/wasm/time_series_wasm_v3_bg.wasm");
+const hasRealWasm = existsSync(wasmGluePath) && existsSync(wasmBytesPath);
+
+function isArrayRustType(rustType: string): boolean {
+  const c = rustType.replace(/\s+/g, "");
+  return ["&[i64]", "Vec<i64>", "&[f64]", "Vec<f64>", "&[u32]", "Vec<u32>", "&[bool]", "Vec<bool>"].includes(c);
+}
+
+function isScalarRustType(rustType: string): boolean {
+  return !isArrayRustType(rustType);
+}
+
+function sampleScalar(name: string, rustType: string): unknown {
+  const c = rustType.replace(/\s+/g, "");
+  const n = name.toLowerCase();
+  switch (c) {
+    case "i64":
+    case "u64":
+      if (n.includes("window") || n.includes("step") || n.includes("bucket")) return 2n;
+      if (n.includes("horizon")) return 2n;
+      if (n.includes("start")) return 0n;
+      if (n.includes("end")) return 10_000n;
+      return 2n;
+    case "i32":
+    case "u32":
+    case "usize":
+      if (n.includes("order") || n.includes("lag") || n.includes("window")) return 2;
+      if (n.includes("horizon")) return 2;
+      if (n.includes("ddof")) return 1;
       return 1;
-    case "String":
-      return "x";
-    case "Boolean":
+    case "f64":
+      if (n.includes("alpha") || n.includes("level")) return 0.05;
+      if (n.includes("threshold")) return 1;
+      return 1;
+    case "bool":
       return true;
-    case "JSON":
-      return { ok: true };
-    case "Forecast":
-      return { kind: "Forecast", mean: [1], timestamps: [1], fitted: [1], actual: [1] };
-    case "Metrics":
-      return { kind: "Metrics", values: { mae: 0 } };
-    case "Dataset":
-      return { kind: "Dataset", series: [{ timestamps_ms: [1n], values: [1] }] };
-    case "Error":
-      return { code: "E", message: "e" };
+    case "&str":
+    case "String":
+      if (n.includes("method")) return "linear";
+      if (n.includes("aggregation") || n.includes("agg")) return "mean";
+      if (n.includes("strategy") || n.includes("fill")) return "forward";
+      if (n.includes("type") || n.includes("kind")) return "additive";
+      return "mean";
+    case "JsValue":
+      return { seed: 1 };
     default:
       return 1;
   }
 }
 
-describe("golden raw WASM node definitions", () => {
+function sampleArray(rustType: string): unknown {
+  const c = rustType.replace(/\s+/g, "");
+  switch (c) {
+    case "&[i64]":
+    case "Vec<i64>":
+      return BigInt64Array.from([0n, 1000n, 2000n, 3000n, 4000n]);
+    case "&[f64]":
+    case "Vec<f64>":
+      return Float64Array.from([1, 2, 3, 4, 5]);
+    case "&[u32]":
+    case "Vec<u32>":
+      return Uint32Array.from([1, 2, 3, 4, 5]);
+    case "&[bool]":
+    case "Vec<bool>":
+      return [true, false, true, false, true];
+    default:
+      return [1, 2, 3];
+  }
+}
+
+function samplePortInput(portType: string, name: string): unknown {
+  switch (portType) {
+    case "TimeSeriesSet":
+      return { kind: "TimeSeriesSet", series: [{ name: "s", timestamps_ms: [0n, 1000n, 2000n, 3000n, 4000n], values: [1, 2, 3, 4, 5] }] };
+    case "Table":
+      return { kind: "Table", columns: [{ name: "value", type: "number", values: [1, 2, 3, 4, 5] }] };
+    case "Number":
+      return sampleScalar(name, "f64");
+    case "String":
+      return "mean";
+    case "Boolean":
+      return true;
+    case "JSON":
+      return { ok: true };
+    default:
+      return { ok: true };
+  }
+}
+
+function buildDirectArgs(manifest: NodeManifest): unknown[] {
+  const raw = manifest.raw!;
+  return raw.params.map((p) => (isArrayRustType(p.rustType) ? sampleArray(p.rustType) : sampleScalar(p.name, p.rustType)));
+}
+
+function buildNodeInputsAndParams(manifest: NodeManifest): { inputs: Record<string, unknown>; params: Record<string, unknown> } {
+  const inputs: Record<string, unknown> = {};
+  const params: Record<string, unknown> = {};
+  // wire inputs for array ports
+  for (const inp of manifest.inputs) {
+    inputs[inp.name] = samplePortInput(inp.type, inp.name);
+  }
+  // fill scalar params
+  const raw = manifest.raw!;
+  for (const p of raw.params) {
+    if (isScalarRustType(p.rustType)) {
+      params[p.name] = sampleScalar(p.name, p.rustType);
+    }
+  }
+  // column selector params get defaults from manifest
+  for (const p of manifest.params) {
+    if (params[p.name] === undefined && p.default !== undefined) params[p.name] = p.default;
+    // ensure required string column selectors have a value
+    if (params[p.name] === undefined && p.type === "String") params[p.name] = p.name.includes("timestamp") ? "time" : "value";
+  }
+  return { inputs, params };
+}
+
+function jsonSafe(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? Number(v) : v)));
+}
+
+describe("golden raw WASM node definitions (per export)", () => {
   const manifests = rawWasmManifests();
 
-  it("generates a manifest for every WASM export with stable contract fields", () => {
+  it("generates one manifest per WASM export with stable contract fields", () => {
     expect(manifests.length).toBeGreaterThanOrEqual(88);
     const names = new Set<string>();
     for (const m of manifests) {
       expect(m.category).toBe("Advanced");
       expect(m.source.kind).toBe("RawWasm");
-      if (m.source.kind === "RawWasm") {
-        expect(m.source.export).toBe(m.name);
-      }
+      if (m.source.kind === "RawWasm") expect(m.source.export).toBe(m.name);
       expect(m.name.trim()).not.toBe("");
       expect(names.has(m.name)).toBe(false);
       names.add(m.name);
-      expect(m.description.trim().length).toBeGreaterThan(0);
+      expect(m.description).toContain("Signature:");
       expect(m.raw).toBeDefined();
       expect(Array.isArray(m.raw?.params)).toBe(true);
-      // every input port has a type and description
-      for (const inp of m.inputs) {
-        expect(inp.name).toBeTruthy();
-        expect(typeof inp.type).toBe("string");
-        expect(inp.description).toContain("Rust parameter");
+      // Array args map to column selector params; scalar args map to node params.
+      const rawParams = m.raw!.params;
+      for (const rp of rawParams) {
+        if (isArrayRustType(rp.rustType)) {
+          // has an input port for wiring
+          expect(m.inputs.some((i) => i.name === rp.name)).toBe(true);
+          // has a column selector param
+          expect(m.params.some((p) => p.name === `${rp.name}Column`)).toBe(true);
+        } else {
+          // scalar mapped to node param
+          expect(m.params.some((p) => p.name === rp.name)).toBe(true);
+        }
       }
-      // output is either absent or typed
+      // outputs typed (unsupported -> JSON by mapping, but we always emit a typed port)
       for (const out of m.outputs) {
         expect(out.name).toBe("output");
         expect(typeof out.type).toBe("string");
       }
     }
   });
+});
 
-  it("executes every raw node through the local executor dispatch (mocked WASM) with golden inputs/outputs", async () => {
-    // Build a mock wasm module that implements every export name.
-    const wasm: Record<string, (...args: unknown[]) => unknown> = {};
-    for (const m of manifests) {
-      wasm[m.name] = (..._args: unknown[]) => {
-        // return a value that matches the declared output type
-        const outType = m.outputs[0]?.type;
-        switch (outType) {
-          case "TimeSeriesSet":
-            return [1, 2, 3]; // rawOutput will wrap arrays
-          case "Table":
-            return [1, 2, 3];
-          case "Number":
-            return 42;
-          case "String":
-            return "ok";
-          case "Boolean":
-            return true;
-          case "JSON":
-            return { ok: true, export: m.name };
-          default:
-            return null;
-        }
-      };
-    }
+describe.skipIf(!hasRealWasm)("golden raw WASM node execution vs direct WASM (per export)", () => {
+  let wasm: TimeSeriesWasm;
+  const manifests = rawWasmManifests();
 
-    const exec = createLocalExecutor({ wasm: wasm as any });
+  beforeAll(async () => {
+    const glueUrl = pathToFileURL(wasmGluePath).href;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const glue: any = await import(/* @vite-ignore */ glueUrl);
+    await glue.default({ module_or_path: readFileSync(wasmBytesPath) });
+    wasm = glue as unknown as TimeSeriesWasm;
+  }, 60_000);
+
+  it("every export has a matching WASM function", () => {
     for (const m of manifests) {
-      const node: GraphNode = { id: `n_${m.name}`, kind: m.name, params: {}, position: { x: 0, y: 0 } };
-      const inputs: Record<string, unknown> = {};
-      for (const p of m.inputs) {
-        inputs[p.name] = dummyForPortType(p.type);
-      }
-      const result = await exec(node, inputs, {
-        manifest: m,
-        signal: new AbortController().signal,
-        log: () => {},
-      });
-      // output shape must match manifest
-      if (m.outputs.length === 0) {
-        expect(result).toEqual({});
-      } else {
-        expect(Object.prototype.hasOwnProperty.call(result, "output")).toBe(true);
-      }
+      const fn = (wasm as any)[m.name];
+      expect(typeof fn, `missing wasm export ${m.name}`).toBe("function");
     }
   });
 
-  it("surfaces WASM_EXPORT_NOT_FOUND as a coded node error", async () => {
-    const m = manifests[0];
+  for (const m of rawWasmManifests()) {
+    it(`golden: ${m.name}`, async () => {
+      const exec = createLocalExecutor({ wasm });
+      const { inputs, params } = buildNodeInputsAndParams(m);
+      const node: GraphNode = { id: `n_${m.name}`, kind: m.name, params: params as any, position: { x: 0, y: 0 } };
+      const ctx = { manifest: m, signal: new AbortController().signal, log: () => {} };
+
+      const directArgs = buildDirectArgs(m);
+      const directFn = (wasm as any)[m.name] as (...args: unknown[]) => unknown;
+
+      let directResult: unknown;
+      let directError: unknown;
+      try {
+        directResult = directFn.apply(wasm, directArgs);
+      } catch (e) {
+        directError = e;
+      }
+
+      let nodeResult: Record<string, unknown> | undefined;
+      let nodeError: unknown;
+      try {
+        nodeResult = await exec(node, inputs, ctx);
+      } catch (e) {
+        nodeError = e;
+      }
+
+      if (directError) {
+        // Error propagation: node should also error (direct WASM domain error propagates).
+        expect(nodeError, `node should error when direct WASM errors for ${m.name}: ${String(directError)}`).toBeTruthy();
+        return;
+      }
+
+      expect(nodeError, `node errored unexpectedly for ${m.name}: ${String(nodeError)}`).toBeFalsy();
+      expect(nodeResult).toBeDefined();
+
+      // Compare to direct WASM output (normalized through rawOutput for shape parity).
+      const expected = rawOutput(m.outputs[0]?.type ?? "JSON", m.raw?.returnType ?? null, directResult);
+      // JSON-safe preview/download: result must be JSON-serializable.
+      expect(() => JSON.stringify(nodeResult)).not.toThrow();
+      expect(() => JSON.stringify(expected)).not.toThrow();
+
+      const normNode = jsonSafe(nodeResult);
+      const normExpected = jsonSafe(expected);
+      expect(normNode).toEqual(normExpected);
+    });
+  }
+});
+
+describe("raw WASM node error propagation (per export)", () => {
+  const manifests = rawWasmManifests();
+  it("surfaces WASM_EXPORT_NOT_FOUND as a coded node error for every export", async () => {
     const exec = createLocalExecutor({ wasm: {} as any });
+    for (const m of manifests) {
+      const node: GraphNode = { id: `n_${m.name}`, kind: m.name, params: {}, position: { x: 0, y: 0 } };
+      const { inputs } = buildNodeInputsAndParams(m);
+      await expect(
+        exec(node, inputs, { manifest: m, signal: new AbortController().signal, log: () => {} })
+      ).rejects.toMatchObject({ name: "NodeExecutionError", code: "WASM_EXPORT_NOT_FOUND" });
+    }
+  });
+
+  it("surfaces missing WASM module as an error (not crash)", async () => {
+    const exec = createLocalExecutor({ wasm: null });
+    const m = manifests[0];
     const node: GraphNode = { id: "n1", kind: m.name, params: {}, position: { x: 0, y: 0 } };
-    const inputs: Record<string, unknown> = {};
-    for (const p of m.inputs) inputs[p.name] = dummyForPortType(p.type);
+    const { inputs } = buildNodeInputsAndParams(m);
     await expect(
       exec(node, inputs, { manifest: m, signal: new AbortController().signal, log: () => {} })
-    ).rejects.toMatchObject({ name: "NodeExecutionError", code: "WASM_EXPORT_NOT_FOUND" });
+    ).rejects.toThrow();
   });
 });

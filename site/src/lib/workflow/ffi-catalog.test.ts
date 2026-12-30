@@ -102,14 +102,19 @@ describe("ffi catalog", () => {
       rawWasmManifests().map((manifest) => [manifest.name, manifest]),
     );
     const summary = manifests.get("placeholder_summary");
+    // Array args -> data input ports; scalar args -> node params.
     expect(summary?.inputs.map((port) => [port.name, port.type])).toEqual([
       ["timestamps_ms", "TimeSeriesSet"],
       ["values", "TimeSeriesSet"],
+    ]);
+    expect(summary?.params.map((p) => [p.name, p.type])).toEqual([
+      ["timestamps_msColumn", "String"],
+      ["valuesColumn", "String"],
       ["options", "String"],
     ]);
     const gaps = manifests.get("largest_gap_ms");
     expect(gaps?.outputs[0]).toMatchObject({ name: "output", type: "Number" });
-    expect(manifests.get("placeholder_mean")?.description).toBe(
+    expect(manifests.get("placeholder_mean")?.description).toContain(
       "Placeholder mean of an owned flat `Vec<f64>` (`Float64Array` / `number[]` in JS), demonstrating the owned-input shape at the boundary.",
     );
     const rolling = manifests.get("rolling_mean_series");
@@ -118,6 +123,8 @@ describe("ffi catalog", () => {
       { name: "values", rustType: "&[f64]", optional: false },
       { name: "window_ms", rustType: "i64", optional: false },
     ]);
+    // scalar window_ms becomes a node param
+    expect(rolling?.params.some((p) => p.name === "window_ms" && p.type === "Integer")).toBe(true);
   });
 
   it("keeps a raw manifest's signature metadata", () => {

@@ -5166,6 +5166,13 @@ function analyzeStatsNode(context) {
   const perSeriesFlag = params.perSeries !== false;
   const groupBySeries = params.groupBySeries !== false;
 
+  const supportedStats = new Set(['mean','median','std','min','max','sum','count','missing','quantiles']);
+  for (const st of statsList) {
+    if (!supportedStats.has(String(st))) {
+      throw nodeFailCode(context, ERROR_STATS_UNSUPPORTED, `Unsupported statistic: ${String(st)}`, { stat: st });
+    }
+  }
+
   const summaryRows = [];
   const perSeries = [];
 
@@ -5175,20 +5182,32 @@ function analyzeStatsNode(context) {
     let colsToAnalyze = [];
     if (columnsParam === 'all-numeric' || columnsParam === 'all' || columnsParam === null || columnsParam === undefined) {
       colsToAnalyze = [colName];
-      // include date_features numeric columns
       if (s.date_features && typeof s.date_features === 'object') {
         for (const [fname, arr] of Object.entries(s.date_features)) {
           if (Array.isArray(arr)) colsToAnalyze.push(fname);
         }
       }
     } else if (Array.isArray(columnsParam)) {
-      colsToAnalyze = columnsParam.slice();
+      colsToAnalyze = columnsParam.map(String);
+      for (const c of colsToAnalyze) {
+        const exists = c === colName || c === 'value' || (s.date_features && Array.isArray(s.date_features[c]));
+        if (!exists) {
+          throw nodeFailCode(context, ERROR_STATS_UNSUPPORTED, `Unsupported/non-numeric column selection: ${c}`, { column: c });
+        }
+      }
+      if (colsToAnalyze.length === 0) colsToAnalyze = [colName];
     } else if (typeof columnsParam === 'string') {
+      const exists = columnsParam === colName || columnsParam === 'value' || (s.date_features && Array.isArray(s.date_features[columnsParam]));
+      if (!exists) {
+        throw nodeFailCode(context, ERROR_STATS_UNSUPPORTED, `Unsupported/non-numeric column selection: ${columnsParam}`, { column: columnsParam });
+      }
       colsToAnalyze = [columnsParam];
+    } else {
+      throw nodeFailCode(context, ERROR_STATS_UNSUPPORTED, 'columns must be "all-numeric" or an array of column names', { columns: columnsParam });
     }
 
     const getColumnValues = (col) => {
-      if (col === colName) return (s.values || []).slice();
+      if (col === colName || col === 'value') return (s.values || []).slice();
       if (s.date_features && Array.isArray(s.date_features[col])) return s.date_features[col].slice();
       return [];
     };
@@ -5228,10 +5247,10 @@ function analyzeStatsNode(context) {
               const hi = Math.ceil(idx);
               val = sorted[lo] + (sorted[hi]-sorted[lo])*(idx-lo);
             }
-            summaryRows.push([key, col, `quantile_${q}`, val]);
+            summaryRows.push([groupBySeries ? key : 'all', col, `q${q}`, val]);
           }
         } else {
-          summaryRows.push([key, col, st, compute(st)]);
+          summaryRows.push([groupBySeries ? key : 'all', col, st, compute(st)]);
         }
       }
     }
@@ -5240,21 +5259,30 @@ function analyzeStatsNode(context) {
       const vals = (s.values || []).map(sampleNumber).filter((v) => v !== null && Number.isFinite(v));
       const mean = vals.length ? vals.reduce((a,b)=>a+b,0)/vals.length : null;
       const std = vals.length ? Math.sqrt(vals.reduce((a,b)=>a+(b-mean)**2,0)/vals.length) : null;
-      let lastVal = null;
+      let lastValue = null;
       const arr = s.values || [];
       for (let i = arr.length - 1; i >= 0; i--) {
         const v = sampleNumber(arr[i]);
-        if (v !== null && Number.isFinite(v)) { lastVal = v; break; }
+        if (v !== null && Number.isFinite(v)) { lastValue = v; break; }
+      }
+      // simple linear trend slope
+      let trendSlope = null;
+      if (vals.length >= 2) {
+        const n = vals.length;
+        const meanX = (n - 1) / 2;
+        const meanY = mean;
+        let num = 0, den = 0;
+        for (let i = 0; i < n; i++) { num += (i - meanX) * (vals[i] - meanY); den += (i - meanX) ** 2; }
+        trendSlope = den === 0 ? 0 : num / den;
       }
       perSeries.push({
-        key,
-        historyMean: mean,
-        historyStd: std,
-        lastValue: lastVal,
-        forecastMean: null,
-        trendSlope: null,
+        seriesKey: key,
+        column: colName,
+        history: { mean, std, lastValue },
+        forecast: { mean: null },
+        trend: { slope: trendSlope },
         model: null,
-        params: null,
+        params: {},
       });
     }
   }
@@ -5263,7 +5291,7 @@ function analyzeStatsNode(context) {
   const analysisPayload = {
     kind: 'Analysis',
     perSeries: perSeriesFlag ? perSeries : [],
-    series: perSeriesFlag ? perSeries : [],
+    groupBySeries,
   };
   return { summary: summaryTable, analysis: analysisPayload };
 }
@@ -5271,86 +5299,133 @@ function analyzeStatsNode(context) {
 function evaluateBacktestNode(context) {
   const params = context.params || {};
   const actualInput = context.inputs.actual ?? context.inputs.data ?? context.inputs.series;
-  const predictedInput = context.inputs.predicted ?? actualInput;
-  const actualSet = ensureSeriesSet(actualInput, context);
-  const predictedSet = ensureSeriesSet(predictedInput, context);
-
+  const predictedInput = context.inputs.predicted ?? null;
   const actualColumn = params.actualColumn || null;
   const predictedColumn = params.predictedColumn || null;
-  const metricsSel = Array.isArray(params.metrics) ? params.metrics : ['mae','rmse','mape','smape','bias','r2'];
+  const metricsSel = Array.isArray(params.metrics) ? params.metrics.map((m) => String(m).toLowerCase()) : ['mae','rmse','mape','smape','bias','r2'];
+  const evaluation = String(params.evaluation ?? 'in_sample');
 
-  // Build aligned pairs per series key
-  const residualSeries = [];
-  const metricsSeries = [];
-  const warnings = [];
-  const actualSeriesList = actualSet.series || [];
-  const predictedSeriesList = predictedSet.series || [];
+  const resolveSeriesValues = (set, column, fallbackNames) => {
+    const list = (set?.series || []);
+    if (column) {
+      const m = list.find((s) => seriesKeyOf(s) === column || (s?.metadata?.source_column === column));
+      if (m) return (m.values || []).map(sampleNumber).map((v) => (v === null ? NaN : v));
+      // allow selecting by "value" when single series
+      if (column === 'value' && list.length === 1) return (list[0].values || []).map(sampleNumber).map((v) => (v === null ? NaN : v));
+      throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, `Column "${column}" not found`, { column });
+    }
+    for (const name of fallbackNames) {
+      const m = list.find((s) => seriesKeyOf(s) === name);
+      if (m) return (m.values || []).map(sampleNumber).map((v) => (v === null ? NaN : v));
+    }
+    return null;
+  };
 
-  // match by key
-  const keys = new Set([...actualSeriesList.map(seriesKeyOf), ...predictedSeriesList.map(seriesKeyOf)]);
-  for (const key of keys) {
-    const aSeries = actualSeriesList.find((s) => seriesKeyOf(s) === key) || actualSeriesList[0];
-    const pSeries = predictedSeriesList.find((s) => seriesKeyOf(s) === key) || predictedSeriesList[0];
-    if (!aSeries || !pSeries) continue;
-    const aVals = (aSeries.values || []).map(sampleNumber);
-    const pVals = (pSeries.values || []).map(sampleNumber);
-    const n = Math.min(aVals.length, pVals.length);
-    const actual = [];
-    const predicted = [];
-    const ts = [];
-    for (let i = 0; i < n; i++) {
-      const av = aVals[i];
-      const pv = pVals[i];
-      if (av === null || pv === null || !Number.isFinite(av) || !Number.isFinite(pv)) continue;
-      actual.push(av);
-      predicted.push(pv);
-      ts.push(aSeries.timestamps_ms[i]);
+  let actualValues;
+  let predictedValues;
+
+  if (predictedInput !== null && predictedInput !== undefined) {
+    const actualSet = ensureSeriesSet(actualInput, context);
+    const predictedSet = ensureSeriesSet(predictedInput, context);
+    actualValues = resolveSeriesValues(actualSet, actualColumn, ['actual','y','target','truth']);
+    predictedValues = resolveSeriesValues(predictedSet, predictedColumn, ['predicted','forecast','yhat','pred']);
+    if (!actualValues) actualValues = ((actualSet.series?.[0]?.values) || []).map(sampleNumber).map((v)=>v===null?NaN:v);
+    if (!predictedValues) predictedValues = ((predictedSet.series?.[0]?.values) || []).map(sampleNumber).map((v)=>v===null?NaN:v);
+  } else {
+    const set = ensureSeriesSet(actualInput, context);
+    const list = set.series || [];
+    const a = resolveSeriesValues(set, actualColumn, ['actual','y','target','truth']);
+    const p = resolveSeriesValues(set, predictedColumn, ['predicted','forecast','yhat','pred']);
+    if (a && p) {
+      actualValues = a; predictedValues = p;
+    } else if (list.length === 2) {
+      actualValues = actualColumn ? resolveSeriesValues(set, actualColumn, []) : (list[0].values || []).map(sampleNumber).map((v)=>v===null?NaN:v);
+      predictedValues = predictedColumn ? resolveSeriesValues(set, predictedColumn, []) : (list[1].values || []).map(sampleNumber).map((v)=>v===null?NaN:v);
+    } else if (list.length === 1 && actualColumn && predictedColumn) {
+      actualValues = resolveSeriesValues(set, actualColumn, []);
+      predictedValues = resolveSeriesValues(set, predictedColumn, []);
+    } else {
+      throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, 'Backtest requires predicted input or a dataset containing both actual and predicted columns/series', {});
     }
-    // metrics
-    const m = actual.length;
-    let abs = 0, sq = 0, bias = 0, mapeSum = 0, mapeCount = 0, smapeSum = 0, smapeCount = 0;
-    const meanA = m ? actual.reduce((x,y)=>x+y,0)/m : 0;
-    let ssRes = 0, ssTot = 0;
-    for (let i = 0; i < m; i++) {
-      const err = actual[i] - predicted[i];
-      abs += Math.abs(err);
-      sq += err*err;
-      bias += err;
-      ssRes += err*err;
-      ssTot += (actual[i]-meanA)**2;
-      if (actual[i] !== 0) { mapeSum += Math.abs(err/actual[i]); mapeCount++; }
-      const denom = Math.abs(actual[i]) + Math.abs(predicted[i]);
-      if (denom !== 0) { smapeSum += (2*Math.abs(err))/denom; smapeCount++; }
-    }
-    const hasZeroActual = actual.some((v) => v === 0);
-    if (hasZeroActual) {
-      warnings.push({ code: 'MAPE_UNDEFINED', message: 'MAPE is undefined for zero actual values', series: key });
-    }
-    const metricsObj = {
-      mae: metricsSel.includes('mae') ? (m ? abs/m : null) : null,
-      rmse: metricsSel.includes('rmse') ? (m ? Math.sqrt(sq/m) : null) : null,
-      mape: metricsSel.includes('mape') ? (mapeCount === 0 ? null : (mapeSum/mapeCount)*100) : null,
-      smape: metricsSel.includes('smape') ? (smapeCount === 0 ? null : (smapeSum/smapeCount)*100) : null,
-      bias: metricsSel.includes('bias') ? (m ? bias/m : null) : null,
-      r2: metricsSel.includes('r2') ? (ssTot === 0 ? null : 1 - ssRes/ssTot) : null,
-    };
-    metricsSeries.push({ key, ...metricsObj, n: m });
-    residualSeries.push({ key, timestamps_ms: ts, values: actual.map((a,i)=>a-predicted[i]) });
   }
 
-  const first = metricsSeries[0] || {};
+  if (!actualValues || !predictedValues) {
+    throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, 'Backtest requires actual and predicted series', {});
+  }
+  if (actualValues.length !== predictedValues.length) {
+    throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, `Actual/predicted length mismatch (${actualValues.length} vs ${predictedValues.length})`, { actual: actualValues.length, predicted: predictedValues.length });
+  }
+
+  const actual = actualValues;
+  const predicted = predictedValues;
+  const n = actual.length;
+  const pairs = [];
+  for (let i = 0; i < n; i++) {
+    const a = actual[i]; const p = predicted[i];
+    if (Number.isFinite(a) && Number.isFinite(p)) pairs.push({ a, p, i });
+  }
+  const m = pairs.length;
+  const err = pairs.map((x) => x.a - x.p);
+  const abs = err.map((e) => Math.abs(e));
+  const mae = m ? abs.reduce((s,v)=>s+v,0)/m : null;
+  const rmse = m ? Math.sqrt(err.reduce((s,e)=>s+e*e,0)/m) : null;
+  const bias = m ? err.reduce((s,e)=>s+e,0)/m : null;
+  const warnings = [];
+  let mape = null;
+  let smape = null;
+  if (m) {
+    const mapePairs = pairs.filter((x) => x.a !== 0);
+    if (mapePairs.length !== pairs.length) {
+      mape = null;
+      warnings.push('MAPE undefined for zero actual values; returned null');
+    } else {
+      mape = (mapePairs.reduce((s,x)=>s+Math.abs((x.a-x.p)/x.a),0)/mapePairs.length) * 100;
+    }
+    const smapeDenZero = pairs.some((x) => (Math.abs(x.a)+Math.abs(x.p)) === 0);
+    if (smapeDenZero) {
+      smape = null;
+      warnings.push('sMAPE undefined when |actual|+|predicted| is zero; returned null');
+    } else {
+      smape = (pairs.reduce((s,x)=>s + (Math.abs(x.a-x.p)/((Math.abs(x.a)+Math.abs(x.p))/2)),0)/pairs.length) * 100;
+    }
+  }
+  let r2 = null;
+  if (m) {
+    const meanA = pairs.reduce((s,x)=>s+x.a,0)/m;
+    const sst = pairs.reduce((s,x)=>s+(x.a-meanA)**2,0);
+    const sse = err.reduce((s,e)=>s+e*e,0);
+    r2 = sst === 0 ? (sse === 0 ? 1 : 0) : 1 - sse/sst;
+  }
+
+  const all = { mae, rmse, mape, smape, bias, r2 };
+  const values = {};
+  for (const name of metricsSel) {
+    if (!(name in all)) {
+      throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, `Unsupported metric: ${name}`, { metric: name });
+    }
+    values[name] = all[name];
+  }
+
+  const residualValues = actual.map((a, i) => {
+    const p = predicted[i];
+    return (Number.isFinite(a) && Number.isFinite(p)) ? (a - p) : null;
+  });
+
   const metricsPayload = {
     kind: 'Metrics',
-    mae: first.mae ?? null,
-    rmse: first.rmse ?? null,
-    mape: first.mape ?? null,
-    smape: first.smape ?? null,
-    bias: first.bias ?? null,
-    r2: first.r2 ?? null,
-    series: metricsSeries,
+    values,
+    ...values,
     warnings,
+    evaluation,
+    actualColumn,
+    predictedColumn,
   };
-  const residualsPayload = { kind: 'Residuals', series: residualSeries };
+  const residualsPayload = {
+    kind: 'Residuals',
+    values: residualValues,
+    actual: actual.map((v)=>Number.isFinite(v)?v:null),
+    predicted: predicted.map((v)=>Number.isFinite(v)?v:null),
+  };
   return { metrics: metricsPayload, residuals: residualsPayload };
 }
 
@@ -5506,22 +5581,62 @@ function chartNode(context) {
   const params = context.params || {};
   const chartType = params.chartType || 'line';
   const xColumn = params.xColumn || 'time';
-  const yColumns = Array.isArray(params.yColumns) ? params.yColumns : [];
+  const yColumns = Array.isArray(params.yColumns) ? params.yColumns.map(String) : [];
   const lowerColumn = params.lowerColumn ?? null;
   const upperColumn = params.upperColumn ?? null;
   const yScale = params.yScale || 'linear';
   const legend = params.legend !== false;
 
-  // Build a simple chart spec
+  // Determine available columns and build rows for validation.
+  let available = [];
+  let rows = [];
+  if (input && Array.isArray(input.series)) {
+    for (const s of input.series) {
+      const name = s?.metadata?.source_column || 'value';
+      available.push('time', 'timestamp', 'value', name);
+      const ts = s.timestamps_ms || [];
+      const vals = s.values || [];
+      for (let i = 0; i < vals.length; i++) {
+        const row = { time: ts[i], timestamp: ts[i], value: vals[i], series: seriesKeyOf(s) };
+        row[name] = vals[i];
+        rows.push(row);
+      }
+    }
+  } else if (input && Array.isArray(input.rows)) {
+    rows = input.rows;
+    available = rows.length ? Object.keys(rows[0]) : [];
+  } else if (input && Array.isArray(input.columns)) {
+    available = input.columns.map((c) => String(c?.name ?? ''));
+    const len = input.columns.reduce((m,c)=>Math.max(m,(c.values||[]).length),0);
+    for (let i=0;i<len;i++){ const row={}; for(const c of input.columns){ row[c.name]=c.values?.[i]; } rows.push(row); }
+  } else if (input && typeof input === 'object') {
+    available = Object.keys(input);
+    rows = [input];
+  }
+
+  const requested = [...yColumns, ...(lowerColumn ? [String(lowerColumn)] : []), ...(upperColumn ? [String(upperColumn)] : [])];
+  for (const col of requested) {
+    if (col === 'value' && available.includes('value')) continue;
+    if (available.length > 0 && !available.includes(col)) {
+      throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `Chart column not found: ${col}`, { column: col });
+    }
+  }
+  if (available.length > 0 && !available.includes(xColumn) && !(xColumn === 'time' && available.includes('timestamp')) && xColumn !== 'time') {
+    // allow default 'time'
+    throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `Chart x column not found: ${xColumn}`, { column: xColumn });
+  }
+
+  const finalY = yColumns.length ? yColumns : (available.includes('value') ? ['value'] : available.filter((c)=>c!=='time'&&c!=='timestamp').slice(0,1));
   const spec = {
     kind: 'Chart',
     chartType,
     xColumn,
-    yColumns,
+    yColumns: finalY,
     lowerColumn,
     upperColumn,
     yScale,
     legend,
+    rows,
     data: input,
   };
   return { chart: spec };
@@ -5529,15 +5644,48 @@ function chartNode(context) {
 
 function downloadNode(context) {
   const params = context.params || {};
-  const format = params.format || 'json';
+  const format = String(params.format || 'json').toLowerCase();
   if (!['csv','tsv','json'].includes(format)) {
     throw nodeFailCode(context, ERROR_DOWNLOAD_FORMAT_INVALID, `unsupported download format "${format}"`, { format });
   }
-  const fileName = params.fileName || params.filename || 'download';
+  const fileName = String(params.fileName || params.filename || 'download');
   const includeMetadata = params.includeMetadata !== false;
   const data = context.inputs.data ?? context.inputs.series ?? context.inputs.table ?? context.inputs.json ?? context.inputs.input;
-  // browser explicit download only; CLI writes the sink payload automatically.
-  context.sink?.(data);
+
+  let content;
+  let mime;
+  if (format === 'json') {
+    const payload = includeMetadata ? data : (data && typeof data === 'object' && Array.isArray(data.rows) ? data.rows : data);
+    content = JSON.stringify(payload ?? null, null, 2);
+    mime = 'application/json';
+  } else {
+    const delim = format === 'tsv' ? '\t' : ',';
+    let rows = [];
+    if (data && Array.isArray(data.rows)) rows = data.rows;
+    else if (data && Array.isArray(data.series)) {
+      // flatten series
+      for (const s of data.series) {
+        const ts = s.timestamps_ms || [];
+        const vals = s.values || [];
+        for (let i = 0; i < Math.max(ts.length, vals.length); i++) rows.push({ timestamp: ts[i], series: seriesKeyOf(s), value: vals[i] });
+      }
+    } else if (data && Array.isArray(data.columns)) {
+      const cols = data.columns;
+      const len = cols.reduce((m,c)=>Math.max(m,(c.values||[]).length),0);
+      for (let i=0;i<len;i++){ const row={}; for(const c of cols){ row[c.name]=c.values?.[i]; } rows.push(row); }
+    } else if (Array.isArray(data)) rows = data;
+    else if (data && typeof data === 'object') rows = [data];
+    const headers = rows.length ? Object.keys(rows[0]) : [];
+    const escape = (v) => {
+      const str = v === null || v === undefined ? '' : String(v);
+      return (str.includes(delim) || str.includes('"') || str.includes('\n')) ? `"${str.replace(/"/g,'""')}"` : str;
+    };
+    content = [headers.join(delim), ...rows.map((r)=>headers.map((h)=>escape(r[h])).join(delim))].join('\n');
+    mime = format === 'tsv' ? 'text/tab-separated-values' : 'text/csv';
+  }
+
+  // CLI writes the sink payload automatically; browser triggers explicit download via UI.
+  context.sink?.({ kind: 'Download', format, fileName, mime, content, includeMetadata });
   return {};
 }
 
@@ -5545,66 +5693,73 @@ function assertNode(context) {
   const input = context.inputs.data ?? context.inputs.input ?? context.inputs.series ?? context.inputs.value;
   const params = context.params || {};
   const assertions = Array.isArray(params.assertions) ? params.assertions : [];
-  const logLevel = params.logLevel || 'info';
+  const logLevel = String(params.logLevel || 'info');
 
-  // Collect column values if possible
   const getColumnValues = (col) => {
     const vals = [];
     if (input && Array.isArray(input.series)) {
       for (const s of input.series) {
-        if (s?.metadata?.source_column === col || col === 'value') {
+        if (s?.metadata?.source_column === col || col === 'value' || col === 'values') {
           vals.push(...(s.values || []));
         }
         if (s?.date_features && Array.isArray(s.date_features[col])) {
           vals.push(...s.date_features[col]);
         }
+        if (seriesKeyOf(s) === col) {
+          vals.push(...(s.values || []));
+        }
       }
     } else if (input && Array.isArray(input.columns)) {
       const c = input.columns.find((x) => x?.name === col);
       if (c && Array.isArray(c.values)) vals.push(...c.values);
+    } else if (input && Array.isArray(input.rows)) {
+      for (const row of input.rows) {
+        if (row && Object.prototype.hasOwnProperty.call(row, col)) vals.push(row[col]);
+      }
+    } else if (input && typeof input === 'object' && input !== null && Object.prototype.hasOwnProperty.call(input, col)) {
+      const v = input[col];
+      if (Array.isArray(v)) vals.push(...v); else vals.push(v);
     }
     return vals;
   };
 
+  const failures = [];
   for (const a of assertions) {
-    const col = a.column;
-    const op = a.operator;
+    if (!a || typeof a !== 'object') {
+      throw nodeFailCode(context, ERROR_ASSERTION_FAILED, 'each assertion must be an object', { assertion: a });
+    }
+    const col = String(a.column ?? '');
+    const op = String(a.operator ?? '');
     const value = a.value;
     const vals = getColumnValues(col);
-    if (op === 'notNull') {
-      for (const v of vals) {
-        if (v === null || v === undefined || (typeof v === 'number' && !Number.isFinite(v) && Number.isNaN(v))) {
-          // allow NaN? notNull means not null/undefined only
-        }
-        if (v === null || v === undefined) {
-          throw nodeFailCode(context, ERROR_ASSERTION_FAILED, `assertion failed: ${col} has null`, { column: col, operator: op });
-        }
+    if (vals.length === 0) {
+      failures.push(`Assertion failed: column "${col}" not found or empty for operator ${op}`);
+      continue;
+    }
+    const checkOne = (v) => {
+      switch (op) {
+        case 'notNull': return v !== null && v !== undefined && !(typeof v === 'number' && Number.isNaN(v));
+        case 'min': return typeof v === 'number' && Number.isFinite(v) && v >= Number(value);
+        case 'max': return typeof v === 'number' && Number.isFinite(v) && v <= Number(value);
+        case 'equals': return v === value || String(v) === String(value);
+        default:
+          throw nodeFailCode(context, ERROR_ASSERTION_FAILED, `Unsupported assertion operator: ${op}`, { operator: op });
       }
-    } else if (op === 'min') {
-      for (const v of vals) {
-        if (typeof v === 'number' && v < value) {
-          throw nodeFailCode(context, ERROR_ASSERTION_FAILED, `assertion failed: ${col} < ${value}`, { column: col, operator: op, value });
-        }
-      }
-    } else if (op === 'max') {
-      for (const v of vals) {
-        if (typeof v === 'number' && v > value) {
-          throw nodeFailCode(context, ERROR_ASSERTION_FAILED, `assertion failed: ${col} > ${value}`, { column: col, operator: op, value });
-        }
-      }
-    } else if (op === 'equals') {
-      for (const v of vals) {
-        if (v !== value) {
-          throw nodeFailCode(context, ERROR_ASSERTION_FAILED, `assertion failed: ${col} !== ${value}`, { column: col, operator: op, value });
-        }
+    };
+    for (let i = 0; i < vals.length; i++) {
+      if (!checkOne(vals[i])) {
+        failures.push(`Assertion failed: ${col}[${i}] ${op} ${value !== undefined ? String(value) : ''} (got ${String(vals[i])})`);
+        break;
       }
     }
   }
 
-  return {
-    status: { ok: true, logLevel, assertions: assertions.length },
-    data: input,
-  };
+  const passed = failures.length === 0;
+  const status = { kind: 'AssertStatus', passed, ok: passed, failures, assertionCount: assertions.length, logLevel };
+  if (!passed) {
+    throw nodeFailCode(context, ERROR_ASSERTION_FAILED, failures[0] || 'Assertion failed', { failures });
+  }
+  return { status, data: input };
 }
 
 const EXECUTORS = {
@@ -5662,7 +5817,6 @@ const EXECUTORS = {
   'anomaly.detect': anomalyNode,
   'output.chart': chartNode,
   'chart': chartNode,
-  'output.download': downloadNode,
   'download': downloadNode,
   'meta.assert': assertNode,
   'assert': assertNode,

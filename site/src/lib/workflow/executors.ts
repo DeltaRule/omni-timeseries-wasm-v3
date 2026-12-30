@@ -574,6 +574,26 @@ export function rawArgument(
   }
 }
 
+function jsonSafe(value: unknown): unknown {
+  if (typeof value === "bigint") {
+    const n = Number(value);
+    return Number.isSafeInteger(n) ? n : value.toString();
+  }
+  if (value instanceof BigInt64Array) return Array.from(value, (v) => jsonSafe(v));
+  if (value instanceof Float64Array) return Array.from(value);
+  if (value instanceof Uint32Array) return Array.from(value);
+  if (value instanceof Int32Array) return Array.from(value);
+  if (value instanceof Uint8Array) return Array.from(value);
+  if (Array.isArray(value)) return value.map(jsonSafe);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = jsonSafe(v);
+    return out;
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) return null;
+  return value;
+}
+
 /** Wrap a raw WASM return value into the declared output port payload. */
 export function rawOutput(
   portType: string,
@@ -593,7 +613,7 @@ export function rawOutput(
       // mismatched (empty timestamps, N values) series.
       const timestamps =
         result instanceof BigInt64Array
-          ? Array.from(result)
+          ? Array.from(result, (v) => jsonSafe(v) as number)
           : Array.from(result, (_value, index) => index);
       return {
         output: {
@@ -626,15 +646,21 @@ export function rawOutput(
           series: [
             {
               timestamps_ms: result.map((_value, index) => index),
-              values: result,
+              values: (result as unknown[]).map((v) => (v === null || v === undefined ? null : (typeof v === "number" ? v : Number(v as any)))) ,
             },
           ],
         },
       };
     }
-    return { output: result };
+    if (portType === "Table") {
+      return { output: { kind: "Table", columns: ["value"], rows: result.map((v) => ({ value: jsonSafe(v) })) } };
+    }
+    return { output: jsonSafe(result) };
   }
-  return { output: result };
+  if (portType === "TimeSeriesSet" && result && typeof result === "object") {
+    return { output: jsonSafe(result) as Record<string, unknown> };
+  }
+  return { output: jsonSafe(result) };
 }
 
 
@@ -1085,6 +1111,9 @@ function curatedExecutor(
 
       const actualInput = inputs.actual;
       const predictedInput = inputs.predicted;
+      if (actualInput === undefined || actualInput === null) {
+        throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Backtest requires an actual input dataset/series");
+      }
 
       if (predictedInput !== undefined && predictedInput !== null) {
         // Two-input case
@@ -1484,14 +1513,19 @@ export function createLocalExecutor(options: LocalExecutorOptions): NodeExecutor
       throw nodeError(NODE_ERROR.WASM_EXPORT_NOT_FOUND, `WASM export ${manifest.name} is not available in this build`);
     }
     context.log("debug", `calling wasm.${manifest.name}`);
-    const args = raw.params.map((spec) =>
-      rawArgument(
-        spec.rustType,
-        inputs[spec.name],
-        spec.name,
-        spec.optional,
-      ),
-    );
+    const args = raw.params.map((spec) => {
+      const compact = spec.rustType.replace(/\s+/g, "");
+      const isArray =
+        compact === "&[i64]" || compact === "Vec<i64>" || compact === "&[f64]" || compact === "Vec<f64>" ||
+        compact === "&[u32]" || compact === "Vec<u32>" || compact === "&[bool]" || compact === "Vec<bool>";
+      // Scalars map to node params; array args map to wired inputs (column/data source).
+      const rawValue = isArray
+        ? (inputs[spec.name] !== undefined ? inputs[spec.name] : (node.params as Record<string, unknown>)[spec.name])
+        : ((node.params as Record<string, unknown>)[spec.name] !== undefined
+            ? (node.params as Record<string, unknown>)[spec.name]
+            : inputs[spec.name]);
+      return rawArgument(spec.rustType, rawValue, spec.name, spec.optional);
+    });
     const result = fn.apply(wasm, args);
     const outputType = manifest.outputs[0]?.type ?? "JSON";
     return rawOutput(outputType, raw.returnType, result);

@@ -86,7 +86,7 @@ describe("raw WASM argument mapping", () => {
     ).toEqual({
       output: {
         kind: "TimeSeriesSet",
-        series: [{ timestamps_ms: [7n, 8n], values: [7, 8] }],
+        series: [{ timestamps_ms: [7, 8], values: [7, 8] }],
       },
     });
     expect(
