@@ -896,6 +896,21 @@ function parseAssertions(value: unknown): { column: string; operator: string; va
   });
 }
 
+function seriesKeyOfEntry(s: any): string | null {
+  if (!s || typeof s !== "object") return null;
+  const meta = s.metadata && typeof s.metadata === "object" ? (s.metadata as Record<string, unknown>) : undefined;
+  const key = meta?.key;
+  if (typeof key === "string") return key;
+  if (Array.isArray(key)) {
+    return key
+      .map((p: any) => (Array.isArray(p) ? `${String(p[0])}=${String(p[1])}` : String(p)))
+      .join("|");
+  }
+  if (typeof s.name === "string" && s.name) return s.name;
+  if (typeof meta?.source_column === "string" && meta.source_column) return meta.source_column;
+  return null;
+}
+
 function getColumnValuesForAssert(payload: unknown, column: string): unknown[] {
   if (!column) return [];
   // Table rows
@@ -909,15 +924,30 @@ function getColumnValuesForAssert(payload: unknown, column: string): unknown[] {
       return col?.values ?? [];
     }
     if (Array.isArray(rec.series)) {
-      // series set: support "value" or a named series
-      const entries = seriesEntries(payload);
-      if (column === "value" || column === "values") {
-        return (entries[0]?.values ?? []) as unknown[];
+      // Series set: resolve columns explicitly (no silent fallback to first series).
+      // Supports value/values aliases, source column names, series names/keys, and date_features.
+      const vals: unknown[] = [];
+      for (const s of rec.series as any[]) {
+        if (!s || typeof s !== "object") continue;
+        const meta = (s.metadata && typeof s.metadata === "object") ? (s.metadata as Record<string, unknown>) : undefined;
+        const sourceCol = typeof meta?.source_column === "string" ? meta.source_column : undefined;
+        const name = typeof s.name === "string" ? s.name : undefined;
+        const key = seriesKeyOfEntry(s);
+        const valueMatched =
+          column === "value" ||
+          column === "values" ||
+          (sourceCol !== undefined && sourceCol === column) ||
+          (name !== undefined && name === column) ||
+          (key !== undefined && key === column);
+        if (valueMatched && Array.isArray(s.values)) {
+          vals.push(...(s.values as unknown[]));
+        }
+        const df = (s as any).date_features;
+        if (df && typeof df === "object" && !Array.isArray(df) && Array.isArray((df as any)[column])) {
+          vals.push(...(((df as any)[column]) as unknown[]));
+        }
       }
-      const match = entries.find((e) => e.name === column);
-      if (match) return match.values as unknown[];
-      // maybe nested object per point? fall back to values
-      return (entries[0]?.values ?? []) as unknown[];
+      return vals;
     }
     // plain object: treat as single row
     if (column in rec) {
@@ -1309,7 +1339,7 @@ function curatedExecutor(
     case "decompose": {
       const input = seriesEntries(inputs.data);
       const paramsRec = node.params as Record<string, unknown>;
-      const targetColumn = (paramsRec.targetColumn as string | null | undefined) ?? ((input[0] as any)?.metadata?.source_column ?? "value");
+      const explicitTarget = paramsRec.targetColumn == null || paramsRec.targetColumn === "" ? null : String(paramsRec.targetColumn);
       const method = String(paramsRec.method ?? "additive");
       const period = Math.trunc(Number(paramsRec.period));
       const model = String(paramsRec.model ?? "classical");
@@ -1326,9 +1356,15 @@ function curatedExecutor(
       const out = input.map((entry) => {
         const e: any = { ...entry, timestamps_ms: [...entry.timestamps_ms], values: [...(entry.values as unknown[])] };
         const colName = (e.metadata?.source_column as string) || "value";
+        const targetColumn = explicitTarget ?? colName ?? "value";
         const hasTarget = !!(e.date_features && Object.prototype.hasOwnProperty.call(e.date_features, targetColumn));
-        if (targetColumn && colName !== targetColumn && !hasTarget) return e;
-        const arr = (colName === targetColumn) ? (e.values ?? []) : (e.date_features?.[targetColumn] ?? []);
+        const matchesSource = colName === targetColumn;
+        const matchesValueAlias = targetColumn === "value" && Array.isArray(e.values);
+        if (!matchesSource && !hasTarget && !matchesValueAlias) {
+          const available = [colName, ...Object.keys((e.date_features && typeof e.date_features === "object") ? e.date_features : {})];
+          throw nodeError("COLUMN_MISSING", `Target column "${targetColumn}" not found in series (available: ${available.join(", ")})`);
+        }
+        const arr = (matchesSource || matchesValueAlias) ? (e.values ?? []) : (e.date_features?.[targetColumn] ?? []);
         const vals = (arr as unknown[]).map((v) => (v === null || v === undefined ? null : Number(v)));
         const n = vals.length;
         if (period > Math.floor(n / 2)) {
@@ -1398,7 +1434,7 @@ function curatedExecutor(
     case "anomaly.detect": {
       const input = seriesEntries(inputs.data);
       const paramsRec = node.params as Record<string, unknown>;
-      const targetColumn = (paramsRec.targetColumn as string | null | undefined) ?? ((input[0] as any)?.metadata?.source_column ?? "value");
+      const explicitTarget = paramsRec.targetColumn == null || paramsRec.targetColumn === "" ? null : String(paramsRec.targetColumn);
       const method = String(paramsRec.method ?? "zscore");
       const threshold = Number(paramsRec.threshold ?? 3);
       if (!Number.isFinite(threshold) || threshold <= 0) {
@@ -1412,7 +1448,15 @@ function curatedExecutor(
       const out = input.map((entry) => {
         const e: any = { ...entry, timestamps_ms: [...entry.timestamps_ms], values: [...(entry.values as unknown[])] };
         const colName = (e.metadata?.source_column as string) || "value";
-        const arr = (colName === targetColumn) ? (e.values ?? []) : (e.date_features?.[targetColumn] ?? (e.values ?? []));
+        const targetColumn = explicitTarget ?? colName ?? "value";
+        const hasTarget = !!(e.date_features && Object.prototype.hasOwnProperty.call(e.date_features, targetColumn));
+        const matchesSource = colName === targetColumn;
+        const matchesValueAlias = targetColumn === "value" && Array.isArray(e.values);
+        if (!matchesSource && !hasTarget && !matchesValueAlias) {
+          const available = [colName, ...Object.keys((e.date_features && typeof e.date_features === "object") ? e.date_features : {})];
+          throw nodeError("COLUMN_MISSING", `Target column "${targetColumn}" not found in series (available: ${available.join(", ")})`);
+        }
+        const arr = (matchesSource || matchesValueAlias) ? (e.values ?? []) : (e.date_features?.[targetColumn] ?? []);
         const vals = (arr as unknown[]).map((v) => (v === null || v === undefined ? null : Number(v)));
         const n = vals.length;
         const score: Array<number | null> = new Array(n).fill(null);
@@ -1491,21 +1535,49 @@ function curatedExecutor(
       let available: string[] = [];
       let rows: Record<string, unknown>[] = [];
       if (rec && Array.isArray(rec.series)) {
-        const entries = seriesEntries(data);
-        // expose time + series names as columns
-        available = ["time", "timestamp", "value", ...entries.map((e) => e.name ?? "value")];
-        // flatten to rows
-        entries.forEach((entry, si) => {
-          entry.timestamps_ms.forEach((t, i) => {
-            rows.push({
-              time: Number(t),
-              timestamp: Number(t),
-              series: entry.name ?? `series-${si}`,
-              value: entry.values[i],
-              [(entry.name ?? `series-${si}`)]: entry.values[i],
-            });
-          });
+        const rawSeries = rec.series as any[];
+        available = ["time", "timestamp", "value"];
+        rawSeries.forEach((s: any, si: number) => {
+          const meta = (s?.metadata && typeof s.metadata === "object") ? (s.metadata as Record<string, unknown>) : {};
+          const name = (typeof s?.name === "string" && s.name)
+            || (typeof meta.source_column === "string" && meta.source_column)
+            || (typeof meta.name === "string" && meta.name)
+            || "value";
+          const sk = String(name || `series-${si}`);
+          available.push(name, sk);
+          const ts = Array.isArray(s?.timestamps_ms) ? s.timestamps_ms : (Array.isArray(s?.timestamps) ? s.timestamps : []);
+          const vals = Array.isArray(s?.values) ? s.values : (Array.isArray(s?.mean) ? s.mean : []);
+          const n = Math.max(ts.length, vals.length);
+          for (const k of ["lower", "upper", "fitted", "actual"] as const) {
+            if (Array.isArray(s?.[k])) available.push(k);
+          }
+          // Also expose date_features keys as available chart columns.
+          const df = s?.date_features;
+          if (df && typeof df === "object" && !Array.isArray(df)) {
+            for (const k of Object.keys(df)) available.push(k);
+          }
+          for (let i = 0; i < n; i++) {
+            const row: Record<string, unknown> = {
+              time: ts[i],
+              timestamp: ts[i],
+              series: sk,
+              value: vals[i],
+            };
+            row[name] = vals[i];
+            row[sk] = vals[i];
+            if (Array.isArray(s?.lower)) row.lower = s.lower[i];
+            if (Array.isArray(s?.upper)) row.upper = s.upper[i];
+            if (Array.isArray(s?.fitted)) row.fitted = s.fitted[i];
+            if (Array.isArray(s?.actual)) row.actual = s.actual[i];
+            if (df && typeof df === "object" && !Array.isArray(df)) {
+              for (const [k, arr] of Object.entries(df as Record<string, unknown>)) {
+                if (Array.isArray(arr)) row[k] = (arr as unknown[])[i];
+              }
+            }
+            rows.push(row);
+          }
         });
+        available = Array.from(new Set(available));
       } else if (rec && Array.isArray(rec.rows)) {
         rows = rec.rows as Record<string, unknown>[];
         available = rows.length ? Object.keys(rows[0] as object) : [];

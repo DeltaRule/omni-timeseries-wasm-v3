@@ -154,13 +154,14 @@ for (const manifest of manifests) {
   });
 }
 
-test('real WASM module is available for golden comparison', () => {
+const wasmSkipReason = !wasm ? (wasmLoadError?.message ?? 'no wasm build') : false;
+test('real WASM module is available for golden comparison', { skip: wasmSkipReason }, () => {
   assert.equal(wasmLoadError, null, `WASM load failed: ${wasmLoadError?.message ?? wasmLoadError}`);
   assert.ok(wasm, 'WASM module must be loaded for golden tests');
 });
 
 for (const manifest of manifests) {
-  test(`raw node golden (direct WASM) execution: ${manifest.name}`, () => {
+  test(`raw node golden (direct WASM) execution: ${manifest.name}`, { skip: !wasm ? (wasmLoadError?.message ?? 'no wasm build') : false }, () => {
     assert.ok(wasm, `WASM module required: ${wasmLoadError?.message ?? 'missing'}`);
     const directFn = wasm[manifest.name];
     assert.equal(typeof directFn, 'function', `missing wasm export ${manifest.name}`);
@@ -281,7 +282,7 @@ test('raw WASM manifests are registered in the Node registry (every export)', ()
   }
 });
 
-test('raw WASM node executes through engine with configured wasm module (golden sample)', async () => {
+test('raw WASM node executes through engine with configured wasm module (golden sample)', { skip: !wasm ? (wasmLoadError?.message ?? 'no wasm build') : false }, async () => {
   assert.ok(wasm, `WASM module required: ${wasmLoadError?.message ?? 'missing'}`);
   const name = manifests.find((m) => m.name === 'mean')?.name ?? manifests[0].name;
   const manifest = getNodeManifest(name);

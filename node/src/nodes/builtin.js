@@ -5447,7 +5447,7 @@ function evaluateBacktestNode(context) {
 function decomposeNode(context) {
   const input = ensureSeriesSet(context.inputs.data ?? context.inputs.series ?? context.inputs.input, context);
   const params = context.params || {};
-  const targetColumn = params.targetColumn || (input.series?.[0]?.metadata?.source_column) || 'value';
+  const explicitTarget = params.targetColumn == null || params.targetColumn === '' ? null : String(params.targetColumn);
   const method = params.method || 'additive';
   const period = Number(params.period);
   const model = params.model || 'classical';
@@ -5463,8 +5463,14 @@ function decomposeNode(context) {
   const out = cloneSeriesSet(input);
   for (const s of (out.series || [])) {
     const colName = s?.metadata?.source_column || 'value';
-    if (targetColumn && colName !== targetColumn && !(s.date_features && s.date_features[targetColumn])) continue;
-    const arr = (colName === targetColumn) ? (s.values || []).slice() : (s.date_features?.[targetColumn] || []).slice();
+    const targetColumn = explicitTarget || colName || 'value';
+    const hasDateFeature = !!(s.date_features && Object.prototype.hasOwnProperty.call(s.date_features, targetColumn));
+    const matchesSource = colName === targetColumn;
+    const matchesValueAlias = targetColumn === 'value' && Array.isArray(s.values);
+    if (!matchesSource && !hasDateFeature && !matchesValueAlias) {
+      throw nodeFailCode(context, ERROR_COLUMN_MISSING, `target column "${targetColumn}" not found in series`, { targetColumn, series: seriesKeyOf(s), available: [colName, ...Object.keys((s.date_features && typeof s.date_features === 'object') ? s.date_features : {})] });
+    }
+    const arr = (matchesSource || matchesValueAlias) ? (s.values || []).slice() : (s.date_features?.[targetColumn] || []).slice();
     const vals = arr.map(sampleNumber);
     const n = vals.length;
     if (period > Math.floor(n / 2)) {
@@ -5532,7 +5538,7 @@ function decomposeNode(context) {
 function anomalyNode(context) {
   const input = ensureSeriesSet(context.inputs.data ?? context.inputs.series ?? context.inputs.input, context);
   const params = context.params || {};
-  const targetColumn = params.targetColumn || (input.series?.[0]?.metadata?.source_column) || 'value';
+  const explicitTarget = params.targetColumn == null || params.targetColumn === '' ? null : String(params.targetColumn);
   const method = params.method || 'zscore';
   const threshold = Number(params.threshold ?? 3);
   if (!Number.isFinite(threshold) || threshold <= 0) {
@@ -5542,7 +5548,14 @@ function anomalyNode(context) {
   const out = cloneSeriesSet(input);
   for (const s of (out.series || [])) {
     const colName = s?.metadata?.source_column || 'value';
-    const arr = (colName === targetColumn) ? (s.values || []).slice() : (s.date_features?.[targetColumn] || []).slice();
+    const targetColumn = explicitTarget || colName || 'value';
+    const hasDateFeature = !!(s.date_features && Object.prototype.hasOwnProperty.call(s.date_features, targetColumn));
+    const matchesSource = colName === targetColumn;
+    const matchesValueAlias = targetColumn === 'value' && Array.isArray(s.values);
+    if (!matchesSource && !hasDateFeature && !matchesValueAlias) {
+      throw nodeFailCode(context, ERROR_COLUMN_MISSING, `target column "${targetColumn}" not found in series`, { targetColumn, series: seriesKeyOf(s), available: [colName, ...Object.keys((s.date_features && typeof s.date_features === 'object') ? s.date_features : {})] });
+    }
+    const arr = (matchesSource || matchesValueAlias) ? (s.values || []).slice() : (s.date_features?.[targetColumn] || []).slice();
     const vals = arr.map(sampleNumber);
     const n = vals.length;
     const score = new Array(n).fill(null);
@@ -5618,6 +5631,12 @@ function chartNode(context) {
       const name = s?.metadata?.source_column || s?.metadata?.name || 'value';
       const sk = seriesKeyOf(s) || `series-${si}`;
       available.push('time', 'timestamp', 'value', name, sk);
+      for (const k of ['lower', 'upper', 'fitted', 'actual']) {
+        if (Array.isArray(s?.[k])) available.push(k);
+      }
+      if (s?.date_features && typeof s.date_features === 'object' && !Array.isArray(s.date_features)) {
+        for (const k of Object.keys(s.date_features)) available.push(k);
+      }
       const ts = s.timestamps_ms || s.timestamps || [];
       const vals = s.values || s.mean || [];
       const n = Math.max(ts.length, vals.length);
@@ -5629,6 +5648,11 @@ function chartNode(context) {
         if (Array.isArray(s.upper)) row.upper = s.upper[i];
         if (Array.isArray(s.fitted)) row.fitted = s.fitted[i];
         if (Array.isArray(s.actual)) row.actual = s.actual[i];
+        if (s?.date_features && typeof s.date_features === 'object' && !Array.isArray(s.date_features)) {
+          for (const [k, arr] of Object.entries(s.date_features)) {
+            if (Array.isArray(arr)) row[k] = arr[i];
+          }
+        }
         rows.push(row);
       }
     }
