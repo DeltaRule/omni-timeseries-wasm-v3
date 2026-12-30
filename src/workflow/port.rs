@@ -95,7 +95,7 @@ impl PortType {
         match self {
             Self::Table => matches!(output, Self::TimeSeriesSet | Self::Dataset | Self::Forecast),
             Self::TimeSeriesSet => matches!(output, Self::Forecast),
-            Self::Json => matches!(output, Self::Metrics),
+            Self::Json => output != Self::Error,
             _ => false,
         }
     }
@@ -145,7 +145,7 @@ mod tests {
                             PortType::TimeSeriesSet | PortType::Dataset | PortType::Forecast
                         ))
                     || (input == PortType::TimeSeriesSet && output == PortType::Forecast)
-                    || (input == PortType::Json && output == PortType::Metrics);
+                    || (input == PortType::Json && output != PortType::Error);
                 assert_eq!(
                     input.accepts(output),
                     expected,
@@ -165,7 +165,6 @@ mod tests {
         assert!(!PortType::TimeSeriesSet.accepts(PortType::Number));
         assert!(!PortType::Dataset.accepts(PortType::TimeSeriesSet));
         assert!(!PortType::TimeSeriesSet.accepts(PortType::Dataset));
-        assert!(!PortType::Json.accepts(PortType::Table));
     }
 
     #[test]

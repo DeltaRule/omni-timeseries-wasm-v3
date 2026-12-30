@@ -624,6 +624,14 @@ const ERROR_CONSTANT_FORECAST = 'CONSTANT_FORECAST';
 const ERROR_PARTIAL_OUTPUT = 'PARTIAL_OUTPUT';
 const ERROR_PARAMS_INVALID = 'PARAMS_INVALID';
 
+const ERROR_STATS_UNSUPPORTED = 'STATS_UNSUPPORTED';
+const ERROR_BACKTEST_MISMATCH = 'BACKTEST_MISMATCH';
+const ERROR_DECOMPOSE_INVALID_PERIOD = 'DECOMPOSE_INVALID_PERIOD';
+const ERROR_ANOMALY_THRESHOLD_INVALID = 'ANOMALY_THRESHOLD_INVALID';
+const ERROR_CHART_COLUMN_MISSING = 'CHART_COLUMN_MISSING';
+const ERROR_DOWNLOAD_FORMAT_INVALID = 'DOWNLOAD_FORMAT_INVALID';
+const ERROR_ASSERTION_FAILED = 'ASSERTION_FAILED';
+
 function nodeFailCode(context, code, message, details = {}) {
   return new WorkflowError(code, `${context.node.kind}: ${message}`, {
     nodeId: context.node.id,
@@ -5137,6 +5145,468 @@ function predictNode(context) {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Analysis / output nodes (ticket 11f74345)
+// ---------------------------------------------------------------------------
+
+function ensureSeriesSetLocal(value, context) {
+  if (value && Array.isArray(value.series)) return value;
+  // allow direct array
+  if (Array.isArray(value)) return { kind: 'TimeSeriesSet', series: value };
+  throw nodeFailed(context, 'expected a TimeSeriesSet payload');
+}
+
+function analyzeStatsNode(context) {
+  const input = ensureSeriesSet(context.inputs.data ?? context.inputs.series ?? context.inputs.input, context);
+  const params = context.params || {};
+  const columnsParam = params.columns ?? 'all-numeric';
+  const statsList = Array.isArray(params.stats) ? params.stats : ['mean','median','std','min','max','sum','count','missing','quantiles'];
+  const quantiles = Array.isArray(params.quantiles) ? params.quantiles : [0.25, 0.5, 0.75];
+  const perSeriesFlag = params.perSeries !== false;
+  const groupBySeries = params.groupBySeries !== false;
+
+  const summaryRows = [];
+  const perSeries = [];
+
+  for (const s of (input.series || [])) {
+    const key = seriesKeyOf(s);
+    const colName = s?.metadata?.source_column || 'value';
+    let colsToAnalyze = [];
+    if (columnsParam === 'all-numeric' || columnsParam === 'all' || columnsParam === null || columnsParam === undefined) {
+      colsToAnalyze = [colName];
+      // include date_features numeric columns
+      if (s.date_features && typeof s.date_features === 'object') {
+        for (const [fname, arr] of Object.entries(s.date_features)) {
+          if (Array.isArray(arr)) colsToAnalyze.push(fname);
+        }
+      }
+    } else if (Array.isArray(columnsParam)) {
+      colsToAnalyze = columnsParam.slice();
+    } else if (typeof columnsParam === 'string') {
+      colsToAnalyze = [columnsParam];
+    }
+
+    const getColumnValues = (col) => {
+      if (col === colName) return (s.values || []).slice();
+      if (s.date_features && Array.isArray(s.date_features[col])) return s.date_features[col].slice();
+      return [];
+    };
+
+    for (const col of colsToAnalyze) {
+      const arr = getColumnValues(col);
+      const nums = arr.map(sampleNumber).filter((v) => v !== null && Number.isFinite(v));
+      const missing = arr.length - nums.length;
+      const compute = (name) => {
+        if (nums.length === 0 && name !== 'sum' && name !== 'count' && name !== 'missing') return null;
+        if (name === 'mean') return nums.reduce((a,b)=>a+b,0)/nums.length;
+        if (name === 'median') {
+          const sorted = nums.slice().sort((a,b)=>a-b);
+          const mid = Math.floor(sorted.length/2);
+          return sorted.length % 2 ? sorted[mid] : (sorted[mid-1]+sorted[mid])/2;
+        }
+        if (name === 'std') {
+          const m = nums.reduce((a,b)=>a+b,0)/nums.length;
+          return Math.sqrt(nums.reduce((a,b)=>a+(b-m)**2,0)/nums.length);
+        }
+        if (name === 'min') return Math.min(...nums);
+        if (name === 'max') return Math.max(...nums);
+        if (name === 'sum') return nums.reduce((a,b)=>a+b,0);
+        if (name === 'count') return nums.length;
+        if (name === 'missing') return missing;
+        return null;
+      };
+
+      for (const st of statsList) {
+        if (st === 'quantiles') {
+          for (const q of quantiles) {
+            const sorted = nums.slice().sort((a,b)=>a-b);
+            let val = null;
+            if (sorted.length) {
+              const idx = (sorted.length - 1) * Number(q);
+              const lo = Math.floor(idx);
+              const hi = Math.ceil(idx);
+              val = sorted[lo] + (sorted[hi]-sorted[lo])*(idx-lo);
+            }
+            summaryRows.push([key, col, `quantile_${q}`, val]);
+          }
+        } else {
+          summaryRows.push([key, col, st, compute(st)]);
+        }
+      }
+    }
+
+    if (perSeriesFlag) {
+      const vals = (s.values || []).map(sampleNumber).filter((v) => v !== null && Number.isFinite(v));
+      const mean = vals.length ? vals.reduce((a,b)=>a+b,0)/vals.length : null;
+      const std = vals.length ? Math.sqrt(vals.reduce((a,b)=>a+(b-mean)**2,0)/vals.length) : null;
+      let lastVal = null;
+      const arr = s.values || [];
+      for (let i = arr.length - 1; i >= 0; i--) {
+        const v = sampleNumber(arr[i]);
+        if (v !== null && Number.isFinite(v)) { lastVal = v; break; }
+      }
+      perSeries.push({
+        key,
+        historyMean: mean,
+        historyStd: std,
+        lastValue: lastVal,
+        forecastMean: null,
+        trendSlope: null,
+        model: null,
+        params: null,
+      });
+    }
+  }
+
+  const summaryTable = tableFromRowsObjects(['seriesKey','column','stat','value'], summaryRows);
+  const analysisPayload = {
+    kind: 'Analysis',
+    perSeries: perSeriesFlag ? perSeries : [],
+    series: perSeriesFlag ? perSeries : [],
+  };
+  return { summary: summaryTable, analysis: analysisPayload };
+}
+
+function evaluateBacktestNode(context) {
+  const params = context.params || {};
+  const actualInput = context.inputs.actual ?? context.inputs.data ?? context.inputs.series;
+  const predictedInput = context.inputs.predicted ?? actualInput;
+  const actualSet = ensureSeriesSet(actualInput, context);
+  const predictedSet = ensureSeriesSet(predictedInput, context);
+
+  const actualColumn = params.actualColumn || null;
+  const predictedColumn = params.predictedColumn || null;
+  const metricsSel = Array.isArray(params.metrics) ? params.metrics : ['mae','rmse','mape','smape','bias','r2'];
+
+  // Build aligned pairs per series key
+  const residualSeries = [];
+  const metricsSeries = [];
+  const warnings = [];
+  const actualSeriesList = actualSet.series || [];
+  const predictedSeriesList = predictedSet.series || [];
+
+  // match by key
+  const keys = new Set([...actualSeriesList.map(seriesKeyOf), ...predictedSeriesList.map(seriesKeyOf)]);
+  for (const key of keys) {
+    const aSeries = actualSeriesList.find((s) => seriesKeyOf(s) === key) || actualSeriesList[0];
+    const pSeries = predictedSeriesList.find((s) => seriesKeyOf(s) === key) || predictedSeriesList[0];
+    if (!aSeries || !pSeries) continue;
+    const aVals = (aSeries.values || []).map(sampleNumber);
+    const pVals = (pSeries.values || []).map(sampleNumber);
+    const n = Math.min(aVals.length, pVals.length);
+    const actual = [];
+    const predicted = [];
+    const ts = [];
+    for (let i = 0; i < n; i++) {
+      const av = aVals[i];
+      const pv = pVals[i];
+      if (av === null || pv === null || !Number.isFinite(av) || !Number.isFinite(pv)) continue;
+      actual.push(av);
+      predicted.push(pv);
+      ts.push(aSeries.timestamps_ms[i]);
+    }
+    // metrics
+    const m = actual.length;
+    let abs = 0, sq = 0, bias = 0, mapeSum = 0, mapeCount = 0, smapeSum = 0, smapeCount = 0;
+    const meanA = m ? actual.reduce((x,y)=>x+y,0)/m : 0;
+    let ssRes = 0, ssTot = 0;
+    for (let i = 0; i < m; i++) {
+      const err = actual[i] - predicted[i];
+      abs += Math.abs(err);
+      sq += err*err;
+      bias += err;
+      ssRes += err*err;
+      ssTot += (actual[i]-meanA)**2;
+      if (actual[i] !== 0) { mapeSum += Math.abs(err/actual[i]); mapeCount++; }
+      const denom = Math.abs(actual[i]) + Math.abs(predicted[i]);
+      if (denom !== 0) { smapeSum += (2*Math.abs(err))/denom; smapeCount++; }
+    }
+    const hasZeroActual = actual.some((v) => v === 0);
+    if (hasZeroActual) {
+      warnings.push({ code: 'MAPE_UNDEFINED', message: 'MAPE is undefined for zero actual values', series: key });
+    }
+    const metricsObj = {
+      mae: metricsSel.includes('mae') ? (m ? abs/m : null) : null,
+      rmse: metricsSel.includes('rmse') ? (m ? Math.sqrt(sq/m) : null) : null,
+      mape: metricsSel.includes('mape') ? (mapeCount === 0 ? null : (mapeSum/mapeCount)*100) : null,
+      smape: metricsSel.includes('smape') ? (smapeCount === 0 ? null : (smapeSum/smapeCount)*100) : null,
+      bias: metricsSel.includes('bias') ? (m ? bias/m : null) : null,
+      r2: metricsSel.includes('r2') ? (ssTot === 0 ? null : 1 - ssRes/ssTot) : null,
+    };
+    metricsSeries.push({ key, ...metricsObj, n: m });
+    residualSeries.push({ key, timestamps_ms: ts, values: actual.map((a,i)=>a-predicted[i]) });
+  }
+
+  const first = metricsSeries[0] || {};
+  const metricsPayload = {
+    kind: 'Metrics',
+    mae: first.mae ?? null,
+    rmse: first.rmse ?? null,
+    mape: first.mape ?? null,
+    smape: first.smape ?? null,
+    bias: first.bias ?? null,
+    r2: first.r2 ?? null,
+    series: metricsSeries,
+    warnings,
+  };
+  const residualsPayload = { kind: 'Residuals', series: residualSeries };
+  return { metrics: metricsPayload, residuals: residualsPayload };
+}
+
+function decomposeNode(context) {
+  const input = ensureSeriesSet(context.inputs.data ?? context.inputs.series ?? context.inputs.input, context);
+  const params = context.params || {};
+  const targetColumn = params.targetColumn || (input.series?.[0]?.metadata?.source_column) || 'value';
+  const method = params.method || 'additive';
+  const period = Number(params.period);
+  const model = params.model || 'classical';
+  if (!Number.isFinite(period) || period < 2) {
+    throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, 'invalid period', { period: params.period });
+  }
+  const out = cloneSeriesSet(input);
+  for (const s of (out.series || [])) {
+    const colName = s?.metadata?.source_column || 'value';
+    if (targetColumn && colName !== targetColumn && !(s.date_features && s.date_features[targetColumn])) continue;
+    const arr = (colName === targetColumn) ? (s.values || []).slice() : (s.date_features?.[targetColumn] || []).slice();
+    const vals = arr.map(sampleNumber);
+    const n = vals.length;
+    if (period > Math.floor(n / 2)) {
+      throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, 'period too large for series length', { period, n });
+    }
+    // classical decomposition
+    const trend = new Array(n).fill(null);
+    const seasonal = new Array(n).fill(null);
+    const residual = new Array(n).fill(null);
+    // moving average trend (centered if period even)
+    const half = Math.floor(period / 2);
+    for (let i = 0; i < n; i++) {
+      let sum = 0, cnt = 0;
+      for (let j = i - half; j <= i + half; j++) {
+        if (j < 0 || j >= n) continue;
+        const v = vals[j];
+        if (v === null || !Number.isFinite(v)) continue;
+        sum += v; cnt++;
+      }
+      if (cnt > 0) trend[i] = sum / cnt;
+    }
+    // seasonal component: average by position modulo period
+    const seasonAvg = new Array(period).fill(0);
+    const seasonCount = new Array(period).fill(0);
+    for (let i = 0; i < n; i++) {
+      if (trend[i] === null) continue;
+      const idx = i % period;
+      const v = vals[i];
+      if (v === null || !Number.isFinite(v)) continue;
+      const detrended = method === 'multiplicative' ? (trend[i] !== 0 ? v / trend[i] : null) : (v - trend[i]);
+      if (detrended === null || !Number.isFinite(detrended)) continue;
+      seasonAvg[idx] += detrended;
+      seasonCount[idx]++;
+    }
+    for (let k = 0; k < period; k++) {
+      if (seasonCount[k] > 0) seasonAvg[k] /= seasonCount[k];
+    }
+    // normalize seasonal (additive: mean 0; multiplicative: mean 1)
+    if (method === 'additive') {
+      const m = seasonAvg.reduce((a,b)=>a+b,0)/period;
+      for (let k=0;k<period;k++) seasonAvg[k] -= m;
+    } else {
+      const m = seasonAvg.reduce((a,b)=>a+b,0)/period;
+      if (m !== 0) for (let k=0;k<period;k++) seasonAvg[k] /= m;
+    }
+    for (let i = 0; i < n; i++) {
+      seasonal[i] = seasonAvg[i % period];
+      const t = trend[i];
+      const se = seasonal[i];
+      if (t === null || se === null) { residual[i] = null; continue; }
+      if (method === 'multiplicative') {
+        residual[i] = (t*se !== 0) ? vals[i]/(t*se) : null;
+      } else {
+        residual[i] = vals[i] - t - se;
+      }
+    }
+    if (!s.date_features) s.date_features = {};
+    s.date_features[`${targetColumn}_trend`] = trend.map(sampleJson);
+    s.date_features[`${targetColumn}_seasonal`] = seasonal.map(sampleJson);
+    s.date_features[`${targetColumn}_residual`] = residual.map(sampleJson);
+  }
+  return { data: out };
+}
+
+function anomalyNode(context) {
+  const input = ensureSeriesSet(context.inputs.data ?? context.inputs.series ?? context.inputs.input, context);
+  const params = context.params || {};
+  const targetColumn = params.targetColumn || (input.series?.[0]?.metadata?.source_column) || 'value';
+  const method = params.method || 'zscore';
+  const threshold = Number(params.threshold ?? 3);
+  if (!Number.isFinite(threshold) || threshold <= 0) {
+    throw nodeFailCode(context, ERROR_ANOMALY_THRESHOLD_INVALID, 'threshold must be > 0', { threshold: params.threshold });
+  }
+  const window = params.window == null ? null : Number(params.window);
+  const out = cloneSeriesSet(input);
+  for (const s of (out.series || [])) {
+    const colName = s?.metadata?.source_column || 'value';
+    const arr = (colName === targetColumn) ? (s.values || []).slice() : (s.date_features?.[targetColumn] || []).slice();
+    const vals = arr.map(sampleNumber);
+    const n = vals.length;
+    const score = new Array(n).fill(null);
+    const flag = new Array(n).fill(false);
+    if (method === 'zscore') {
+      const nums = vals.filter((v) => v !== null && Number.isFinite(v));
+      const mean = nums.length ? nums.reduce((a,b)=>a+b,0)/nums.length : 0;
+      const std = nums.length ? Math.sqrt(nums.reduce((a,b)=>a+(b-mean)**2,0)/nums.length) : 0;
+      for (let i = 0; i < n; i++) {
+        const v = vals[i];
+        if (v === null || !Number.isFinite(v)) { score[i]=null; flag[i]=false; continue; }
+        const z = std === 0 ? 0 : (v-mean)/std;
+        score[i] = z;
+        flag[i] = Math.abs(z) > threshold;
+      }
+    } else if (method === 'iqr') {
+      const nums = vals.filter((v) => v !== null && Number.isFinite(v)).slice().sort((a,b)=>a-b);
+      const q = (p) => { if (!nums.length) return 0; const idx=(nums.length-1)*p; const lo=Math.floor(idx), hi=Math.ceil(idx); return nums[lo]+(nums[hi]-nums[lo])*(idx-lo); };
+      const q1 = q(0.25), q3 = q(0.75), iqr = q3-q1;
+      const lower = q1 - threshold*iqr;
+      const upper = q3 + threshold*iqr;
+      for (let i = 0; i < n; i++) {
+        const v = vals[i];
+        if (v === null || !Number.isFinite(v)) { score[i]=null; flag[i]=false; continue; }
+        score[i] = v < lower ? (lower-v) : (v > upper ? v-upper : 0);
+        flag[i] = v < lower || v > upper;
+      }
+    } else if (method === 'rolling') {
+      const w = window && window > 0 ? window : 5;
+      for (let i = 0; i < n; i++) {
+        const start = Math.max(0, i - w + 1);
+        const windowVals = [];
+        for (let j = start; j <= i; j++) {
+          const v = vals[j];
+          if (v !== null && Number.isFinite(v)) windowVals.push(v);
+        }
+        const mean = windowVals.length ? windowVals.reduce((a,b)=>a+b,0)/windowVals.length : 0;
+        const std = windowVals.length ? Math.sqrt(windowVals.reduce((a,b)=>a+(b-mean)**2,0)/windowVals.length) : 0;
+        const v = vals[i];
+        if (v === null || !Number.isFinite(v)) { score[i]=null; flag[i]=false; continue; }
+        const z = std === 0 ? 0 : (v-mean)/std;
+        score[i] = z;
+        flag[i] = Math.abs(z) > threshold;
+      }
+    } else {
+      throw nodeFailCode(context, ERROR_ANOMALY_THRESHOLD_INVALID, `unsupported anomaly method "${method}"`, { method });
+    }
+    if (!s.date_features) s.date_features = {};
+    s.date_features[`${targetColumn}_anomaly`] = flag.map((b) => (b ? 1 : 0));
+    s.date_features[`${targetColumn}_anomaly_score`] = score.map(sampleJson);
+  }
+  return { data: out };
+}
+
+function chartNode(context) {
+  const input = context.inputs.data ?? context.inputs.series ?? context.inputs.forecast ?? context.inputs.metrics ?? context.inputs.residuals;
+  const params = context.params || {};
+  const chartType = params.chartType || 'line';
+  const xColumn = params.xColumn || 'time';
+  const yColumns = Array.isArray(params.yColumns) ? params.yColumns : [];
+  const lowerColumn = params.lowerColumn ?? null;
+  const upperColumn = params.upperColumn ?? null;
+  const yScale = params.yScale || 'linear';
+  const legend = params.legend !== false;
+
+  // Build a simple chart spec
+  const spec = {
+    kind: 'Chart',
+    chartType,
+    xColumn,
+    yColumns,
+    lowerColumn,
+    upperColumn,
+    yScale,
+    legend,
+    data: input,
+  };
+  return { chart: spec };
+}
+
+function downloadNode(context) {
+  const params = context.params || {};
+  const format = params.format || 'json';
+  if (!['csv','tsv','json'].includes(format)) {
+    throw nodeFailCode(context, ERROR_DOWNLOAD_FORMAT_INVALID, `unsupported download format "${format}"`, { format });
+  }
+  const fileName = params.fileName || params.filename || 'download';
+  const includeMetadata = params.includeMetadata !== false;
+  const data = context.inputs.data ?? context.inputs.series ?? context.inputs.table ?? context.inputs.json ?? context.inputs.input;
+  // browser explicit download only; CLI writes the sink payload automatically.
+  context.sink?.(data);
+  return {};
+}
+
+function assertNode(context) {
+  const input = context.inputs.data ?? context.inputs.input ?? context.inputs.series ?? context.inputs.value;
+  const params = context.params || {};
+  const assertions = Array.isArray(params.assertions) ? params.assertions : [];
+  const logLevel = params.logLevel || 'info';
+
+  // Collect column values if possible
+  const getColumnValues = (col) => {
+    const vals = [];
+    if (input && Array.isArray(input.series)) {
+      for (const s of input.series) {
+        if (s?.metadata?.source_column === col || col === 'value') {
+          vals.push(...(s.values || []));
+        }
+        if (s?.date_features && Array.isArray(s.date_features[col])) {
+          vals.push(...s.date_features[col]);
+        }
+      }
+    } else if (input && Array.isArray(input.columns)) {
+      const c = input.columns.find((x) => x?.name === col);
+      if (c && Array.isArray(c.values)) vals.push(...c.values);
+    }
+    return vals;
+  };
+
+  for (const a of assertions) {
+    const col = a.column;
+    const op = a.operator;
+    const value = a.value;
+    const vals = getColumnValues(col);
+    if (op === 'notNull') {
+      for (const v of vals) {
+        if (v === null || v === undefined || (typeof v === 'number' && !Number.isFinite(v) && Number.isNaN(v))) {
+          // allow NaN? notNull means not null/undefined only
+        }
+        if (v === null || v === undefined) {
+          throw nodeFailCode(context, ERROR_ASSERTION_FAILED, `assertion failed: ${col} has null`, { column: col, operator: op });
+        }
+      }
+    } else if (op === 'min') {
+      for (const v of vals) {
+        if (typeof v === 'number' && v < value) {
+          throw nodeFailCode(context, ERROR_ASSERTION_FAILED, `assertion failed: ${col} < ${value}`, { column: col, operator: op, value });
+        }
+      }
+    } else if (op === 'max') {
+      for (const v of vals) {
+        if (typeof v === 'number' && v > value) {
+          throw nodeFailCode(context, ERROR_ASSERTION_FAILED, `assertion failed: ${col} > ${value}`, { column: col, operator: op, value });
+        }
+      }
+    } else if (op === 'equals') {
+      for (const v of vals) {
+        if (v !== value) {
+          throw nodeFailCode(context, ERROR_ASSERTION_FAILED, `assertion failed: ${col} !== ${value}`, { column: col, operator: op, value });
+        }
+      }
+    }
+  }
+
+  return {
+    status: { ok: true, logLevel, assertions: assertions.length },
+    data: input,
+  };
+}
+
 const EXECUTORS = {
   'input.timeseries': inputTimeseries,
   'input.dataset': inputDataset,
@@ -5176,6 +5646,30 @@ const EXECUTORS = {
   'transform.group_by_key': groupByKeyNode,
   'transform.temporal_split': temporalSplitNode,
   'transform.merge': mergeNode,
+
+  // Analysis / output nodes (ticket 11f74345)
+  'analyze.stats': analyzeStatsNode,
+  'analyze': analyzeStatsNode,
+  'stats.analyze': analyzeStatsNode,
+  'analysis.stats': analyzeStatsNode,
+  'evaluate.backtest': evaluateBacktestNode,
+  'backtest': evaluateBacktestNode,
+  'evaluate': evaluateBacktestNode,
+  'transform.decompose': decomposeNode,
+  'decompose': decomposeNode,
+  'transform.anomaly': anomalyNode,
+  'anomaly': anomalyNode,
+  'anomaly.detect': anomalyNode,
+  'output.chart': chartNode,
+  'chart': chartNode,
+  'output.download': downloadNode,
+  'download': downloadNode,
+  'meta.assert': assertNode,
+  'assert': assertNode,
+  'validate': assertNode,
+  'log': assertNode,
+  'assert.validate': assertNode,
+  'assert.validate.log': assertNode,
 };
 
 for (const [name, executor] of Object.entries(EXECUTORS)) {

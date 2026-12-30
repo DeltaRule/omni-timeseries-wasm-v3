@@ -12,7 +12,7 @@ function expected(target: PortType, source: PortType): boolean {
     return source === "TimeSeriesSet" || source === "Dataset" || source === "Forecast";
   }
   if (target === "JSON") {
-    return source === "Metrics";
+    return source !== "Error";
   }
   return false;
 }
