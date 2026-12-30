@@ -1001,7 +1001,8 @@ fn crate_limits() -> WorkBudget {
 fn curated_nodes() -> Vec<NodeManifest> {
     use NodeCategory::{Forecast, Input, Model, Output, Transform};
     use PortType::{
-        Dataset, Forecast as ForecastType, Json, Metrics, String, Table, TimeSeriesSet,
+        Analysis, Chart, Dataset, Forecast as ForecastType, Json, Metrics, Residuals, String,
+        Table, TimeSeriesSet,
     };
     vec![
         curated(
@@ -1148,9 +1149,9 @@ fn curated_nodes() -> Vec<NodeManifest> {
             vec![port("data", TimeSeriesSet, "Input time series set")],
             vec![
                 port("forecast", ForecastType, "Forecasts and intervals"),
-                port("residuals", Json, "Residuals"),
+                port("residuals", Residuals, "Residuals"),
                 port("metrics", Metrics, "Metrics"),
-                optional_port("analysis", Json, "Analysis"),
+                optional_port("analysis", Analysis, "Analysis"),
             ],
             vec![
                 param("targetColumn", ParamType::Json, true, None, "Target column"),
@@ -1178,9 +1179,9 @@ fn curated_nodes() -> Vec<NodeManifest> {
             vec![port("data", TimeSeriesSet, "Input time series set")],
             vec![
                 port("forecast", ForecastType, "Forecasts and intervals"),
-                port("residuals", Json, "Residuals"),
+                port("residuals", Residuals, "Residuals"),
                 port("metrics", Metrics, "Metrics"),
-                optional_port("analysis", Json, "Analysis"),
+                optional_port("analysis", Analysis, "Analysis"),
             ],
             vec![
                 param("targetColumn", ParamType::Json, true, None, "Target column"),
@@ -2020,7 +2021,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
             vec![port("data", TimeSeriesSet, "Input time series set")],
             vec![
                 port("summary", Table, "Summary statistics table"),
-                port("analysis", Json, "Analysis payload"),
+                port("analysis", Analysis, "Analysis payload"),
             ],
             vec![
                 param("columns", ParamType::Json, false, Some(JsonValue::from("all-numeric")), "Columns to analyze"),
@@ -2042,7 +2043,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
             ],
             vec![
                 port("metrics", Metrics, "Evaluation metrics"),
-                port("residuals", Json, "Residuals"),
+                port("residuals", Residuals, "Residuals"),
             ],
             vec![
                 param("actualColumn", ParamType::String, false, None, "Actual column name"),
@@ -2087,8 +2088,8 @@ fn curated_nodes() -> Vec<NodeManifest> {
             "output.chart",
             Output,
             "Render a chart specification from a payload.",
-            vec![port("data", Json, "Input data")],
-            vec![port("chart", Json, "Chart specification")],
+            vec![port("data", Json, "Input data (TimeSeriesSet, Forecast, Residuals or Metrics)")],
+            vec![port("chart", Chart, "Chart specification")],
             vec![
                 param("chartType", ParamType::Enum(vec!["line".into(),"bar".into(),"area".into(),"area-band".into(),"multi".into()]), false, Some(JsonValue::from("line")), "Chart type"),
                 param("xColumn", ParamType::String, false, Some(JsonValue::from("time")), "X column"),

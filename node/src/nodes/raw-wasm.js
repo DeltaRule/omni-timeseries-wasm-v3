@@ -1,0 +1,464 @@
+// Raw WASM export node generation for Node/CLI runtime.
+// Parses src/ffi.rs (same contract as build.rs / frontend ffi-catalog.ts)
+// and produces manifests + execution helpers for every #[wasm_bindgen] export.
+
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_FFI_PATH = path.resolve(here, '../../../src/ffi.rs');
+
+function compactType(t) { return String(t).replace(/\s+/g, ''); }
+
+export function mapPortType(rustType) {
+  switch (compactType(rustType)) {
+    case '&[i64]': case 'Vec<i64>': case '&[f64]': case 'Vec<f64>': return 'TimeSeriesSet';
+    case '&[u32]': case 'Vec<u32>': case '&[bool]': case 'Vec<bool>': return 'Table';
+    case '&str': case 'String': return 'String';
+    case 'bool': return 'Boolean';
+    case 'i32': case 'i64': case 'u32': case 'u64': case 'usize': case 'f64': return 'Number';
+    case 'JsValue': return 'JSON';
+    default: return null;
+  }
+}
+
+export function stripOption(rustType) {
+  const trimmed = String(rustType).trim();
+  if (trimmed.startsWith('Option<') && trimmed.endsWith('>')) {
+    return { inner: trimmed.slice('Option<'.length, -1).trim(), optional: true };
+  }
+  return { inner: trimmed, optional: false };
+}
+
+function takeBalanced(text, openIndex, open, close) {
+  let depth = 0;
+  let contentStart = openIndex + 1;
+  for (let index = openIndex; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === open) { depth += 1; if (depth === 1) contentStart = index + 1; }
+    else if (char === close) { depth -= 1; if (depth === 0) return { content: text.slice(contentStart, index), rest: text.slice(index + 1) }; }
+  }
+  throw new Error(`unbalanced ${open}${close} in WASM export signature`);
+}
+
+export function splitTopLevel(text) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '<' || char === '(' || char === '[') depth += 1;
+    else if (char === '>' || char === ')' || char === ']') depth = Math.max(0, depth - 1);
+    else if (char === ',' && depth === 0) { parts.push(text.slice(start, index).trim()); start = index + 1; }
+  }
+  const tail = text.slice(start).trim();
+  if (tail !== '') parts.push(tail);
+  return parts;
+}
+
+function parseReturn(afterParams) {
+  const trimmed = afterParams.trimStart();
+  if (!trimmed.startsWith('->')) return null;
+  const rest = trimmed.slice(2).trimStart();
+  let depth = 0;
+  for (let index = 0; index < rest.length; index += 1) {
+    const char = rest[index];
+    if (char === '<' || char === '(' || char === '[') depth += 1;
+    else if (char === '>' || char === ')' || char === ']') depth = Math.max(0, depth - 1);
+    else if (char === '{' && depth === 0) return rest.slice(0, index).trim();
+  }
+  throw new Error('WASM export return type has no function body');
+}
+
+function bracketBalance(line) {
+  let balance = 0;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (char === '[') balance += 1;
+    else if (char === ']') balance -= 1;
+    else if (char === '"') {
+      index += 1;
+      while (index < line.length) {
+        if (line[index] === '\\') { index += 2; } else if (line[index] === '"') { break; } else { index += 1; }
+      }
+    } else if (char === "'") {
+      if (line[index + 1] === '\\') { index += 2; while (index < line.length && line[index] !== "'") index += 1; }
+      else if (line[index + 2] === "'") { index += 2; }
+    }
+  }
+  return balance;
+}
+
+export function docSummary(source, attrStart) {
+  const docs = [];
+  const lines = source.slice(0, attrStart).split('\n').reverse();
+  let skipAttributes = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const trimmed = lines[index].trim();
+    if (trimmed === '') continue;
+    if (trimmed.startsWith('///')) { docs.push(trimmed.slice(3).trim()); continue; }
+    if (skipAttributes > 0) { skipAttributes += bracketBalance(trimmed); continue; }
+    if (trimmed.startsWith('#[') || trimmed.startsWith('#![')) { skipAttributes = bracketBalance(trimmed); continue; }
+    const balance = bracketBalance(trimmed);
+    if (balance < 0) {
+      let remaining = balance;
+      const block = [trimmed];
+      while (remaining < 0 && index + 1 < lines.length) { index += 1; block.push(lines[index].trim()); remaining += bracketBalance(lines[index].trim()); }
+      if (block[block.length - 1].startsWith('#[')) continue;
+    }
+    break;
+  }
+  docs.reverse();
+  const summary = [];
+  for (const doc of docs) { if (doc === '') break; summary.push(doc); }
+  return summary.join(' ');
+}
+
+function parseParam(param) {
+  const separator = param.indexOf(':');
+  if (separator < 0) throw new Error(`WASM parameter ${param} has no type`);
+  const name = param.slice(0, separator).trim().replace(/^mut\s+/, '').trim();
+  const { inner, optional } = stripOption(param.slice(separator + 1).trim());
+  return { name, rustType: inner, optional };
+}
+
+function parseJsName(attrInner) {
+  const trimmed = attrInner.trim();
+  if (trimmed === 'wasm_bindgen') return null;
+  if (!trimmed.startsWith('wasm_bindgen(') && !trimmed.startsWith('wasm_bindgen ')) return null;
+  const open = trimmed.indexOf('(');
+  const close = trimmed.lastIndexOf(')');
+  if (open < 0 || close < open) return null;
+  const body = trimmed.slice(open + 1, close);
+  for (const part of splitTopLevel(body)) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    const key = part.slice(0, eq).trim();
+    if (key !== 'js_name') continue;
+    let value = part.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
+    return value || null;
+  }
+  return null;
+}
+
+function takeBalancedAttr(source, openIndex) {
+  let depth = 0;
+  let contentStart = openIndex + 1;
+  for (let index = openIndex; index < source.length; index += 1) {
+    const char = source[index];
+    if (char === '[') { depth += 1; if (depth === 1) contentStart = index + 1; }
+    else if (char === ']') { depth -= 1; if (depth === 0) return { content: source.slice(contentStart, index), end: index + 1 }; }
+  }
+  return null;
+}
+
+export function parseFfiNodes(source) {
+  const nodes = [];
+  let searchFrom = 0;
+  while (searchFrom < source.length) {
+    const relative = source.indexOf('#[wasm_bindgen', searchFrom);
+    if (relative < 0) break;
+    const attrStart = relative;
+    const lineStart = source.lastIndexOf('\n', attrStart) + 1;
+    const prefix = source.slice(lineStart, attrStart).trim();
+    if (prefix !== '') { searchFrom = attrStart + '#[wasm_bindgen'.length; continue; }
+    const bracket = source.indexOf('[', attrStart);
+    if (bracket < 0) break;
+    const attr = takeBalancedAttr(source, bracket);
+    if (!attr) { searchFrom = attrStart + '#[wasm_bindgen'.length; continue; }
+    const attrInner = attr.content.trim();
+    const isWasmBindgen = attrInner === 'wasm_bindgen' || attrInner.startsWith('wasm_bindgen(') || attrInner.startsWith('wasm_bindgen ') || attrInner.startsWith('wasm_bindgen\t');
+    if (!isWasmBindgen) { searchFrom = attr.end; continue; }
+    const jsName = parseJsName(attrInner);
+    const fnOffset = source.indexOf('pub fn ', attr.end);
+    if (fnOffset < 0) break;
+    const afterFn = source.slice(fnOffset + 'pub fn '.length);
+    const paren = afterFn.indexOf('(');
+    if (paren < 0) { searchFrom = fnOffset + 6; continue; }
+    const rustName = afterFn.slice(0, paren).trim();
+    const name = jsName ?? rustName;
+    const { content, rest } = takeBalanced(afterFn, paren, '(', ')');
+    const returnType = parseReturn(rest);
+    let description = docSummary(source, lineStart);
+    if (jsName && jsName !== rustName) {
+      description = description ? `${description} (Rust: ${rustName})` : `Raw WASM export \`${name}\` (Rust: ${rustName}).`;
+    }
+    const inputs = splitTopLevel(content).map(parseParam);
+    nodes.push({ name, description, inputs, returnType });
+    searchFrom = fnOffset + 'pub fn '.length + paren + content.length + 2;
+  }
+  return nodes;
+}
+
+function portTypeOrJson(rustType) { return mapPortType(rustType) ?? 'JSON'; }
+function isArrayRustType(rustType) {
+  const c = compactType(rustType);
+  return ['&[i64]','Vec<i64]','&[f64]','Vec<f64]','&[u32]','Vec<u32]','&[bool]','Vec<bool>'].includes(c);
+}
+function scalarParamType(rustType) {
+  switch (compactType(rustType)) {
+    case 'i32': case 'i64': case 'u32': case 'u64': case 'usize': return 'Integer';
+    case 'f64': return 'Number';
+    case 'bool': return 'Boolean';
+    case '&str': case 'String': return 'String';
+    case 'JsValue': return 'JSON';
+    default: return 'JSON';
+  }
+}
+
+export function returnPortType(returnType) {
+  if (returnType === null || returnType === undefined || String(returnType).trim() === '' || String(returnType).trim() === '()') return null;
+  let inner = String(returnType).trim();
+  if (inner.startsWith('Result<') && inner.endsWith('>')) {
+    const parts = splitTopLevel(inner.slice('Result<'.length, -1));
+    inner = parts[0] ?? '()';
+  }
+  if (inner.trim() === '()') return null;
+  return mapPortType(inner.trim()) ?? 'JSON';
+}
+
+export function rawManifestFromFfi(node) {
+  const outputType = returnPortType(node.returnType);
+  const rawParams = node.inputs.map((input) => ({ name: input.name, rustType: input.rustType, optional: input.optional }));
+  const inputs = [];
+  const params = [];
+  for (const input of node.inputs) {
+    if (isArrayRustType(input.rustType)) {
+      params.push({
+        name: `${input.name}Column`,
+        type: 'String',
+        required: !input.optional,
+        default: input.name === 'timestamps_ms' ? 'time' : 'value',
+        description: `Column selector for Rust array parameter \`${input.name}: ${input.rustType}\``,
+      });
+      inputs.push({
+        name: input.name,
+        type: portTypeOrJson(input.rustType),
+        optional: input.optional,
+        description: `Rust parameter \`${input.name}: ${input.rustType}\` (array/column source)`,
+      });
+    } else {
+      params.push({
+        name: input.name,
+        type: scalarParamType(input.rustType),
+        required: !input.optional,
+        default: undefined,
+        description: `Rust parameter \`${input.name}: ${input.rustType}\``,
+      });
+    }
+  }
+
+  const description = (node.description || `Raw WASM export \`${node.name}\` (signature generated from src/ffi.rs).`) +
+    `\n\nSignature: ${node.name}(${node.inputs.map((i) => `${i.name}: ${i.rustType}`).join(', ')})${node.returnType ? ` -> ${node.returnType}` : ''}`;
+
+  return {
+    name: node.name,
+    version: 1,
+    category: 'RawWasm',
+    description,
+    inputs,
+    outputs: outputType === null ? [] : [{ name: 'output', type: outputType, optional: false, description: `Rust return \`${node.returnType ?? outputType}\`` }],
+    params,
+    work_budget: { kind: 'CrateLimits', notes: "bounded by the crate's documented MAX_* work budgets" },
+    cancellation: { kind: 'Unsupported', reason: 'raw WASM calls run as a single synchronous FFI invocation; use the worker/runtime work-budget guard instead of mid-flight cancellation' },
+    docs_link: 'src/ffi.rs',
+    source: { kind: 'RawWasm', export: node.name },
+    raw: { params: rawParams, returnType: node.returnType },
+  };
+}
+
+export function rawWasmManifests(source = readFileSync(DEFAULT_FFI_PATH, 'utf8')) {
+  return parseFfiNodes(source).map(rawManifestFromFfi);
+}
+
+function asScalarNumber(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string' && value.trim() !== '' && !Number.isNaN(Number(value))) return Number(value);
+  return value;
+}
+
+function seriesToArrays(seriesPayload, name) {
+  // Accept TimeSeriesSet shape {series:[{timestamps_ms, values}]} or plain arrays
+  if (seriesPayload && typeof seriesPayload === 'object') {
+    if (Array.isArray(seriesPayload.series) && seriesPayload.series[0]) {
+      const s = seriesPayload.series[0];
+      return { timestamps: s.timestamps_ms ?? s.timestamps ?? [], values: s.values ?? [] };
+    }
+    if (Array.isArray(seriesPayload.timestamps_ms) && Array.isArray(seriesPayload.values)) {
+      return { timestamps: seriesPayload.timestamps_ms, values: seriesPayload.values };
+    }
+    if (Array.isArray(seriesPayload.values) && Array.isArray(seriesPayload.timestamps)) {
+      return { timestamps: seriesPayload.timestamps, values: seriesPayload.values };
+    }
+  }
+  throw new Error(`raw WASM argument "${name}" expected a TimeSeriesSet-like payload`);
+}
+
+function toI64Array(values, name) {
+  return BigInt64Array.from((Array.from(values ?? [])).map((v, i) => {
+    if (typeof v === 'bigint') return v;
+    const n = Number(v);
+    if (!Number.isFinite(n) || !Number.isInteger(n)) throw new Error(`raw WASM argument "${name}"[${i}] must be an integer timestamp`);
+    return BigInt(n);
+  }));
+}
+function toF64Array(values, name) {
+  return Float64Array.from((Array.from(values ?? [])).map((v, i) => {
+    const n = typeof v === 'bigint' ? Number(v) : Number(v);
+    if (!Number.isFinite(n)) throw new Error(`raw WASM argument "${name}"[${i}] must be a finite number`);
+    return n;
+  }));
+}
+function toU32Array(values, name) {
+  return Uint32Array.from((Array.from(values ?? [])).map((v, i) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0) throw new Error(`raw WASM argument "${name}"[${i}] must be an unsigned integer`);
+    return n;
+  }));
+}
+function toBoolArray(values) { return Array.from(values ?? []).map((v) => Boolean(v)); }
+
+function selectArrayColumn(payload, columnName, compact) {
+  if (!payload || typeof payload !== 'object') return payload;
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload.series) && payload.series[0]) {
+    const s = payload.series[0];
+    const col = (columnName ?? '').toLowerCase();
+    if (compact === '&[i64]' || compact === 'Vec<i64]') return s.timestamps_ms ?? s.timestamps ?? [];
+    // value column selection
+    if (col && Array.isArray(s.columns)) {
+      const found = s.columns.find((c) => c && c.name === columnName);
+      if (found && Array.isArray(found.values)) return found.values;
+    }
+    return s.values ?? [];
+  }
+  if (Array.isArray(payload.columns)) {
+    const col = payload.columns.find((c) => c && c.name === columnName) ?? payload.columns[0];
+    if (col && Array.isArray(col.values)) return col.values;
+  }
+  if (columnName && Array.isArray(payload[columnName])) return payload[columnName];
+  if (Array.isArray(payload.values)) return payload.values;
+  if (Array.isArray(payload.timestamps_ms)) return payload.timestamps_ms;
+  return payload;
+}
+
+export function rawArgument(rustType, value, name, optional) {
+  if ((value === undefined || value === null) && optional) return undefined;
+  const c = compactType(rustType);
+  switch (c) {
+    case '&[i64]': case 'Vec<i64]': {
+      const arr = selectArrayColumn(value, name === 'timestamps_ms' ? 'time' : name, c);
+      return toI64Array(arr, name);
+    }
+    case '&[f64]': case 'Vec<f64]': {
+      const arr = selectArrayColumn(value, name, c);
+      return toF64Array(arr, name);
+    }
+    case '&[u32]': case 'Vec<u32]': {
+      const arr = selectArrayColumn(value, name, c);
+      return toU32Array(arr, name);
+    }
+    case '&[bool]': case 'Vec<bool]': return toBoolArray(selectArrayColumn(value, name, c));
+    case 'bool': return Boolean(value);
+    case 'i32': case 'u32': case 'usize': { const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new Error(`${name} must be a number`); return Math.trunc(n); }
+    case 'i64': case 'u64': { if (typeof value === 'bigint') return value; const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new Error(`${name} must be a number`); return BigInt(Math.trunc(n)); }
+    case 'f64': { const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new Error(`${name} must be a number`); return n; }
+    case '&str': case 'String': return value == null ? '' : String(value);
+    case 'JsValue': return value;
+    default: return value;
+  }
+}
+
+function jsonSafe(value) {
+  if (typeof value === 'bigint') {
+    const n = Number(value);
+    return Number.isSafeInteger(n) ? n : value.toString();
+  }
+  if (value instanceof BigInt64Array) return Array.from(value, (v) => jsonSafe(v));
+  if (value instanceof Float64Array) return Array.from(value);
+  if (value instanceof Uint32Array || value instanceof Uint8Array || value instanceof Int32Array) return Array.from(value);
+  if (Array.isArray(value)) return value.map(jsonSafe);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = jsonSafe(v);
+    return out;
+  }
+  if (typeof value === 'number' && !Number.isFinite(value)) return null;
+  return value;
+}
+
+export function rawOutput(portType, returnType, result) {
+  if (returnType === null || returnType === undefined || String(returnType).trim() === '' || String(returnType).trim() === '()') return {};
+  if (result instanceof Float64Array || result instanceof BigInt64Array) {
+    const numbers = result instanceof Float64Array ? Array.from(result) : Array.from(result, Number);
+    if (portType === 'TimeSeriesSet') {
+      const timestamps = result instanceof BigInt64Array ? Array.from(result, (v) => jsonSafe(v)) : Array.from(result, (_v, i) => i);
+      return { output: { kind: 'TimeSeriesSet', series: [{ timestamps_ms: timestamps, values: numbers }] } };
+    }
+    if (portType === 'Table') {
+      return { output: { kind: 'Table', columns: [{ name: 'value', type: result instanceof BigInt64Array ? 'integer' : 'number', values: numbers }] } };
+    }
+    return { output: numbers };
+  }
+  if (Array.isArray(result)) {
+    if (portType === 'TimeSeriesSet') {
+      return { output: { kind: 'TimeSeriesSet', series: [{ timestamps_ms: result.map((_v, i) => i), values: result.map((v) => (v === null || v === undefined ? null : (typeof v === 'number' ? v : Number(v)))) }] } };
+    }
+    if (portType === 'Table') {
+      return { output: { kind: 'Table', columns: ['value'], rows: result.map((v) => ({ value: jsonSafe(v) })) } };
+    }
+    return { output: jsonSafe(result) };
+  }
+  if (result && typeof result === 'object' && portType === 'TimeSeriesSet' && Array.isArray(result.series)) {
+    return { output: jsonSafe(result) };
+  }
+  if (result && typeof result === 'object' && (portType === 'Table' || portType === 'Metrics' || portType === 'Analysis' || portType === 'Chart' || portType === 'Residuals' || portType === 'JSON' || portType === 'Forecast')) {
+    return { output: jsonSafe(result) };
+  }
+  return { output: jsonSafe(result) };
+}
+
+export class RawWasmNodeError extends Error {
+  constructor(code, message) { super(`[${code}] ${message}`); this.name = 'RawWasmNodeError'; this.code = code; }
+}
+
+export function executeRawWasmNode(manifest, node, inputs, wasmModule) {
+  const raw = manifest.raw;
+  if (!raw) throw new RawWasmNodeError('RAW_NODE_GENERATION_FAILED', `raw node ${manifest.name} has no signature metadata`);
+  if (!wasmModule) throw new RawWasmNodeError('WASM_EXPORT_NOT_FOUND', `WASM module not available for ${manifest.name}`);
+  const fn = wasmModule[manifest.name];
+  if (typeof fn !== 'function') throw new RawWasmNodeError('WASM_EXPORT_NOT_FOUND', `WASM export ${manifest.name} is not available in this build`);
+  const args = raw.params.map((spec) => {
+    const isArray = isArrayRustType(spec.rustType);
+    const columnSelector = isArray ? (node?.params?.[`${spec.name}Column`]) : undefined;
+    const rawValue = isArray
+      ? (inputs?.[spec.name] !== undefined ? inputs[spec.name] : node?.params?.[spec.name])
+      : (node?.params?.[spec.name] !== undefined ? node.params[spec.name] : inputs?.[spec.name]);
+    const selected = (isArray && columnSelector && rawValue && typeof rawValue === 'object' && !Array.isArray(rawValue) && !(rawValue instanceof Float64Array) && !(rawValue instanceof BigInt64Array) && !(rawValue instanceof Uint32Array) && !(rawValue instanceof Int32Array))
+      ? selectArrayColumn(rawValue, columnSelector, compactType(spec.rustType))
+      : rawValue;
+    return rawArgument(spec.rustType, selected, spec.name, spec.optional);
+  });
+  let result;
+  try {
+    result = fn.apply(wasmModule, args);
+  } catch (e) {
+    // error propagation
+    const msg = e && e.message ? e.message : String(e);
+    throw new RawWasmNodeError('NODE_FAILED', `raw WASM ${manifest.name} failed: ${msg}`);
+  }
+  const outputType = manifest.outputs?.[0]?.type ?? 'JSON';
+  return rawOutput(outputType, raw.returnType, result);
+}
+
+export function buildRawWasmRegistry(source) {
+  const manifests = rawWasmManifests(source);
+  const byName = new Map();
+  for (const m of manifests) byName.set(m.name, m);
+  return { manifests, get(name) { return byName.get(name); }, list() { return manifests.slice(); } };
+}
+
+export const RAW_FFI_PATH = DEFAULT_FFI_PATH;
