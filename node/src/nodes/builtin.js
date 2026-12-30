@@ -4489,18 +4489,69 @@ function seriesByKeyOrColumn(seriesList, name) {
   return null;
 }
 
-function inferStepMs(timestamps) {
+function inferStepMs(timestamps, frequencyMode = 'auto') {
   if (!Array.isArray(timestamps) || timestamps.length < 2) return 1000;
-  const a = Number(timestamps[timestamps.length - 1]) - Number(timestamps[timestamps.length - 2]);
-  if (Number.isFinite(a) && a !== 0) return a;
-  // try median gap
   const gaps = [];
   for (let i = 1; i < timestamps.length; i++) {
     const g = Number(timestamps[i]) - Number(timestamps[i - 1]);
     if (Number.isFinite(g) && g !== 0) gaps.push(g);
   }
-  if (gaps.length) return gaps[Math.floor(gaps.length / 2)];
-  return 1000;
+  if (!gaps.length) return 1000;
+  gaps.sort((a, b) => a - b);
+  const median = gaps[Math.floor(gaps.length / 2)];
+  if (frequencyMode === 'fixed') return median;
+  const allEqual = gaps.every((g) => g === gaps[0]);
+  if (allEqual) return gaps[0];
+  return median;
+}
+
+function detectCalendarRule(timestamps) {
+  const ts = (timestamps || []).map((t) => Number(t));
+  if (ts.length < 2) return null;
+  const dates = ts.map((ms) => new Date(ms));
+  // monthly: same day-of-month, month increments by 1
+  const daySet = new Set(dates.map((d) => d.getUTCDate()));
+  if (daySet.size === 1) {
+    let monthly = true;
+    for (let i = 1; i < dates.length; i++) {
+      const prev = dates[i - 1].getUTCMonth() + dates[i - 1].getUTCFullYear() * 12;
+      const cur = dates[i].getUTCMonth() + dates[i].getUTCFullYear() * 12;
+      if (cur - prev !== 1) { monthly = false; break; }
+    }
+    if (monthly && dates.length >= 2) return 'monthly';
+    let quarterly = true;
+    for (let i = 1; i < dates.length; i++) {
+      const prev = dates[i - 1].getUTCMonth() + dates[i - 1].getUTCFullYear() * 12;
+      const cur = dates[i].getUTCMonth() + dates[i].getUTCFullYear() * 12;
+      if (cur - prev !== 3) { quarterly = false; break; }
+    }
+    if (quarterly && dates.length >= 2) return 'quarterly';
+  }
+  // yearly: same month and day, year increments by 1
+  const monthSet = new Set(dates.map((d) => d.getUTCMonth()));
+  if (daySet.size === 1 && monthSet.size === 1) {
+    let yearly = true;
+    for (let i = 1; i < dates.length; i++) {
+      if (dates[i].getUTCFullYear() - dates[i - 1].getUTCFullYear() !== 1) { yearly = false; break; }
+    }
+    if (yearly && dates.length >= 2) return 'yearly';
+  }
+  // weekly: same day of week, gap 7 days
+  const dowSet = new Set(dates.map((d) => d.getUTCDay()));
+  if (dowSet.size === 1) {
+    let weekly = true;
+    for (let i = 1; i < ts.length; i++) {
+      if (ts[i] - ts[i - 1] !== 7 * 86400000) { weekly = false; break; }
+    }
+    if (weekly && ts.length >= 2) return 'weekly';
+  }
+  // daily: gap 1 day
+  let daily = true;
+  for (let i = 1; i < ts.length; i++) {
+    if (ts[i] - ts[i - 1] !== 86400000) { daily = false; break; }
+  }
+  if (daily && ts.length >= 2) return 'daily';
+  return null;
 }
 
 function computeMetrics(actual, predicted) {
@@ -4544,6 +4595,10 @@ function predictNode(context) {
   const seasonalPeriodParam = (params.seasonalPeriod == null) ? null : Number(params.seasonalPeriod);
   const modelParams = (params.modelParams && typeof params.modelParams === 'object') ? params.modelParams : {};
   const seed = params.seed ?? 42;
+  const frequencyMode = (params.frequency == null) ? 'auto' : String(params.frequency);
+  if (!['auto', 'fixed', 'calendar'].includes(frequencyMode)) {
+    throw nodeFailCode(context, ERROR_PARAMS_INVALID, 'invalid frequency ' + frequencyMode, { param: 'frequency' });
+  }
 
   // distinct source columns
   const distinctCols = [...new Set(seriesList.map((s) => s?.metadata?.source_column).filter(Boolean))];
@@ -4568,7 +4623,11 @@ function predictNode(context) {
   // resolve seriesColumns
   let seriesColumns = params.seriesColumns;
   if (seriesColumns === 'auto' || seriesColumns === undefined || seriesColumns === null) {
-    seriesColumns = distinctCols.filter((col) => col !== targetColumn && !exogColumns.includes(col) && col !== params.timeColumn);
+    const candidates = distinctCols.filter((col) => col !== targetColumn && !exogColumns.includes(col) && col !== params.timeColumn);
+    if (candidates.length > 1) {
+      throw nodeFailCode(context, ERROR_PARAMS_INVALID, 'seriesColumns must be specified explicitly when multiple candidate columns remain', { param: 'seriesColumns', candidates });
+    }
+    seriesColumns = candidates;
   }
   if (!Array.isArray(seriesColumns)) seriesColumns = [];
 
@@ -4719,7 +4778,11 @@ function predictNode(context) {
 
       // future timestamps (preserve bigint when input timestamps are bigint)
       const originalIsBigInt = observedTsRaw.length > 0 && typeof observedTsRaw[0] === 'bigint';
-      const step = inferStepMs(observedTs);
+      const calendarRule = (frequencyMode === 'calendar' || frequencyMode === 'auto')
+        ? detectCalendarRule(observedTs)
+        : null;
+      const useCalendar = !!calendarRule && !(originalIsBigInt);
+      const step = inferStepMs(observedTs, frequencyMode);
       const stepBigInt = BigInt(Math.trunc(step));
       const futureTs = [];
       let lastNum = observedTs.length ? Number(observedTs[observedTs.length - 1]) : 0;
@@ -4733,13 +4796,19 @@ function predictNode(context) {
           if (typeof allTsRaw[idx] === 'bigint') lastBigInt = allTsRaw[idx];
           else lastBigInt = BigInt(Math.trunc(lastNum));
         } else {
-          if (originalIsBigInt) {
+          if (useCalendar) {
+            const t = addCalendarStep(lastNum, calendarRule, 1);
+            futureTs.push(t);
+            lastNum = Number(t);
+            lastBigInt = BigInt(Math.trunc(lastNum));
+          } else if (originalIsBigInt) {
             lastBigInt = lastBigInt + stepBigInt;
             futureTs.push(lastBigInt);
             lastNum = Number(lastBigInt);
           } else {
             lastNum = lastNum + step;
             futureTs.push(lastNum);
+            lastBigInt = BigInt(Math.trunc(lastNum));
           }
         }
       }
@@ -4882,6 +4951,15 @@ function predictNode(context) {
         }
       }
 
+      if (evaluationEnabled && !insufficientHoldout && holdoutMetrics) {
+        if (holdoutMetrics.mape === null) {
+          warnings.push({ code: 'MAPE_UNDEFINED', message: 'MAPE is undefined for this holdout (zero actual values)' });
+        }
+        if (holdoutMetrics.smape === null) {
+          warnings.push({ code: 'SMAPE_UNDEFINED', message: 'sMAPE is undefined for this holdout' });
+        }
+      }
+
       // final forecast
       const finalRes = runForecast(observedTs, observedVals, exogObsMatrix, futureFlat, horizonFinal, endogObs, nEndo, targetIndex);
       const forecastValues = finalRes.forecasts || [];
@@ -4929,7 +5007,10 @@ function predictNode(context) {
         bic: finalRes.bic ?? null,
       };
 
-      const finalMetrics = holdoutMetrics ? {
+      const finalMetrics = (evaluationEnabled && insufficientHoldout) ? {
+        mae: null, rmse: null, mape: null, smape: null, bias: null, r2: null,
+        aic: null, bic: null,
+      } : (holdoutMetrics ? {
         mae: holdoutMetrics.mae,
         rmse: holdoutMetrics.rmse,
         mape: holdoutMetrics.mape,
@@ -4938,7 +5019,7 @@ function predictNode(context) {
         r2: holdoutMetrics.r2,
         aic: holdoutMetrics.aic,
         bic: holdoutMetrics.bic,
-      } : trainingMetrics;
+      } : trainingMetrics);
 
       const metricsObj = {
         key: targetKey,
