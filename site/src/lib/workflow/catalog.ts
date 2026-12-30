@@ -626,8 +626,7 @@ export function getManifest(name: string): NodeManifest | undefined {
   if (direct) return direct;
   const aliased = SITE_ALIASES.get(name);
   if (aliased) {
-    const m = CATALOG_BY_NAME.get(aliased);
-    return m ? { ...m, name } : undefined;
+    return CATALOG_BY_NAME.get(aliased);
   }
   return undefined;
 }

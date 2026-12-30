@@ -11,6 +11,7 @@
 
 import type { TimeSeriesWasm } from "../wasm";
 import type { NodeExecutor, ExecutorContext } from "./runtime";
+import { nodeError, NODE_ERROR } from "./types";
 import type { GraphNode, JsonValue } from "./types";
 
 export interface SampleSeries {
@@ -636,6 +637,236 @@ export function rawOutput(
   return { output: result };
 }
 
+
+function asNumberArray(values: unknown[]): number[] {
+  return values.map((v) => (v === null || v === undefined ? Number.NaN : Number(v)));
+}
+
+function allNumericColumnNames(entries: SeriesEntry[], requested: unknown): string[] {
+  // The in-memory series representation is single-valued; accept "all-numeric", "value",
+  // or a specific series name. Anything else is unsupported for this payload shape.
+  if (requested === undefined || requested === null || requested === "all-numeric") {
+    return ["value"];
+  }
+  if (Array.isArray(requested)) {
+    const names = requested.map((v) => String(v));
+    const bad = names.filter((n) => n !== "value" && !entries.some((e) => e.name === n));
+    if (bad.length > 0) {
+      throw nodeError(NODE_ERROR.STATS_UNSUPPORTED, `Unsupported/non-numeric column selection: ${bad.join(", ")}`);
+    }
+    return names.length ? names : ["value"];
+  }
+  if (typeof requested === "string") {
+    if (requested === "value" || entries.some((e) => e.name === requested)) return [requested];
+    throw nodeError(NODE_ERROR.STATS_UNSUPPORTED, `Unsupported/non-numeric column selection: ${requested}`);
+  }
+  throw nodeError(NODE_ERROR.STATS_UNSUPPORTED, "columns must be \"all-numeric\" or an array of column names");
+}
+
+function quantile(sorted: number[], q: number): number {
+  if (sorted.length === 0) return Number.NaN;
+  const pos = (sorted.length - 1) * q;
+  const base = Math.floor(pos);
+  const rest = pos - base;
+  const next = sorted[base + 1];
+  return next === undefined ? sorted[base] : sorted[base] + rest * (next - sorted[base]);
+}
+
+function computeStat(values: number[], stat: string, quantiles: number[]): { stat: string; value: number | null }[] {
+  const finite = values.filter((v) => Number.isFinite(v));
+  const missing = values.length - finite.length;
+  const sorted = [...finite].sort((a, b) => a - b);
+  const sum = finite.reduce((a, b) => a + b, 0);
+  const mean = finite.length ? sum / finite.length : Number.NaN;
+  const variance = finite.length ? finite.reduce((a, b) => a + (b - mean) ** 2, 0) / finite.length : Number.NaN;
+  const std = Math.sqrt(variance);
+  switch (stat) {
+    case "mean": return [{ stat: "mean", value: finite.length ? mean : null }];
+    case "median": return [{ stat: "median", value: finite.length ? quantile(sorted, 0.5) : null }];
+    case "std": return [{ stat: "std", value: finite.length ? std : null }];
+    case "min": return [{ stat: "min", value: finite.length ? sorted[0] : null }];
+    case "max": return [{ stat: "max", value: finite.length ? sorted[sorted.length - 1] : null }];
+    case "sum": return [{ stat: "sum", value: finite.length ? sum : null }];
+    case "count": return [{ stat: "count", value: values.length }];
+    case "missing": return [{ stat: "missing", value: missing }];
+    case "quantiles":
+      return (quantiles.length ? quantiles : [0.25, 0.5, 0.75]).map((q) => ({
+        stat: `q${q}`,
+        value: finite.length ? quantile(sorted, q) : null,
+      }));
+    default:
+      throw nodeError(NODE_ERROR.STATS_UNSUPPORTED, `Unsupported statistic: ${stat}`);
+  }
+}
+
+function linearTrendSlope(values: number[]): number | null {
+  const pts: { x: number; y: number }[] = [];
+  values.forEach((y, x) => { if (Number.isFinite(y)) pts.push({ x, y }); });
+  if (pts.length < 2) return null;
+  const n = pts.length;
+  const meanX = pts.reduce((a, p) => a + p.x, 0) / n;
+  const meanY = pts.reduce((a, p) => a + p.y, 0) / n;
+  let num = 0;
+  let den = 0;
+  for (const p of pts) { num += (p.x - meanX) * (p.y - meanY); den += (p.x - meanX) ** 2; }
+  if (den === 0) return 0;
+  return num / den;
+}
+
+function normalizeMetricName(name: string): string {
+  return name.trim().toLowerCase();
+}
+
+function computeBacktestMetrics(actual: number[], predicted: number[], requested: string[]): { values: Record<string, number | null>; warnings: string[] } {
+  const n = Math.min(actual.length, predicted.length);
+  if (actual.length !== predicted.length) {
+    throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, `Actual/predicted length mismatch (${actual.length} vs ${predicted.length})`);
+  }
+  const warnings: string[] = [];
+  const pairs: { a: number; p: number }[] = [];
+  for (let i = 0; i < n; i++) {
+    const a = actual[i];
+    const p = predicted[i];
+    if (Number.isFinite(a) && Number.isFinite(p)) pairs.push({ a, p });
+  }
+  const m = pairs.length;
+  const err = pairs.map((x) => x.a - x.p);
+  const abs = err.map((e) => Math.abs(e));
+  const mae = m ? abs.reduce((s, v) => s + v, 0) / m : null;
+  const rmse = m ? Math.sqrt(err.reduce((s, e) => s + e * e, 0) / m) : null;
+  const bias = m ? err.reduce((s, e) => s + e, 0) / m : null;
+  // MAPE / sMAPE: zero actual => null + warning
+  let mape: number | null = null;
+  let smape: number | null = null;
+  if (m) {
+    const mapePairs = pairs.filter((x) => x.a !== 0);
+    if (mapePairs.length !== pairs.length) {
+      mape = null;
+      warnings.push("MAPE undefined for zero actual values; returned null");
+    } else {
+      mape = (mapePairs.reduce((s, x) => s + Math.abs((x.a - x.p) / x.a), 0) / mapePairs.length) * 100;
+    }
+    const smapeDenZero = pairs.some((x) => (Math.abs(x.a) + Math.abs(x.p)) === 0);
+    if (smapeDenZero) {
+      smape = null;
+      warnings.push("sMAPE undefined when |actual|+|predicted| is zero; returned null");
+    } else {
+      smape = (pairs.reduce((s, x) => s + (Math.abs(x.a - x.p) / ((Math.abs(x.a) + Math.abs(x.p)) / 2)), 0) / pairs.length) * 100;
+    }
+  }
+  // r2
+  let r2: number | null = null;
+  if (m) {
+    const meanA = pairs.reduce((s, x) => s + x.a, 0) / m;
+    const sst = pairs.reduce((s, x) => s + (x.a - meanA) ** 2, 0);
+    const sse = err.reduce((s, e) => s + e * e, 0);
+    r2 = sst === 0 ? (sse === 0 ? 1 : 0) : 1 - sse / sst;
+  }
+  const all: Record<string, number | null> = { mae, rmse, mape, smape, bias, r2 };
+  const out: Record<string, number | null> = {};
+  for (const mName of requested.map(normalizeMetricName)) {
+    if (!(mName in all)) {
+      // Ignore unknown metric names? better be strict-ish but safe; treat as unsupported.
+      throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, `Unsupported metric: ${mName}`);
+    }
+    out[mName] = all[mName] ?? null;
+  }
+  return { values: out, warnings };
+}
+
+function pickColumnFromSeriesEntries(entries: SeriesEntry[], column: string | null | undefined): number[] {
+  // Single-value series representation: accept "value" or the series name; default to value.
+  if (!column || column === "value") {
+    return asNumberArray((entries[0]?.values ?? []) as unknown[]);
+  }
+  // If a series name matches, use that series' values.
+  const match = entries.find((e) => e.name === column);
+  if (match) return asNumberArray(match.values as unknown[]);
+  // If there is exactly one series, allow "value"-like aliases by falling back.
+  if (entries.length === 1) return asNumberArray((entries[0].values ?? []) as unknown[]);
+  throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, `Column "${column}" not found in dataset`);
+}
+
+function parseAssertions(value: unknown): { column: string; operator: string; value?: unknown }[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw nodeError(NODE_ERROR.ASSERTION_FAILED, "assertions must be an array");
+  }
+  return value.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw nodeError(NODE_ERROR.ASSERTION_FAILED, "each assertion must be an object");
+    }
+    const rec = item as Record<string, unknown>;
+    return {
+      column: String(rec.column ?? ""),
+      operator: String(rec.operator ?? ""),
+      value: rec.value,
+    };
+  });
+}
+
+function getColumnValuesForAssert(payload: unknown, column: string): unknown[] {
+  if (!column) return [];
+  // Table rows
+  if (payload && typeof payload === "object") {
+    const rec = payload as Record<string, unknown>;
+    if (Array.isArray(rec.rows)) {
+      return (rec.rows as Record<string, unknown>[]).map((r) => r?.[column]);
+    }
+    if (Array.isArray(rec.columns)) {
+      const col = (rec.columns as { name?: string; values?: unknown[] }[]).find((c) => c.name === column);
+      return col?.values ?? [];
+    }
+    if (Array.isArray(rec.series)) {
+      // series set: support "value" or a named series
+      const entries = seriesEntries(payload);
+      if (column === "value" || column === "values") {
+        return (entries[0]?.values ?? []) as unknown[];
+      }
+      const match = entries.find((e) => e.name === column);
+      if (match) return match.values as unknown[];
+      // maybe nested object per point? fall back to values
+      return (entries[0]?.values ?? []) as unknown[];
+    }
+    // plain object: treat as single row
+    if (column in rec) {
+      const v = rec[column];
+      return Array.isArray(v) ? v : [v];
+    }
+  }
+  return [];
+}
+
+function runAssertions(payload: unknown, assertions: { column: string; operator: string; value?: unknown }[]): { passed: boolean; failures: string[] } {
+  const failures: string[] = [];
+  for (const a of assertions) {
+    const values = getColumnValuesForAssert(payload, a.column);
+    const op = a.operator;
+    const target = a.value;
+    const checkOne = (v: unknown): boolean => {
+      switch (op) {
+        case "notNull": return v !== null && v !== undefined && !(typeof v === "number" && Number.isNaN(v));
+        case "min": return typeof v === "number" && v >= Number(target);
+        case "max": return typeof v === "number" && v <= Number(target);
+        case "equals": return v === target || String(v) === String(target);
+        default:
+          throw nodeError(NODE_ERROR.ASSERTION_FAILED, `Unsupported assertion operator: ${op}`);
+      }
+    };
+    if (values.length === 0) {
+      // if column missing, fail unless operator is notNull? be explicit.
+      failures.push(`Assertion failed: column "${a.column}" not found or empty for operator ${op}`);
+      continue;
+    }
+    for (let i = 0; i < values.length; i++) {
+      if (!checkOne(values[i])) {
+        failures.push(`Assertion failed: ${a.column}[${i}] ${op} ${target !== undefined ? String(target) : ""} (got ${String(values[i])})`);
+        break;
+      }
+    }
+  }
+  return { passed: failures.length === 0, failures };
+}
 // ---------------------------------------------------------------------------
 // Executor
 // ---------------------------------------------------------------------------
@@ -786,6 +1017,437 @@ function curatedExecutor(
         .join("|");
       return { key };
     }
+    case "analyze.stats":
+    case "analyze":
+    case "stats":
+    case "analysis": {
+      const entries = seriesEntries(inputs.data);
+      const paramsRec = node.params as Record<string, unknown>;
+      const columns = allNumericColumnNames(entries, paramsRec.columns ?? "all-numeric");
+      const statsListRaw = paramsRec.stats;
+      const statsList = Array.isArray(statsListRaw) ? statsListRaw.map(String) : ["mean","median","std","min","max","sum","count","missing","quantiles"];
+      const quantilesRaw = paramsRec.quantiles;
+      const quantiles = Array.isArray(quantilesRaw) ? quantilesRaw.map((q) => Number(q)).filter((q) => Number.isFinite(q)) : [0.25, 0.5, 0.75];
+      const perSeries = paramsRec.perSeries !== false;
+      const groupBySeries = paramsRec.groupBySeries !== false;
+      const rows: Record<string, unknown>[] = [];
+      const perSeriesOut: Record<string, unknown>[] = [];
+      entries.forEach((entry, idx) => {
+        const seriesKey = entry.name ?? `series-${idx}`;
+        const colName = columns[0] ?? "value";
+        const values = asNumberArray((entry.values ?? []) as unknown[]);
+        const finite = values.filter((v) => Number.isFinite(v));
+        for (const stat of statsList) {
+          const items = computeStat(values, stat, quantiles);
+          for (const item of items) {
+            rows.push({
+              seriesKey: groupBySeries ? seriesKey : "all",
+              column: colName,
+              stat: item.stat,
+              value: item.value,
+            });
+          }
+        }
+        if (perSeries) {
+          const mean = finite.length ? finite.reduce((a,b)=>a+b,0)/finite.length : null;
+          const std = finite.length ? Math.sqrt(finite.reduce((a,b)=>a+(b-(mean as number))**2,0)/finite.length) : null;
+          perSeriesOut.push({
+            seriesKey,
+            column: colName,
+            history: {
+              mean,
+              std,
+              lastValue: values.length ? (Number.isFinite(values[values.length-1]) ? values[values.length-1] : null) : null,
+            },
+            forecast: { mean: null },
+            trend: { slope: linearTrendSlope(values) },
+            model: null,
+            params: {},
+          });
+        }
+      });
+      return {
+        summary: { kind: "Table", columns: ["seriesKey","column","stat","value"], rows },
+        analysis: { kind: "Analysis", perSeries: perSeriesOut, groupBySeries },
+      };
+    }
+    case "evaluate.backtest":
+    case "backtest":
+    case "evaluate": {
+      const paramsRec = node.params as Record<string, unknown>;
+      const actualCol = (paramsRec.actualColumn as string | null | undefined) ?? null;
+      const predictedCol = (paramsRec.predictedColumn as string | null | undefined) ?? null;
+      const metricNames = Array.isArray(paramsRec.metrics) ? (paramsRec.metrics as unknown[]).map(String) : ["mae","rmse","mape","smape","bias","r2"];
+      const evaluation = String(paramsRec.evaluation ?? "in_sample");
+
+      let actualValues: number[] = [];
+      let predictedValues: number[] = [];
+
+      const actualInput = inputs.actual;
+      const predictedInput = inputs.predicted;
+
+      if (predictedInput !== undefined && predictedInput !== null) {
+        // Two-input case
+        const actualEntries = seriesEntries(actualInput);
+        const predictedEntries = seriesEntries(predictedInput);
+        actualValues = pickColumnFromSeriesEntries(actualEntries, actualCol);
+        predictedValues = pickColumnFromSeriesEntries(predictedEntries, predictedCol);
+      } else {
+        // Single-dataset case: both columns live in the same payload.
+        const entries = seriesEntries(actualInput);
+        // Try to resolve columns by series name or by well-known names.
+        const resolve = (col: string | null, fallbackNames: string[]): number[] => {
+          if (col) return pickColumnFromSeriesEntries(entries, col);
+          for (const name of fallbackNames) {
+            const found = entries.find((e) => e.name === name);
+            if (found) return asNumberArray(found.values as unknown[]);
+          }
+          // If there are exactly 2 series, assume [actual, predicted]
+          if (entries.length === 2) return null as unknown as number[];
+          // If one series and no column specified, can't determine both.
+          return null as unknown as number[];
+        };
+        const a = resolve(actualCol, ["actual", "y", "target", "truth"]);
+        const p = resolve(predictedCol, ["predicted", "forecast", "yhat", "pred"]);
+        if (a !== null && p !== null) {
+          actualValues = a;
+          predictedValues = p;
+        } else if (entries.length === 2) {
+          actualValues = actualCol ? pickColumnFromSeriesEntries(entries, actualCol) : asNumberArray(entries[0].values as unknown[]);
+          predictedValues = predictedCol ? pickColumnFromSeriesEntries(entries, predictedCol) : asNumberArray(entries[1].values as unknown[]);
+        } else if (entries.length === 1 && actualCol && predictedCol) {
+          // Same series but different named columns not representable in this shape.
+          // Best effort: if names match series name use it, else error.
+          actualValues = pickColumnFromSeriesEntries(entries, actualCol);
+          predictedValues = pickColumnFromSeriesEntries(entries, predictedCol);
+        } else {
+          throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Backtest requires predicted input or a dataset containing both actual and predicted columns/series");
+        }
+      }
+
+      if (actualValues.length !== predictedValues.length) {
+        throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, `Actual/predicted length mismatch (${actualValues.length} vs ${predictedValues.length})`);
+      }
+
+      const { values, warnings } = computeBacktestMetrics(actualValues, predictedValues, metricNames);
+      const residuals = actualValues.map((a, i) => {
+        const p = predictedValues[i];
+        return (Number.isFinite(a) && Number.isFinite(p)) ? (a - p) : null;
+      });
+      return {
+        metrics: { kind: "Metrics", values, warnings, evaluation, actualColumn: actualCol, predictedColumn: predictedCol },
+        residuals: { kind: "Residuals", values: residuals, actual: actualValues, predicted: predictedValues },
+      };
+    }
+    case "transform.decompose":
+    case "decompose": {
+      const entries = seriesEntries(inputs.data);
+      const paramsRec = node.params as Record<string, unknown>;
+      const method = String(paramsRec.method ?? "additive");
+      const model = String(paramsRec.model ?? "classical");
+      const periodRaw = paramsRec.period;
+      const period = Math.trunc(Number(periodRaw));
+      if (!Number.isFinite(period) || period < 2) {
+        throw nodeError(NODE_ERROR.DECOMPOSE_INVALID_PERIOD, `Decomposition period must be an integer >= 2 (got ${String(periodRaw)})`);
+      }
+      if (method !== "additive" && method !== "multiplicative") {
+        throw nodeError(NODE_ERROR.DECOMPOSE_INVALID_PERIOD, `Unsupported decomposition method: ${method}`);
+      }
+      const targetColumn = (paramsRec.targetColumn as string | null | undefined) ?? null;
+      const outSeries = entries.map((entry) => {
+        const values = asNumberArray((entry.values ?? []) as unknown[]);
+        const n = values.length;
+        // Classical decomposition (STL model falls back to classical here with same contract; model recorded).
+        const trend: Array<number | null> = new Array(n).fill(null);
+        const half = Math.floor(period / 2);
+        for (let i = 0; i < n; i++) {
+          const start = i - half;
+          const end = start + period;
+          if (start < 0 || end > n) continue;
+          const window = values.slice(start, end).filter((v) => Number.isFinite(v));
+          if (window.length === period) {
+            trend[i] = window.reduce((a,b)=>a+b,0)/period;
+          }
+        }
+        // seasonal indices
+        const seasonal: Array<number | null> = new Array(n).fill(null);
+        const buckets: number[][] = Array.from({ length: period }, () => []);
+        for (let i = 0; i < n; i++) {
+          const t = trend[i];
+          const v = values[i];
+          if (t === null || !Number.isFinite(v)) continue;
+          const detrended = method === "multiplicative" ? (t === 0 ? Number.NaN : v / t) : (v - t);
+          if (Number.isFinite(detrended)) buckets[i % period].push(detrended);
+        }
+        const seasonalAvg = buckets.map((b) => b.length ? b.reduce((a,x)=>a+x,0)/b.length : (method === "multiplicative" ? 1 : 0));
+        // normalize
+        if (method === "additive") {
+          const mean = seasonalAvg.reduce((a,b)=>a+b,0)/period;
+          for (let i = 0; i < period; i++) seasonalAvg[i] -= mean;
+        } else {
+          const mean = seasonalAvg.reduce((a,b)=>a+b,0)/period;
+          for (let i = 0; i < period; i++) seasonalAvg[i] = mean === 0 ? 1 : seasonalAvg[i] / mean;
+        }
+        for (let i = 0; i < n; i++) seasonal[i] = seasonalAvg[i % period];
+        const residual: Array<number | null> = new Array(n).fill(null);
+        for (let i = 0; i < n; i++) {
+          const v = values[i];
+          const t = trend[i];
+          const s = seasonal[i];
+          if (!Number.isFinite(v) || t === null || s === null) { residual[i] = null; continue; }
+          residual[i] = method === "multiplicative" ? (t === 0 || s === 0 ? null : v / (t * s)) : (v - t - s);
+        }
+        // Return as wide-ish table-like series by encoding components into rows via series naming.
+        // But the port is TimeSeriesSet. We'll emit a single series with component arrays stored as JSON-friendly
+        // structure by splitting into multiple series (one per component) sharing timestamps.
+        return { base: entry, trend, seasonal, residual, values };
+      });
+      // Emit as multiple series: original + trend + seasonal + residual for each input series.
+      const out: SeriesEntry[] = [];
+      for (const item of outSeries) {
+        const name = item.base.name ?? "series";
+        const ts = item.base.timestamps_ms;
+        out.push({ name: `${name}:value`, timestamps_ms: ts, values: item.values.map((v) => Number.isFinite(v) ? v : null) });
+        out.push({ name: `${name}:trend`, timestamps_ms: ts, values: item.trend });
+        out.push({ name: `${name}:seasonal`, timestamps_ms: ts, values: item.seasonal });
+        out.push({ name: `${name}:residual`, timestamps_ms: ts, values: item.residual });
+      }
+      return { data: { kind: "TimeSeriesSet", series: out, meta: { decomposition: { method, model, period, targetColumn } } } };
+    }
+    case "transform.anomaly":
+    case "anomaly":
+    case "anomaly.detect": {
+      const entries = seriesEntries(inputs.data);
+      const paramsRec = node.params as Record<string, unknown>;
+      const method = String(paramsRec.method ?? "zscore");
+      const threshold = Number(paramsRec.threshold ?? 3);
+      if (!Number.isFinite(threshold) || threshold <= 0) {
+        throw nodeError(NODE_ERROR.ANOMALY_THRESHOLD_INVALID, `Anomaly threshold must be a positive number (got ${String(paramsRec.threshold)})`);
+      }
+      const windowRaw = paramsRec.window;
+      const window = windowRaw === null || windowRaw === undefined ? null : Math.trunc(Number(windowRaw));
+      if (method === "rolling" && (window === null || !Number.isFinite(window) || window < 2)) {
+        throw nodeError(NODE_ERROR.ANOMALY_THRESHOLD_INVALID, "Rolling anomaly detection requires window >= 2");
+      }
+      const out: SeriesEntry[] = [];
+      for (const entry of entries) {
+        const name = entry.name ?? "series";
+        const values = asNumberArray((entry.values ?? []) as unknown[]);
+        const ts = entry.timestamps_ms;
+        const scores: Array<number | null> = new Array(values.length).fill(null);
+        const flags: Array<number | null> = new Array(values.length).fill(null);
+        const finite = values.filter((v) => Number.isFinite(v));
+        const mean = finite.length ? finite.reduce((a,b)=>a+b,0)/finite.length : 0;
+        const std = finite.length ? Math.sqrt(finite.reduce((a,b)=>a+(b-mean)**2,0)/finite.length) : 0;
+        const sorted = [...finite].sort((a,b)=>a-b);
+        const q1 = quantile(sorted, 0.25);
+        const q3 = quantile(sorted, 0.75);
+        const iqr = q3 - q1;
+        for (let i = 0; i < values.length; i++) {
+          const v = values[i];
+          if (!Number.isFinite(v)) { scores[i] = null; flags[i] = null; continue; }
+          let score = 0;
+          if (method === "zscore") {
+            score = std === 0 ? 0 : Math.abs((v - mean) / std);
+          } else if (method === "iqr") {
+            if (iqr === 0) score = 0;
+            else if (v < q1) score = (q1 - v) / iqr;
+            else if (v > q3) score = (v - q3) / iqr;
+            else score = 0;
+          } else if (method === "rolling") {
+            const w = window as number;
+            const start = Math.max(0, i - w + 1);
+            const win = values.slice(start, i + 1).filter((x) => Number.isFinite(x));
+            const m = win.length ? win.reduce((a,b)=>a+b,0)/win.length : v;
+            const s = win.length ? Math.sqrt(win.reduce((a,b)=>a+(b-m)**2,0)/win.length) : 0;
+            score = s === 0 ? 0 : Math.abs((v - m) / s);
+          } else {
+            throw nodeError(NODE_ERROR.ANOMALY_THRESHOLD_INVALID, `Unsupported anomaly method: ${method}`);
+          }
+          scores[i] = score;
+          flags[i] = score >= threshold ? 1 : 0;
+        }
+        out.push({ name: `${name}:value`, timestamps_ms: ts, values: values.map((v)=>Number.isFinite(v)?v:null) });
+        out.push({ name: `${name}:anomaly_score`, timestamps_ms: ts, values: scores });
+        out.push({ name: `${name}:anomaly_flag`, timestamps_ms: ts, values: flags });
+      }
+      return { data: { kind: "TimeSeriesSet", series: out, meta: { anomaly: { method, threshold, window } } } };
+    }
+    case "output.chart":
+    case "chart": {
+      const data = inputs.data;
+      const paramsRec = node.params as Record<string, unknown>;
+      const chartType = String(paramsRec.chartType ?? "line");
+      const xColumn = String(paramsRec.xColumn ?? "time");
+      const yColumnsRaw = paramsRec.yColumns;
+      const yColumns = Array.isArray(yColumnsRaw) ? yColumnsRaw.map(String) : [];
+      const lowerColumn = paramsRec.lowerColumn == null ? null : String(paramsRec.lowerColumn);
+      const upperColumn = paramsRec.upperColumn == null ? null : String(paramsRec.upperColumn);
+      const yScale = String(paramsRec.yScale ?? "linear");
+      const legend = paramsRec.legend !== false;
+
+      // Build a simple chart spec. Validate requested columns exist in the payload.
+      const rec = (data && typeof data === "object") ? (data as Record<string, unknown>) : null;
+      let available: string[] = [];
+      let rows: Record<string, unknown>[] = [];
+      if (rec && Array.isArray(rec.series)) {
+        const entries = seriesEntries(data);
+        // expose time + series names as columns
+        available = [xColumn, "time", "value", ...entries.map((e) => e.name ?? "value")];
+        // flatten to rows
+        entries.forEach((entry, si) => {
+          entry.timestamps_ms.forEach((t, i) => {
+            rows.push({
+              time: Number(t),
+              timestamp: Number(t),
+              series: entry.name ?? `series-${si}`,
+              value: entry.values[i],
+              [(entry.name ?? `series-${si}`)]: entry.values[i],
+            });
+          });
+        });
+      } else if (rec && Array.isArray(rec.rows)) {
+        rows = rec.rows as Record<string, unknown>[];
+        available = rows.length ? Object.keys(rows[0] as object) : [];
+      } else if (rec && Array.isArray(rec.columns)) {
+        const cols = rec.columns as { name?: string; values?: unknown[] }[];
+        available = cols.map((c) => String(c.name ?? ""));
+        const len = cols.reduce((m,c)=>Math.max(m, c.values?.length ?? 0), 0);
+        rows = Array.from({length: len}, (_, i) => {
+          const r: Record<string, unknown> = {};
+          cols.forEach((c) => { r[String(c.name ?? "")] = c.values?.[i]; });
+          return r;
+        });
+      } else if (rec && (rec.kind === "Metrics" || rec.values)) {
+        const values = (rec.values && typeof rec.values === "object") ? (rec.values as Record<string, unknown>) : rec;
+        available = Object.keys(values as object);
+        rows = Object.entries(values as Record<string, unknown>).map(([k, v]) => ({ name: k, value: v }));
+        if (!yColumns.length) {
+          // bar chart of metric values
+          return { chart: { kind: "Chart", chartType, xColumn: "name", yColumns: ["value"], rows, yScale, legend, sourceKind: rec.kind ?? "Metrics" } };
+        }
+      } else if (rec && Array.isArray(rec.mean)) {
+        // Forecast-like
+        const mean = rec.mean as unknown[];
+        const ts = Array.isArray(rec.timestamps) ? (rec.timestamps as unknown[]) : mean.map((_,i)=>i);
+        available = ["time", "mean", "fitted", "actual", "lower", "upper"];
+        rows = mean.map((v, i) => ({ time: ts[i], mean: v, fitted: Array.isArray(rec.fitted) ? rec.fitted[i] : null, actual: Array.isArray(rec.actual) ? rec.actual[i] : null }));
+      } else {
+        // generic JSON
+        if (Array.isArray(data)) {
+          rows = data as Record<string, unknown>[];
+          available = rows.length && typeof rows[0] === "object" ? Object.keys(rows[0] as object) : [];
+        } else if (rec) {
+          available = Object.keys(rec);
+          rows = [rec];
+        }
+      }
+
+      const requestedCols = [...yColumns, ...(lowerColumn ? [lowerColumn] : []), ...(upperColumn ? [upperColumn] : [])];
+      for (const col of requestedCols) {
+        // allow "value" as a generic alias when series rows exist
+        if (col === "value" && available.includes("value")) continue;
+        if (available.length > 0 && !available.includes(col)) {
+          throw nodeError(NODE_ERROR.CHART_COLUMN_MISSING, `Chart column not found: ${col}`);
+        }
+      }
+      // xColumn validation: allow "time"/"timestamp" aliases
+      if (available.length > 0 && !available.includes(xColumn) && !(xColumn === "time" && available.includes("timestamp")) && !(xColumn === "timestamp" && available.includes("time"))) {
+        // only error if user explicitly asked for a non-default missing column
+        if (xColumn !== "time") {
+          throw nodeError(NODE_ERROR.CHART_COLUMN_MISSING, `Chart x column not found: ${xColumn}`);
+        }
+      }
+
+      const finalY = yColumns.length ? yColumns : (available.includes("value") ? ["value"] : available.filter((c) => c !== xColumn && c !== "time" && c !== "timestamp").slice(0, 1));
+      return {
+        chart: {
+          kind: "Chart",
+          chartType,
+          xColumn,
+          yColumns: finalY,
+          lowerColumn,
+          upperColumn,
+          yScale,
+          legend,
+          rows,
+        },
+      };
+    }
+    case "download": {
+      const data = inputs.data;
+      const paramsRec = node.params as Record<string, unknown>;
+      const format = String(paramsRec.format ?? "json").toLowerCase();
+      if (!["csv", "tsv", "json"].includes(format)) {
+        throw nodeError(NODE_ERROR.DOWNLOAD_FORMAT_INVALID, `Unsupported download format: ${format}`);
+      }
+      const fileName = String(paramsRec.fileName ?? "download");
+      const includeMetadata = paramsRec.includeMetadata !== false;
+      // Build a downloadable payload representation (no automatic download here; graph/CLI layer handles it).
+      let content: string;
+      let mime: string;
+      if (format === "json") {
+        const payload = includeMetadata ? data : (data && typeof data === "object" && "rows" in (data as any) ? (data as any).rows : data);
+        content = JSON.stringify(payload ?? null, null, 2);
+        mime = "application/json";
+      } else {
+        // CSV/TSV from table/series-like payloads
+        const delim = format === "tsv" ? "\t" : ",";
+        let rows: Record<string, unknown>[] = [];
+        const rec = (data && typeof data === "object") ? (data as Record<string, unknown>) : null;
+        if (rec && Array.isArray(rec.rows)) rows = rec.rows as Record<string, unknown>[];
+        else if (rec && Array.isArray(rec.series)) {
+          rows = tableRows(data) as Record<string, unknown>[];
+        } else if (rec && Array.isArray(rec.columns)) {
+          rows = tableRows(data) as Record<string, unknown>[];
+        } else if (Array.isArray(data)) {
+          rows = data as Record<string, unknown>[];
+        } else if (rec) {
+          rows = [rec];
+        }
+        const headers = rows.length ? Object.keys(rows[0]) : [];
+        const escape = (v: unknown) => {
+          const s = v === null || v === undefined ? "" : String(v);
+          return (s.includes(delim) || s.includes('"') || s.includes('\n')) ? `"${s.replace(/"/g, '""')}"` : s;
+        };
+        const lines = [headers.join(delim), ...rows.map((r) => headers.map((h) => escape((r as any)[h])).join(delim))];
+        content = lines.join("\n");
+        mime = format === "tsv" ? "text/tab-separated-values" : "text/csv";
+      }
+      return {
+        preview: {
+          kind: "Download",
+          format,
+          fileName,
+          mime,
+          content,
+          includeMetadata,
+          // no auto-download side effect; UI/CLI performs explicit download/write
+        },
+      };
+    }
+    case "meta.assert":
+    case "assert":
+    case "validate":
+    case "log": {
+      const data = inputs.data;
+      const paramsRec = node.params as Record<string, unknown>;
+      const assertions = parseAssertions(paramsRec.assertions);
+      const logLevel = String(paramsRec.logLevel ?? "info");
+      const result = runAssertions(data, assertions);
+      const status = {
+        kind: "AssertStatus",
+        passed: result.passed,
+        failures: result.failures,
+        assertionCount: assertions.length,
+        logLevel,
+      };
+      if (!result.passed) {
+        // Fail node on assertion failure.
+        throw nodeError(NODE_ERROR.ASSERTION_FAILED, result.failures[0] ?? "Assertion failed");
+      }
+      return { status, data };
+    }
     default:
       throw new Error(`No local executor for ${node.kind}`);
   }
@@ -819,7 +1481,7 @@ export function createLocalExecutor(options: LocalExecutorOptions): NodeExecutor
       wasm as unknown as Record<string, ((...args: unknown[]) => unknown) | undefined>
     )[manifest.name];
     if (typeof fn !== "function") {
-      throw new Error(`WASM export ${manifest.name} is not available in this build`);
+      throw nodeError(NODE_ERROR.WASM_EXPORT_NOT_FOUND, `WASM export ${manifest.name} is not available in this build`);
     }
     context.log("debug", `calling wasm.${manifest.name}`);
     const args = raw.params.map((spec) =>

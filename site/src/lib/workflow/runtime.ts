@@ -26,6 +26,7 @@ export interface NodeRuntimeState {
   state: NodeState;
   durationMs: number | null;
   error: string | null;
+  errorCode?: string | null;
   startedAt: number | null;
   finishedAt: number | null;
   runId: number;
@@ -119,6 +120,15 @@ export function structuralFingerprint(value: unknown): string {
   return `${fnv1a(text, 0x811c9dc5)}${fnv1a(text, 0x9e3779b9)}`;
 }
 
+
+function extractErrorCode(message: string | null): string | null {
+  if (!message) return null;
+  const bracket = message.match(/^\[([A-Z0-9_]+)\]/);
+  if (bracket) return bracket[1];
+  const prefix = message.match(/^([A-Z0-9_]+):/);
+  if (prefix) return prefix[1];
+  return null;
+}
 export class WorkflowRuntime {
   private graph: WorkflowGraph = { nodes: [], edges: [] };
   private manifests: ManifestLookup;
@@ -1119,10 +1129,12 @@ export class WorkflowRuntime {
         );
         return;
       }
+      const finalError = controller.signal.aborted ? "Cancelled by user" : message;
       this.states.set(nodeId, {
         state: "error",
         durationMs: duration,
-        error: controller.signal.aborted ? "Cancelled by user" : message,
+        error: finalError,
+        errorCode: extractErrorCode(finalError),
         startedAt,
         finishedAt,
         runId,

@@ -256,37 +256,105 @@ function parseParam(param: string): ParsedFfiPort {
 }
 
 /** Parse every `#[wasm_bindgen] pub fn` export out of ffi.rs text. */
+function parseJsName(attrInner: string): string | null {
+  // attrInner like `wasm_bindgen` or `wasm_bindgen(js_name = foo, ...)`
+  const trimmed = attrInner.trim();
+  if (trimmed === "wasm_bindgen") return null;
+  if (!trimmed.startsWith("wasm_bindgen(") && !trimmed.startsWith("wasm_bindgen ")) {
+    return null;
+  }
+  const open = trimmed.indexOf("(");
+  const close = trimmed.lastIndexOf(")");
+  if (open < 0 || close < open) return null;
+  const body = trimmed.slice(open + 1, close);
+  for (const part of splitTopLevel(body)) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    const key = part.slice(0, eq).trim();
+    if (key !== "js_name") continue;
+    let value = part.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    return value || null;
+  }
+  return null;
+}
+
+function takeBalancedAttr(source: string, openIndex: number): { content: string; end: number } | null {
+  let depth = 0;
+  let contentStart = openIndex + 1;
+  for (let index = openIndex; index < source.length; index += 1) {
+    const char = source[index];
+    if (char === "[") {
+      depth += 1;
+      if (depth === 1) contentStart = index + 1;
+    } else if (char === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        return { content: source.slice(contentStart, index), end: index + 1 };
+      }
+    }
+  }
+  return null;
+}
+
 export function parseFfiNodes(source: string): ParsedFfiNode[] {
   const nodes: ParsedFfiNode[] = [];
   let searchFrom = 0;
   while (searchFrom < source.length) {
-    const relative = source.indexOf("#[wasm_bindgen]", searchFrom);
+    const relative = source.indexOf("#[wasm_bindgen", searchFrom);
     if (relative < 0) {
       break;
     }
     const attrStart = relative;
     const lineStart = source.lastIndexOf("\n", attrStart) + 1;
-    const lineEnd = source.indexOf("\n", attrStart);
-    const end = lineEnd < 0 ? source.length : lineEnd;
-    const line = source.slice(lineStart, end).trim();
-    searchFrom = end;
-    if (line !== "#[wasm_bindgen]") {
-      // A mention inside a doc comment, not an attribute.
+    const prefix = source.slice(lineStart, attrStart).trim();
+    if (prefix !== "") {
+      searchFrom = attrStart + "#[wasm_bindgen".length;
       continue;
     }
-    const fnOffset = source.indexOf("pub fn ", end);
+    const bracket = source.indexOf("[", attrStart);
+    if (bracket < 0) {
+      break;
+    }
+    const attr = takeBalancedAttr(source, bracket);
+    if (!attr) {
+      searchFrom = attrStart + "#[wasm_bindgen".length;
+      continue;
+    }
+    const attrInner = attr.content.trim();
+    const isWasmBindgen =
+      attrInner === "wasm_bindgen" ||
+      attrInner.startsWith("wasm_bindgen(") ||
+      attrInner.startsWith("wasm_bindgen ") ||
+      attrInner.startsWith("wasm_bindgen\t");
+    if (!isWasmBindgen) {
+      // e.g. wasm_bindgen_test, or a doc mention
+      searchFrom = attr.end;
+      continue;
+    }
+    const jsName = parseJsName(attrInner);
+    const fnOffset = source.indexOf("pub fn ", attr.end);
     if (fnOffset < 0) {
       break;
     }
     const afterFn = source.slice(fnOffset + "pub fn ".length);
     const paren = afterFn.indexOf("(");
     if (paren < 0) {
+      searchFrom = fnOffset + 6;
       continue;
     }
-    const name = afterFn.slice(0, paren).trim();
+    const rustName = afterFn.slice(0, paren).trim();
+    const name = jsName ?? rustName;
     const { content, rest } = takeBalanced(afterFn, paren, "(", ")");
     const returnType = parseReturn(rest);
-    const description = docSummary(source, lineStart);
+    let description = docSummary(source, lineStart);
+    if (jsName && jsName !== rustName) {
+      description = description
+        ? `${description} (Rust: ${rustName})`
+        : `Raw WASM export \`${name}\` (Rust: ${rustName}).`;
+    }
     const inputs = splitTopLevel(content).map(parseParam);
     nodes.push({ name, description, inputs, returnType });
     searchFrom = fnOffset + "pub fn ".length + paren + content.length + 2;

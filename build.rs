@@ -56,29 +56,47 @@ fn main() {
 fn parse_nodes(source: &str) -> Vec<RawNode> {
     let mut nodes = Vec::new();
     let mut search_from = 0;
-    while let Some(relative) = source[search_from..].find("#[wasm_bindgen]") {
+    while let Some(relative) = source[search_from..].find("#[wasm_bindgen") {
         let attr_start = search_from + relative;
         let line_start = source[..attr_start]
             .rfind('\n')
             .map_or(0, |index| index + 1);
-        let line_end = source[attr_start..]
-            .find('\n')
-            .map_or(source.len(), |index| attr_start + index);
-        let line = source[line_start..line_end].trim();
-        search_from = line_end;
-        if line != "#[wasm_bindgen]" {
-            // Mention inside a doc comment, not an attribute.
+        // Only accept an actual attribute at line start (possibly indented).
+        let prefix = source[line_start..attr_start].trim();
+        if !prefix.is_empty() {
+            search_from = attr_start + "#[wasm_bindgen".len();
             continue;
         }
-        let Some(fn_offset) = source[line_end..].find("pub fn ") else {
+        // Parse the full attribute (may be multi-line / have args).
+        let bracket = attr_start + '#'.len_utf8(); // points to '['
+        let Some((attr_body, attr_end)) = take_balanced_from(source, bracket, '[', ']') else {
+            search_from = attr_start + "#[wasm_bindgen".len();
             continue;
         };
-        let fn_start = line_end + fn_offset;
+        let inner = attr_body.trim();
+        // Must be exactly `wasm_bindgen` or `wasm_bindgen(...)`.
+        let is_wasm_bindgen = inner == "wasm_bindgen"
+            || inner.starts_with("wasm_bindgen(")
+            || inner.starts_with("wasm_bindgen ")
+            || inner.starts_with("wasm_bindgen\t");
+        if !is_wasm_bindgen {
+            // e.g. wasm_bindgen_test, or a doc mention
+            search_from = attr_end;
+            continue;
+        }
+        let js_name = parse_js_name(inner);
+        let Some(fn_offset) = source[attr_end..].find("pub fn ") else {
+            search_from = attr_end;
+            continue;
+        };
+        let fn_start = attr_end + fn_offset;
         let rest = &source[fn_start + "pub fn ".len()..];
         let Some(paren) = rest.find('(') else {
+            search_from = fn_start;
             continue;
         };
-        let name = rest[..paren].trim().to_owned();
+        let rust_name = rest[..paren].trim().to_owned();
+        let name = js_name.unwrap_or_else(|| rust_name.clone());
         let (params_text, after_params) = take_balanced(rest, paren, '(', ')');
         let return_text = parse_return(after_params);
         let description = doc_summary(source, line_start);
@@ -94,14 +112,79 @@ fn parse_nodes(source: &str) -> Vec<RawNode> {
             }],
             None => Vec::new(),
         };
+        // If js_name was used, keep the signature docs clear by noting the Rust name.
+        let description = if name != rust_name && !description.is_empty() {
+            format!("{description} (Rust: {rust_name})")
+        } else if name != rust_name {
+            format!("Raw WASM export `{name}` (Rust: {rust_name}).")
+        } else {
+            description
+        };
         nodes.push(RawNode {
             name,
             description,
             inputs,
             outputs,
         });
+        // Advance past this function's params to avoid re-matching nested attrs.
+        search_from = fn_start + "pub fn ".len() + paren + params_text.len() + 1;
     }
     nodes
+}
+
+fn take_balanced_from(
+    text: &str,
+    open_index: usize,
+    open: char,
+    close: char,
+) -> Option<(String, usize)> {
+    let mut depth = 0_usize;
+    let mut index = open_index;
+    let mut content_start = open_index + open.len_utf8();
+    while index < text.len() {
+        let ch = text[index..].chars().next()?;
+        if ch == open {
+            depth += 1;
+            if depth == 1 {
+                content_start = index + ch.len_utf8();
+            }
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((text[content_start..index].to_owned(), index + ch.len_utf8()));
+            }
+        }
+        index += ch.len_utf8();
+    }
+    None
+}
+
+fn parse_js_name(attr_inner: &str) -> Option<String> {
+    // attr_inner is like `wasm_bindgen` or `wasm_bindgen(js_name = foo, ...)`
+    let rest = attr_inner.strip_prefix("wasm_bindgen")?.trim();
+    let rest = rest.strip_prefix('(')?;
+    let rest = rest.strip_suffix(')')?;
+    // Split top-level by comma and look for js_name = ...
+    for part in split_top_level(rest) {
+        let part = part.trim();
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k.trim() != "js_name" {
+            continue;
+        }
+        let v = v.trim();
+        // quoted or bare identifier
+        let v = v
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(v);
+        if !v.is_empty() {
+            return Some(v.to_owned());
+        }
+    }
+    None
 }
 
 /// Collect the doc block immediately above the attribute, skipping

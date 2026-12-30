@@ -1,0 +1,144 @@
+import { describe, expect, it } from "vitest";
+
+import { createLocalExecutor } from "./executors";
+import type { GraphNode, NodeManifest } from "./types";
+import { getManifest } from "./catalog";
+
+function node(kind: string, params: Record<string, unknown> = {}): GraphNode {
+  return { id: "n1", kind, params: params as any, position: { x: 0, y: 0 } };
+}
+function ctx(kind: string) {
+  const manifest = getManifest(kind) as NodeManifest;
+  return { manifest, signal: new AbortController().signal, log: () => {} };
+}
+const exec = createLocalExecutor({});
+
+const series = {
+  kind: "TimeSeriesSet",
+  series: [{ name: "s1", timestamps_ms: [1, 2, 3, 4, 5, 6], values: [1, 2, 3, 4, 5, 6] }],
+};
+
+describe("analysis/output node executors", () => {
+  it("Analyze/Stats emits summary table + analysis payload", async () => {
+    const out = await exec(node("analyze.stats", { stats: ["mean","count","quantiles"], quantiles: [0.5] }), { data: series }, ctx("analyze.stats"));
+    const summary: any = (out as any).summary;
+    const analysis: any = (out as any).analysis;
+    expect(summary.kind).toBe("Table");
+    expect(summary.columns).toEqual(["seriesKey", "column", "stat", "value"]);
+    expect(summary.rows.some((r: any) => r.stat === "mean")).toBe(true);
+    expect(summary.rows.some((r: any) => r.stat === "q0.5")).toBe(true);
+    expect(analysis.kind).toBe("Analysis");
+    expect(Array.isArray(analysis.perSeries)).toBe(true);
+    expect(analysis.perSeries[0].history.mean).toBe(3.5);
+    expect(analysis.perSeries[0].history.lastValue).toBe(6);
+    expect(typeof analysis.perSeries[0].trend.slope).toBe("number");
+  });
+
+  it("Analyze/Stats raises STATS_UNSUPPORTED for unknown stat/column", async () => {
+    await expect(
+      exec(node("analyze.stats", { stats: ["nope"] }), { data: series }, ctx("analyze.stats"))
+    ).rejects.toMatchObject({ code: "STATS_UNSUPPORTED" });
+    await expect(
+      exec(node("analyze.stats", { columns: ["bogus"] }), { data: series }, ctx("analyze.stats"))
+    ).rejects.toMatchObject({ code: "STATS_UNSUPPORTED" });
+  });
+
+  it("Evaluate/Backtest computes metrics/residuals and honors columns/single-dataset case", async () => {
+    const actual = { kind: "TimeSeriesSet", series: [{ name: "actual", timestamps_ms: [1,2,3,4], values: [1,2,3,4] }] };
+    const pred = { kind: "TimeSeriesSet", series: [{ name: "predicted", timestamps_ms: [1,2,3,4], values: [1,2,2,5] }] };
+    const out: any = await exec(node("evaluate.backtest", { actualColumn: "actual", predictedColumn: "predicted", metrics: ["mae","rmse","mape","smape","bias","r2"] }), { actual, predicted: pred }, ctx("evaluate.backtest"));
+    expect(out.metrics.kind).toBe("Metrics");
+    expect(out.metrics.values.mae).toBeCloseTo(0.5);
+    expect(out.residuals.kind).toBe("Residuals");
+    expect(out.residuals.values).toHaveLength(4);
+
+    // single-dataset case (two series, one input)
+    const combined = { kind: "TimeSeriesSet", series: [actual.series[0], pred.series[0]] };
+    const out2: any = await exec(node("evaluate.backtest", { actualColumn: "actual", predictedColumn: "predicted" }), { actual: combined }, ctx("evaluate.backtest"));
+    expect(out2.metrics.values.mae).toBeCloseTo(0.5);
+  });
+
+  it("Evaluate/Backtest raises BACKTEST_MISMATCH on length mismatch / missing selection", async () => {
+    const actual = { kind: "TimeSeriesSet", series: [{ name: "a", timestamps_ms: [1,2,3], values: [1,2,3] }] };
+    const pred = { kind: "TimeSeriesSet", series: [{ name: "p", timestamps_ms: [1,2], values: [1,2] }] };
+    await expect(
+      exec(node("evaluate.backtest", {}), { actual, predicted: pred }, ctx("evaluate.backtest"))
+    ).rejects.toMatchObject({ code: "BACKTEST_MISMATCH" });
+    // single dataset but cannot determine columns
+    const one = { kind: "TimeSeriesSet", series: [{ name: "only", timestamps_ms: [1,2], values: [1,2] }] };
+    await expect(
+      exec(node("evaluate.backtest", {}), { actual: one }, ctx("evaluate.backtest"))
+    ).rejects.toMatchObject({ code: "BACKTEST_MISMATCH" });
+  });
+
+  it("Evaluate/Backtest returns null MAPE/sMAPE on zero actual with warning", async () => {
+    const actual = { kind: "TimeSeriesSet", series: [{ name: "actual", timestamps_ms: [1,2], values: [0, 2] }] };
+    const pred = { kind: "TimeSeriesSet", series: [{ name: "predicted", timestamps_ms: [1,2], values: [1, 2] }] };
+    const out: any = await exec(node("evaluate.backtest", { actualColumn: "actual", predictedColumn: "predicted", metrics: ["mape","smape"] }), { actual, predicted: pred }, ctx("evaluate.backtest"));
+    expect(out.metrics.values.mape).toBeNull();
+    expect(Array.isArray(out.metrics.warnings)).toBe(true);
+    expect(out.metrics.warnings.length).toBeGreaterThan(0);
+  });
+
+  it("Decompose adds trend/seasonal/residual and validates period", async () => {
+    const data = { kind: "TimeSeriesSet", series: [{ name: "s", timestamps_ms: [1,2,3,4,5,6,7,8], values: [1,2,3,4,1,2,3,4] }] };
+    const out: any = await exec(node("transform.decompose", { period: 4, method: "additive", model: "classical" }), { data }, ctx("transform.decompose"));
+    expect(out.data.kind).toBe("TimeSeriesSet");
+    const names = out.data.series.map((s: any) => s.name);
+    expect(names).toContain("s:trend");
+    expect(names).toContain("s:seasonal");
+    expect(names).toContain("s:residual");
+    await expect(
+      exec(node("transform.decompose", { period: 1 }), { data }, ctx("transform.decompose"))
+    ).rejects.toMatchObject({ code: "DECOMPOSE_INVALID_PERIOD" });
+  });
+
+  it("Anomaly detects flags/scores and validates threshold/window", async () => {
+    const data = { kind: "TimeSeriesSet", series: [{ name: "s", timestamps_ms: [1,2,3,4,5], values: [1,1,1,10,1] }] };
+    const out: any = await exec(node("transform.anomaly", { method: "zscore", threshold: 2 }), { data }, ctx("transform.anomaly"));
+    const flags = out.data.series.find((s: any) => s.name === "s:anomaly_flag");
+    const scores = out.data.series.find((s: any) => s.name === "s:anomaly_score");
+    expect(flags).toBeTruthy();
+    expect(scores).toBeTruthy();
+    expect(flags.values.some((v: any) => v === 1)).toBe(true);
+
+    await expect(
+      exec(node("transform.anomaly", { threshold: 0 }), { data }, ctx("transform.anomaly"))
+    ).rejects.toMatchObject({ code: "ANOMALY_THRESHOLD_INVALID" });
+  });
+
+  it("Chart builds spec and raises CHART_COLUMN_MISSING", async () => {
+    const data = { kind: "TimeSeriesSet", series: [{ name: "s", timestamps_ms: [1,2,3], values: [1,2,3] }] };
+    const out: any = await exec(node("output.chart", { chartType: "line", xColumn: "time", yColumns: ["value"] }), { data }, ctx("output.chart"));
+    expect(out.chart.kind).toBe("Chart");
+    expect(out.chart.chartType).toBe("line");
+    expect(out.chart.rows.length).toBe(3);
+
+    await expect(
+      exec(node("output.chart", { yColumns: ["nope"] }), { data }, ctx("output.chart"))
+    ).rejects.toMatchObject({ code: "CHART_COLUMN_MISSING" });
+  });
+
+  it("Download builds payload and validates format", async () => {
+    const table = { kind: "Table", columns: ["a"], rows: [{ a: 1 }, { a: 2 }] };
+    const out: any = await exec(node("download", { format: "csv", fileName: "out" }), { data: table }, ctx("download"));
+    expect(out.preview.kind).toBe("Download");
+    expect(out.preview.format).toBe("csv");
+    expect(out.preview.content).toContain("a");
+
+    await expect(
+      exec(node("download", { format: "xlsx" }), { data: table }, ctx("download"))
+    ).rejects.toMatchObject({ code: "DOWNLOAD_FORMAT_INVALID" });
+  });
+
+  it("Assert/Validate/Log passes through and fails with ASSERTION_FAILED", async () => {
+    const table = { kind: "Table", rows: [{ a: 1 }, { a: 2 }] };
+    const out: any = await exec(node("meta.assert", { assertions: [{ column: "a", operator: "min", value: 1 }] }), { data: table }, ctx("meta.assert"));
+    expect(out.status.passed).toBe(true);
+    expect(out.data).toEqual(table);
+
+    await expect(
+      exec(node("meta.assert", { assertions: [{ column: "a", operator: "min", value: 5 }] }), { data: table }, ctx("meta.assert"))
+    ).rejects.toMatchObject({ code: "ASSERTION_FAILED" });
+  });
+});
