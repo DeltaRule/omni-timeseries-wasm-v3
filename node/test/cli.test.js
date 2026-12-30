@@ -173,7 +173,12 @@ test('validate reports schema errors with exit code 1', async () => {
 test('nodes list supports --category, --search and --json', async () => {
   const all = await spawnCli(['nodes', 'list', '--json']);
   assert.equal(all.status, 0);
-  assert.equal(JSON.parse(all.stdout).length, 41);
+  const allNodes = JSON.parse(all.stdout);
+  const curated = allNodes.filter((n) => n.source?.kind === 'Curated');
+  const raw = allNodes.filter((n) => n.source?.kind === 'RawWasm');
+  assert.equal(curated.length, 41);
+  assert.ok(raw.length > 0, 'raw WASM export nodes are listed');
+  assert.equal(allNodes.length, curated.length + raw.length);
   const filtered = await spawnCli(['nodes', 'list', '--category', 'Transform', '--search', 'rolling', '--json']);
   assert.deepEqual(
     JSON.parse(filtered.stdout).map((item) => item.name),

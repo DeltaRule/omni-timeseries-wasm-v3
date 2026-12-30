@@ -213,3 +213,82 @@ test('curated analysis/output nodes remain registered', () => {
     assert.ok(getNodeManifest(name), name);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Registry/engine integration: raw WASM nodes must be resolvable and callable
+// through the Node runtime registry, not only through the helper module.
+// ---------------------------------------------------------------------------
+import { getRegistry, listNodes, setRawWasmModule } from '../src/registry.js';
+import { createEngine } from '../src/engine/engine.js';
+
+test('raw WASM manifests are registered in the Node registry (every export)', () => {
+  const reg = getRegistry();
+  const listed = listNodes({ category: 'RawWasm' });
+  assert.equal(listed.length, manifests.length);
+  for (const m of manifests) {
+    const found = reg.get(m.name);
+    assert.ok(found, `registry missing raw node ${m.name}`);
+    assert.equal(found.source?.kind, 'RawWasm');
+    assert.equal(found.work_budget?.kind, 'CrateLimits');
+    assert.equal(found.cancellation?.kind, 'Unsupported');
+  }
+});
+
+test('raw WASM node executes through engine with configured wasm module (golden sample)', async () => {
+  // pick a small deterministic export: mean over f64 slice if present, else first manifest
+  const name = manifests.find((m) => m.name === 'mean')?.name ?? manifests[0].name;
+  const manifest = getNodeManifest(name);
+  assert.ok(manifest);
+  const mock = {};
+  // mock all exports used? only this one
+  // build args based on manifest
+  const node = { id: 'n1', kind: name, params: {}, position: { x: 0, y: 0 } };
+  const inputs = {};
+  for (const rawParam of manifest.raw.params) {
+    if (isArrayRustType(rawParam.rustType)) {
+      inputs[rawParam.name] = { kind: 'TimeSeriesSet', series: [{ timestamps_ms: [0n, 1000n, 2000n, 3000n, 4000n], values: [1, 2, 3, 4, 5] }] };
+      node.params[`${rawParam.name}Column`] = rawParam.name === 'timestamps_ms' ? 'time' : 'value';
+    } else {
+      node.params[rawParam.name] = sampleScalar(rawParam.name, rawParam.rustType);
+    }
+  }
+  const outType = manifest.outputs?.[0]?.type ?? 'JSON';
+  const directResult = outType === 'Number' ? 3 : mockReturnFor(outType, manifest.raw.returnType);
+  mock[name] = () => directResult;
+  setRawWasmModule(mock);
+  try {
+    const engine = createEngine({ backend: 'inline' });
+    // Build a minimal workflow: input.raw -> raw node (or just run node directly via registry executor path)
+    // Easier: execute via registry executor directly (engine uses same lookup).
+    const exec = (await import('../src/registry.js')).getExecutor(name, 1);
+    assert.equal(typeof exec, 'function');
+    const result = await exec({ node, inputs, params: node.params, settings: {}, signal: undefined, workflow: { id: 'wf' } });
+    const expected = rawOutput(outType, manifest.raw.returnType, directResult);
+    assert.deepEqual(result, expected);
+    // JSON-safe preview/download
+    assert.equal(typeof JSON.stringify(result), 'string');
+  } finally {
+    setRawWasmModule(undefined);
+  }
+});
+
+test('raw WASM node missing export surfaces WASM_EXPORT_NOT_FOUND via registry executor', async () => {
+  const manifest = manifests[0];
+  setRawWasmModule({});
+  try {
+    const exec = (await import('../src/registry.js')).getExecutor(manifest.name, 1);
+    const node = { id: 'n1', kind: manifest.name, params: {} };
+    const inputs = {};
+    for (const rawParam of manifest.raw.params) {
+      if (isArrayRustType(rawParam.rustType)) {
+        inputs[rawParam.name] = { kind: 'TimeSeriesSet', series: [{ timestamps_ms: [0n, 1000n], values: [1, 2] }] };
+        node.params[`${rawParam.name}Column`] = rawParam.name === 'timestamps_ms' ? 'time' : 'value';
+      } else {
+        node.params[rawParam.name] = sampleScalar(rawParam.name, rawParam.rustType);
+      }
+    }
+    await assert.rejects(async () => exec({ node, inputs, params: node.params, settings: {}, workflow: { id: 'wf' } }), (err) => err && err.code === 'WASM_EXPORT_NOT_FOUND');
+  } finally {
+    setRawWasmModule(undefined);
+  }
+});

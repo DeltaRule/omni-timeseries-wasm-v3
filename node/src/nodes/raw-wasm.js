@@ -425,6 +425,11 @@ export class RawWasmNodeError extends Error {
   constructor(code, message) { super(`[${code}] ${message}`); this.name = 'RawWasmNodeError'; this.code = code; }
 }
 
+let _rawWasmModule = undefined;
+export function setRawWasmModule(module) { _rawWasmModule = module; }
+export function getRawWasmModule() { return _rawWasmModule; }
+
+
 export function executeRawWasmNode(manifest, node, inputs, wasmModule) {
   const raw = manifest.raw;
   if (!raw) throw new RawWasmNodeError('RAW_NODE_GENERATION_FAILED', `raw node ${manifest.name} has no signature metadata`);

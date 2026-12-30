@@ -9,7 +9,12 @@ import {
 } from '../src/registry.js';
 
 test('the registry lists the curated catalogue with filters', () => {
-  assert.equal(listNodes().length, 41);
+  const all = listNodes();
+  const curated = all.filter((n) => n.source?.kind === 'Curated');
+  const raw = all.filter((n) => n.source?.kind === 'RawWasm');
+  assert.equal(curated.length, 41);
+  assert.ok(raw.length > 0, 'raw WASM nodes are generated into the registry');
+  assert.equal(all.length, curated.length + raw.length);
   // New core data/date/cleaning/feature nodes
   for (const name of [
     'input.table','transform.add_dates','clean.remove_nans','feature.select',
@@ -26,7 +31,10 @@ test('the registry lists the curated catalogue with filters', () => {
   }
   assert.ok(listNodes({ category: 'Transform' }).every((item) => item.category === 'Transform'));
   const rolling = listNodes({ search: 'rolling mean' });
-  assert.deepEqual(rolling.map((item) => item.name), ['transform.rolling_mean']);
+  // Includes curated transform + any raw WASM exports whose names/descriptions match.
+  const rollingNames = rolling.map((item) => item.name);
+  assert.ok(rollingNames.includes('transform.rolling_mean'));
+  assert.ok(rollingNames.every((name) => name.toLowerCase().includes('rolling') || name.includes('transform.rolling_mean')));
   assert.equal(listNodes({ category: 'nope' }).length, 0);
 });
 

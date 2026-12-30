@@ -7,6 +7,8 @@ import { validateId, validatePortName } from './ids.js';
 import { isPortType } from './ports.js';
 import { ERROR_CODES, WorkflowError } from './errors.js';
 
+import { rawWasmManifests as _rawWasmManifests, executeRawWasmNode as _executeRawWasmNode, setRawWasmModule as _setRawWasmModule, getRawWasmModule as _getRawWasmModule } from './nodes/raw-wasm.js';
+
 export const NODE_CATEGORIES = Object.freeze([
   'Input',
   'Clean',
@@ -765,6 +767,7 @@ export function validateManifest(manifest) {
         'source',
         'dynamicInputs',
         'dynamicOutputs',
+        'raw',
       ].includes(key)
     ) {
       throw failManifest(name, `unknown field ${key}`);
@@ -928,6 +931,41 @@ for (const manifest of BUILTIN_MANIFESTS) {
   if (!manifests.has(manifest.name)) manifests.set(manifest.name, new Map());
   manifests.get(manifest.name).set(version, manifest);
 }
+
+let _rawWasmModule = undefined;
+/** Configure the WASM module used by generated raw WASM export nodes. */
+export function setRawWasmModule(module) { _setRawWasmModule(module); _rawWasmModule = module; }
+/** Get the configured raw WASM module (if any). */
+export function getRawWasmModule() { return _getRawWasmModule(); }
+
+function registerRawWasmNodes() {
+  let raws = [];
+  try {
+    raws = _rawWasmManifests();
+  } catch (_error) {
+    // Raw node generation is a build-time convenience; keep registry usable
+    // in contexts where src/ffi.rs is unavailable.
+    return;
+  }
+  for (const manifest of raws) {
+    const version = manifest.version ?? 1;
+    if (!manifests.has(manifest.name)) manifests.set(manifest.name, new Map());
+    const versions = manifests.get(manifest.name);
+    if (!versions.has(version)) {
+      versions.set(version, manifest);
+    }
+    const key = `${manifest.name}@${version}`;
+    if (!executors.has(key)) {
+      executors.set(key, (context) => {
+        const mod = _getRawWasmModule();
+        return _executeRawWasmNode(manifest, context.node, context.inputs, mod);
+      });
+    }
+  }
+}
+
+registerRawWasmNodes();
+
 
 // A manifest is a JSON document, but `default: undefined` is how a
 // required parameter with no default is spelled in JS (the built-in
