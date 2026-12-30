@@ -140,9 +140,9 @@ describe("analysis/output node executors", () => {
   it("Download builds payload and validates format", async () => {
     const table = { kind: "Table", columns: ["a"], rows: [{ a: 1 }, { a: 2 }] };
     const out: any = await exec(node("download", { format: "csv", fileName: "out" }), { data: table }, ctx("download"));
-    expect(out.preview.kind).toBe("Download");
-    expect(out.preview.format).toBe("csv");
-    expect(out.preview.content).toContain("a");
+    expect(out.download.kind).toBe("Download");
+    expect(out.download.format).toBe("csv");
+    expect(out.download.content).toContain("a");
 
     await expect(
       exec(node("download", { format: "xlsx" }), { data: table }, ctx("download"))

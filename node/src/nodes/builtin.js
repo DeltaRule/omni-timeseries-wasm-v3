@@ -5677,9 +5677,7 @@ function chartNode(context) {
     }
   }
   if (available.length > 0 && !available.includes(xColumn) && !(xColumn === 'time' && available.includes('timestamp')) && !(xColumn === 'timestamp' && available.includes('time'))) {
-    if (xColumn !== 'time') {
-      throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `chart x column not found: ${xColumn}`, { column: xColumn, available });
-    }
+    throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `chart x column not found: ${xColumn}`, { column: xColumn, available });
   }
 
   const finalY = yColumns.length ? yColumns : (available.includes('value') ? ['value'] : available.filter((c)=>c!=='time'&&c!=='timestamp'&&c!=='name'&&c!=='index').slice(0,1));
@@ -5750,9 +5748,10 @@ function downloadNode(context) {
     mime = format === 'tsv' ? 'text/tab-separated-values' : 'text/csv';
   }
 
+  const download = { kind: 'Download', format, fileName, mime, content, includeMetadata };
   // CLI writes the sink payload automatically; browser triggers explicit download via UI.
-  context.sink?.({ kind: 'Download', format, fileName, mime, content, includeMetadata });
-  return {};
+  context.sink?.(download);
+  return { download };
 }
 
 function assertNode(context) {

@@ -519,18 +519,27 @@ function extractBooleans(value: unknown): boolean[] {
 }
 
 function selectArrayColumn(value: unknown, column: string, rustTypeCompact: string): unknown {
-  if (!column || !value || typeof value !== "object") return value;
+  if (value === null || value === undefined) return value;
+  if (Array.isArray(value) || value instanceof Float64Array || value instanceof BigInt64Array || value instanceof Uint32Array || value instanceof Int32Array || value instanceof Uint8Array) return value;
+  if (!column || typeof value !== "object") return value;
   const rec = value as Record<string, unknown>;
   // Table payload
   if (Array.isArray(rec.columns)) {
     const cols = rec.columns as { name?: string; values?: unknown[] }[];
-    const col = cols.find((c) => c.name === column);
+    const colLower = String(column ?? "").toLowerCase();
+    const isTimeCol = colLower === "time" || colLower === "timestamp" || colLower === "timestamps_ms" || colLower === "timestamp_ms" || colLower === "ts" || colLower === "date";
+    const exact = cols.find((c) => c.name === column);
+    const caseMatch = !exact ? cols.find((c) => String(c.name ?? "").toLowerCase() === colLower) : undefined;
+    const timeCol = cols.find((c) => ["time","timestamp","timestamps_ms","timestamp_ms","ts","date"].includes(String(c.name ?? "").toLowerCase()));
+    const valueCol = cols.find((c) => String(c.name ?? "").toLowerCase() === "value");
+    const firstNonTime = cols.find((c) => !["time","timestamp","timestamps_ms","timestamp_ms","ts","date"].includes(String(c.name ?? "").toLowerCase()));
+    const col = exact ?? caseMatch ?? (isTimeCol || rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>" ? (timeCol ?? cols[0]) : (valueCol ?? firstNonTime ?? cols[0]));
     if (col && Array.isArray(col.values)) {
       // Coerce to the expected typed form
       if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(col.values.map((v) => BigInt(Math.trunc(numberValue(v)))));
-      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(col.values.map((v) => numberValue(v)));
-      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(col.values.map((v) => Math.trunc(numberValue(v))));
-      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return col.values.map((v) => Boolean(v));
+      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64>") return Float64Array.from(col.values.map((v) => numberValue(v)));
+      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32>") return Uint32Array.from(col.values.map((v) => Math.trunc(numberValue(v))));
+      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool>") return col.values.map((v) => Boolean(v));
       return col.values;
     }
   }
@@ -538,10 +547,10 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
     const rows = rec.rows as Record<string, unknown>[];
     const vals = rows.map((r) => r?.[column]);
     if (vals.some((v) => v !== undefined)) {
-      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(vals.map((v) => BigInt(Math.trunc(numberValue(v)))));
-      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(vals.map((v) => numberValue(v)));
-      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(vals.map((v) => Math.trunc(numberValue(v))));
-      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return vals.map((v) => Boolean(v));
+      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(vals.map((v) => BigInt(Math.trunc(numberValue(v)))));
+      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64>") return Float64Array.from(vals.map((v) => numberValue(v)));
+      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32>") return Uint32Array.from(vals.map((v) => Math.trunc(numberValue(v))));
+      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool>") return vals.map((v) => Boolean(v));
       return vals;
     }
   }
@@ -551,7 +560,7 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
     const isTime = column === "time" || column === "timestamp" || column === "timestamps_ms" || column === "timestamp_ms";
     if (isTime) {
       const ts = entries[0]?.timestamps_ms ?? [];
-      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(ts.map((t) => BigInt(t as any)));
+      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(ts.map((t) => BigInt(t as any)));
       // sometimes timestamps requested as f64
       return Float64Array.from(ts.map((t) => Number(t)));
     }
@@ -563,17 +572,17 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
       const df = (target as any).date_features;
       if (df && Object.prototype.hasOwnProperty.call(df, column)) {
         const arr = df[column] as unknown[];
-        if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(arr.map((v) => numberValue(v)));
-        if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(arr.map((v) => BigInt(Math.trunc(numberValue(v)))));
-        if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(arr.map((v) => Math.trunc(numberValue(v))));
-        if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return arr.map((v) => Boolean(v));
+        if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64>") return Float64Array.from(arr.map((v) => numberValue(v)));
+        if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(arr.map((v) => BigInt(Math.trunc(numberValue(v)))));
+        if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32>") return Uint32Array.from(arr.map((v) => Math.trunc(numberValue(v))));
+        if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool>") return arr.map((v) => Boolean(v));
         return arr;
       }
       // default: use values
-      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(finiteValues(target));
-      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from((target.timestamps_ms ?? []).map((t) => BigInt(t as any)));
-      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from((target.values ?? []).map((v) => Math.trunc(numberValue(v))));
-      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return (target.values ?? []).map((v) => Boolean(v));
+      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64>") return Float64Array.from(finiteValues(target));
+      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from((target.timestamps_ms ?? []).map((t) => BigInt(t as any)));
+      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32>") return Uint32Array.from((target.values ?? []).map((v) => Math.trunc(numberValue(v))));
+      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool>") return (target.values ?? []).map((v) => Boolean(v));
     }
   }
   return value;
@@ -1484,7 +1493,7 @@ function curatedExecutor(
       if (rec && Array.isArray(rec.series)) {
         const entries = seriesEntries(data);
         // expose time + series names as columns
-        available = [xColumn, "time", "value", ...entries.map((e) => e.name ?? "value")];
+        available = ["time", "timestamp", "value", ...entries.map((e) => e.name ?? "value")];
         // flatten to rows
         entries.forEach((entry, si) => {
           entry.timestamps_ms.forEach((t, i) => {
@@ -1552,10 +1561,7 @@ function curatedExecutor(
       }
       // xColumn validation: allow "time"/"timestamp" aliases
       if (available.length > 0 && !available.includes(xColumn) && !(xColumn === "time" && available.includes("timestamp")) && !(xColumn === "timestamp" && available.includes("time"))) {
-        // only error if user explicitly asked for a non-default missing column
-        if (xColumn !== "time") {
-          throw nodeError(NODE_ERROR.CHART_COLUMN_MISSING, `Chart x column not found: ${xColumn}`);
-        }
+        throw nodeError(NODE_ERROR.CHART_COLUMN_MISSING, `Chart x column not found: ${xColumn}`);
       }
 
       const finalY = yColumns.length ? yColumns : (available.includes("value") ? ["value"] : available.filter((c) => c !== xColumn && c !== "time" && c !== "timestamp").slice(0, 1));
@@ -1575,13 +1581,13 @@ function curatedExecutor(
       };
     }
     case "download": {
-      const data = inputs.data;
+      const data = inputs.data ?? inputs.json ?? Object.values(inputs)[0];
       const paramsRec = node.params as Record<string, unknown>;
       const format = String(paramsRec.format ?? "json").toLowerCase();
       if (!["csv", "tsv", "json"].includes(format)) {
         throw nodeError(NODE_ERROR.DOWNLOAD_FORMAT_INVALID, `Unsupported download format: ${format}`);
       }
-      const fileName = String(paramsRec.fileName ?? "download");
+      const fileName = String(paramsRec.fileName ?? paramsRec.filename ?? "download");
       const includeMetadata = paramsRec.includeMetadata !== false;
       // Build a downloadable payload representation (no automatic download here; graph/CLI layer handles it).
       let content: string;
@@ -1615,7 +1621,7 @@ function curatedExecutor(
         mime = format === "tsv" ? "text/tab-separated-values" : "text/csv";
       }
       return {
-        preview: {
+        download: {
           kind: "Download",
           format,
           fileName,
@@ -1669,11 +1675,12 @@ export function createLocalExecutor(options: LocalExecutorOptions): NodeExecutor
     }
     const raw = manifest.raw;
     if (!raw) {
-      throw new Error(`Raw node ${manifest.name} has no signature metadata`);
+      throw nodeError(NODE_ERROR.RAW_NODE_GENERATION_FAILED, `Raw node ${manifest.name} has no signature metadata`);
     }
     const wasm = options.wasm;
     if (!wasm) {
-      throw new Error(
+      throw nodeError(
+        NODE_ERROR.WASM_EXPORT_NOT_FOUND,
         "WASM module is not loaded yet: choose or drop a CSV in Analyse & Predict to retry",
       );
     }
@@ -1687,17 +1694,22 @@ export function createLocalExecutor(options: LocalExecutorOptions): NodeExecutor
     const args = raw.params.map((spec) => {
       const compact = spec.rustType.replace(/\s+/g, "");
       const isArray =
-        compact === "&[i64]" || compact === "Vec<i64]" || compact === "&[f64]" || compact === "Vec<f64]" ||
-        compact === "&[u32]" || compact === "Vec<u32]" || compact === "&[bool]" || compact === "Vec<bool]";
+        compact === "&[i64]" || compact === "Vec<i64>" || compact === "&[f64]" || compact === "Vec<f64>" ||
+        compact === "&[u32]" || compact === "Vec<u32>" || compact === "&[bool]" || compact === "Vec<bool>";
       // Scalars map to node params; array args map to wired inputs (column/data source).
-      const columnSelector = isArray ? ((node.params as Record<string, unknown>)[`${spec.name}Column`] as string | undefined) : undefined;
+      const paramKey = `${spec.name}Column`;
+      const columnSelector = isArray
+        ? (((node.params as Record<string, unknown>)[paramKey] as string | undefined)
+            ?? ((manifest.params.find((p) => p.name === paramKey)?.default as string | undefined))
+            ?? (spec.name === "timestamps_ms" ? "time" : "value"))
+        : undefined;
       const rawValue = isArray
         ? (inputs[spec.name] !== undefined ? inputs[spec.name] : (node.params as Record<string, unknown>)[spec.name])
         : ((node.params as Record<string, unknown>)[spec.name] !== undefined
             ? (node.params as Record<string, unknown>)[spec.name]
             : inputs[spec.name]);
-      const selected = (isArray && columnSelector && rawValue && typeof rawValue === "object" && !Array.isArray(rawValue) && !(rawValue instanceof Float64Array) && !(rawValue instanceof BigInt64Array) && !(rawValue instanceof Uint32Array) && !(rawValue instanceof Int32Array))
-        ? selectArrayColumn(rawValue, columnSelector, compact)
+      const selected = isArray
+        ? selectArrayColumn(rawValue, columnSelector ?? (spec.name === "timestamps_ms" ? "time" : "value"), compact)
         : rawValue;
       return rawArgument(spec.rustType, selected, spec.name, spec.optional);
     });

@@ -195,7 +195,7 @@ export function parseFfiNodes(source) {
 function portTypeOrJson(rustType) { return mapPortType(rustType) ?? 'JSON'; }
 function isArrayRustType(rustType) {
   const c = compactType(rustType);
-  return ['&[i64]','Vec<i64]','&[f64]','Vec<f64]','&[u32]','Vec<u32]','&[bool]','Vec<bool>'].includes(c);
+  return ['&[i64]','Vec<i64>','&[f64]','Vec<f64>','&[u32]','Vec<u32>','&[bool]','Vec<bool>'].includes(c);
 }
 function scalarParamType(rustType) {
   switch (compactType(rustType)) {
@@ -256,7 +256,7 @@ export function rawManifestFromFfi(node) {
   return {
     name: node.name,
     version: 1,
-    category: 'RawWasm',
+    category: 'Advanced',
     description,
     inputs,
     outputs: outputType === null ? [] : [{ name: 'output', type: outputType, optional: false, description: `Rust return \`${node.returnType ?? outputType}\`` }],
@@ -321,47 +321,144 @@ function toU32Array(values, name) {
 }
 function toBoolArray(values) { return Array.from(values ?? []).map((v) => Boolean(v)); }
 
+function isTypedArray(v) {
+  return v instanceof Float64Array || v instanceof BigInt64Array || v instanceof Uint32Array || v instanceof Int32Array || v instanceof Uint8Array;
+}
+
+function isTimeName(name) {
+  const lower = String(name ?? '').trim().toLowerCase();
+  return lower === 'time' || lower === 'timestamp' || lower === 'timestamps_ms' || lower === 'timestamp_ms' || lower === 'ts' || lower === 'date';
+}
+function seriesKeyOfSafe(series) {
+  try {
+    const meta = series?.metadata;
+    if (!meta || typeof meta !== 'object') return undefined;
+    const key = meta.series_key ?? meta.source_column ?? meta.name;
+    return typeof key === 'string' ? key : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function selectArrayColumn(payload, columnName, compact) {
-  if (!payload || typeof payload !== 'object') return payload;
-  if (Array.isArray(payload)) return payload;
-  if (Array.isArray(payload.series) && payload.series[0]) {
-    const s = payload.series[0];
-    const col = (columnName ?? '').toLowerCase();
-    if (compact === '&[i64]' || compact === 'Vec<i64]') return s.timestamps_ms ?? s.timestamps ?? [];
-    // value column selection
-    if (col && Array.isArray(s.columns)) {
-      const found = s.columns.find((c) => c && c.name === columnName);
-      if (found && Array.isArray(found.values)) return found.values;
-    }
-    return s.values ?? [];
-  }
+  if (payload === undefined || payload === null) return payload;
+  if (Array.isArray(payload) || isTypedArray(payload)) return payload;
+  if (typeof payload !== 'object') return payload;
+
+  const col = String(columnName ?? '').trim();
+  const lower = col.toLowerCase();
+  const isTime = isTimeName(col);
+  const wantI64 = compact === '&[i64]' || compact === 'Vec<i64>';
+  const wantF64 = compact === '&[f64]' || compact === 'Vec<f64>';
+  const wantU32 = compact === '&[u32]' || compact === 'Vec<u32>';
+  const wantBool = compact === '&[bool]' || compact === 'Vec<bool>';
+
+  // Table payload: {columns:[{name,values}] } or {rows:[{...}]}
   if (Array.isArray(payload.columns)) {
-    const col = payload.columns.find((c) => c && c.name === columnName) ?? payload.columns[0];
-    if (col && Array.isArray(col.values)) return col.values;
+    const columns = payload.columns;
+    const exact = col ? columns.find((c) => c && String(c.name ?? '') === col) : undefined;
+    const caseMatch = !exact && col ? columns.find((c) => c && String(c.name ?? '').toLowerCase() === lower) : undefined;
+    const timeCol = columns.find((c) => c && isTimeName(c.name));
+    const valueCol = columns.find((c) => c && String(c.name ?? '').toLowerCase() === 'value');
+    const firstNonTime = columns.find((c) => c && !isTimeName(c.name));
+    let pick;
+    if (exact || caseMatch) {
+      pick = exact || caseMatch;
+    } else if (isTime || wantI64) {
+      pick = timeCol ?? columns[0];
+    } else {
+      pick = valueCol ?? firstNonTime ?? columns[0];
+    }
+    if (pick && Array.isArray(pick.values)) return pick.values;
   }
-  if (columnName && Array.isArray(payload[columnName])) return payload[columnName];
-  if (Array.isArray(payload.values)) return payload.values;
-  if (Array.isArray(payload.timestamps_ms)) return payload.timestamps_ms;
+  if (Array.isArray(payload.rows)) {
+    const rows = payload.rows;
+    if (col) {
+      const vals = rows.map((r) => (r && typeof r === 'object' ? r[col] : undefined));
+      if (vals.some((v) => v !== undefined)) return vals;
+      const key = rows.length && rows[0] && typeof rows[0] === 'object'
+        ? Object.keys(rows[0]).find((k) => k.toLowerCase() === lower)
+        : undefined;
+      if (key) {
+        const vals2 = rows.map((r) => (r && typeof r === 'object' ? r[key] : undefined));
+        if (vals2.some((v) => v !== undefined)) return vals2;
+      }
+    }
+    if (rows.length && typeof rows[0] === 'object') {
+      const keys = Object.keys(rows[0]);
+      const timeKey = keys.find((k) => isTimeName(k));
+      const valueKey = keys.find((k) => k.toLowerCase() === 'value') ?? keys.find((k) => !isTimeName(k));
+      const pickKey = (isTime || wantI64) ? (timeKey ?? keys[0]) : (valueKey ?? keys[0]);
+      if (pickKey) return rows.map((r) => (r && typeof r === 'object' ? r[pickKey] : undefined));
+    }
+  }
+
+  // TimeSeriesSet / Dataset: {series:[{timestamps_ms, values, name, columns?, date_features?}]}
+  if (Array.isArray(payload.series) && payload.series.length > 0) {
+    const series = payload.series;
+    if (isTime || (wantI64 && (!col || lower === 'timestamps_ms' || lower === 'timestamps'))) {
+      const s = series[0];
+      return s?.timestamps_ms ?? s?.timestamps ?? [];
+    }
+    const byName = series.find((s) => s && (s.name === col || s?.metadata?.source_column === col || s?.metadata?.column === col || seriesKeyOfSafe(s) === col));
+    const target = byName ?? series[0];
+    if (target && typeof target === 'object') {
+      if (Array.isArray(target.columns)) {
+        const found = target.columns.find((c) => c && (c.name === col || String(c.name ?? '').toLowerCase() === lower));
+        if (found && Array.isArray(found.values)) return found.values;
+      }
+      const df = target.date_features;
+      if (df && typeof df === 'object') {
+        if (col && Object.prototype.hasOwnProperty.call(df, col)) return df[col];
+        const dfKey = col ? Object.keys(df).find((k) => k.toLowerCase() === lower) : undefined;
+        if (dfKey) return df[dfKey];
+      }
+      if (col && Array.isArray(target[col])) return target[col];
+      if (wantI64) return target.timestamps_ms ?? target.timestamps ?? [];
+      return target.values ?? [];
+    }
+  }
+
+  // Direct object with named property
+  if (col && Array.isArray(payload[col])) return payload[col];
+  if (col) {
+    const key = Object.keys(payload).find((k) => k.toLowerCase() === lower);
+    if (key && Array.isArray(payload[key])) return payload[key];
+  }
+  if (isTime && Array.isArray(payload.timestamps_ms)) return payload.timestamps_ms;
+  if (isTime && Array.isArray(payload.timestamps)) return payload.timestamps;
+  if (Array.isArray(payload.values) && (wantF64 || wantU32 || wantBool || (!wantI64 && !col))) return payload.values;
+  if (Array.isArray(payload.timestamps_ms) && wantI64) return payload.timestamps_ms;
+  const arrayKeys = Object.keys(payload).filter((k) => Array.isArray(payload[k]));
+  if (arrayKeys.length === 1) return payload[arrayKeys[0]];
+  if (wantI64) {
+    const tk = arrayKeys.find((k) => isTimeName(k));
+    if (tk) return payload[tk];
+  } else {
+    const vk = arrayKeys.find((k) => k.toLowerCase() === 'value') ?? arrayKeys.find((k) => !isTimeName(k));
+    if (vk) return payload[vk];
+  }
   return payload;
 }
 
-export function rawArgument(rustType, value, name, optional) {
+export function rawArgument(rustType, value, name, optional, columnSelector) {
   if ((value === undefined || value === null) && optional) return undefined;
   const c = compactType(rustType);
+  const selector = columnSelector ?? (name === 'timestamps_ms' ? 'time' : (name === 'values' ? 'value' : name));
   switch (c) {
-    case '&[i64]': case 'Vec<i64]': {
-      const arr = selectArrayColumn(value, name === 'timestamps_ms' ? 'time' : name, c);
+    case '&[i64]': case 'Vec<i64>': {
+      const arr = selectArrayColumn(value, selector, c);
       return toI64Array(arr, name);
     }
-    case '&[f64]': case 'Vec<f64]': {
-      const arr = selectArrayColumn(value, name, c);
+    case '&[f64]': case 'Vec<f64>': {
+      const arr = selectArrayColumn(value, selector, c);
       return toF64Array(arr, name);
     }
-    case '&[u32]': case 'Vec<u32]': {
-      const arr = selectArrayColumn(value, name, c);
+    case '&[u32]': case 'Vec<u32>': {
+      const arr = selectArrayColumn(value, selector, c);
       return toU32Array(arr, name);
     }
-    case '&[bool]': case 'Vec<bool]': return toBoolArray(selectArrayColumn(value, name, c));
+    case '&[bool]': case 'Vec<bool>': return toBoolArray(selectArrayColumn(value, selector, c));
     case 'bool': return Boolean(value);
     case 'i32': case 'u32': case 'usize': { const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new Error(`${name} must be a number`); return Math.trunc(n); }
     case 'i64': case 'u64': { if (typeof value === 'bigint') return value; const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new Error(`${name} must be a number`); return BigInt(Math.trunc(n)); }
@@ -438,14 +535,15 @@ export function executeRawWasmNode(manifest, node, inputs, wasmModule) {
   if (typeof fn !== 'function') throw new RawWasmNodeError('WASM_EXPORT_NOT_FOUND', `WASM export ${manifest.name} is not available in this build`);
   const args = raw.params.map((spec) => {
     const isArray = isArrayRustType(spec.rustType);
-    const columnSelector = isArray ? (node?.params?.[`${spec.name}Column`]) : undefined;
+    const selectorParam = `${spec.name}Column`;
+    const manifestDefault = manifest.params?.find?.((p) => p.name === selectorParam)?.default;
+    const columnSelector = isArray
+      ? (node?.params?.[selectorParam] ?? manifestDefault ?? (spec.name === 'timestamps_ms' ? 'time' : 'value'))
+      : undefined;
     const rawValue = isArray
-      ? (inputs?.[spec.name] !== undefined ? inputs[spec.name] : node?.params?.[spec.name])
+      ? (inputs?.[spec.name] !== undefined ? inputs[spec.name] : (node?.params?.[spec.name] !== undefined ? node.params[spec.name] : undefined))
       : (node?.params?.[spec.name] !== undefined ? node.params[spec.name] : inputs?.[spec.name]);
-    const selected = (isArray && columnSelector && rawValue && typeof rawValue === 'object' && !Array.isArray(rawValue) && !(rawValue instanceof Float64Array) && !(rawValue instanceof BigInt64Array) && !(rawValue instanceof Uint32Array) && !(rawValue instanceof Int32Array))
-      ? selectArrayColumn(rawValue, columnSelector, compactType(spec.rustType))
-      : rawValue;
-    return rawArgument(spec.rustType, selected, spec.name, spec.optional);
+    return rawArgument(spec.rustType, rawValue, spec.name, spec.optional, columnSelector);
   });
   let result;
   try {

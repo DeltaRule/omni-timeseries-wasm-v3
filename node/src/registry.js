@@ -18,7 +18,7 @@ export const NODE_CATEGORIES = Object.freeze([
   'Forecast',
   'Evaluation',
   'Output',
-  'RawWasm',
+  'Advanced',
   'Meta',
   'Custom',
 ]);
@@ -659,12 +659,13 @@ export const BUILTIN_MANIFESTS = Object.freeze([
   curated(
     'download',
     'Output',
-    'Offer a payload for download.',
-    [port('data', 'JSON', 'Payload to download')],
-    [],
+    'Offer a payload for download. Browser triggers explicit download only; CLI writes automatically.',
+    [port('data', 'JSON', 'Payload to download (Table/TimeSeriesSet/Forecast/Residuals/Metrics/Analysis/JSON/Chart)')],
+    [port('download', 'JSON', 'Download payload (content + metadata)')],
     [
       param('format', 'Enum(csv|tsv|json)', false, 'json', 'Download format'),
       param('fileName', 'String', false, 'download', 'File name'),
+      param('filename', 'String', false, undefined, 'Legacy filename alias'),
       param('includeMetadata', 'Boolean', false, true, 'Include metadata'),
     ],
     unbounded,
