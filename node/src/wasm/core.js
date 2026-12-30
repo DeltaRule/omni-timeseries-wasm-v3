@@ -117,6 +117,12 @@ export function datasetToJsonText(text) {
   return call('omni_dataset_to_json', text);
 }
 
+/** Run one model forecast via the shared Rust algorithms; returns parsed JSON. */
+export function forecastSeries(request) {
+  const text = call('omni_forecast_series', JSON.stringify(request));
+  return JSON.parse(text);
+}
+
 /** Serialize foundation dataset JSON as long CSV. */
 export function datasetToCsvText(text) {
   return call('omni_dataset_to_csv', text);

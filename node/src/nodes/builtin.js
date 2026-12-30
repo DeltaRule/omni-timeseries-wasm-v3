@@ -14,6 +14,7 @@ import {
 import { ERROR_CODES, WorkflowError } from '../errors.js';
 import { decodeUtf8, parseJsonText } from '../json.js';
 import { registerExecutor, sealCuratedExecutors } from '../registry.js';
+import * as core from '../wasm/core.js';
 
 function nodeFailed(context, message, details = {}) {
   return new WorkflowError(ERROR_CODES.NODE_FAILED, `${context.node.kind}: ${message}`, {
@@ -610,6 +611,17 @@ const ERROR_UNIT_MISMATCH = 'UNIT_MISMATCH';
 const ERROR_TIMEZONE_MISMATCH = 'TIMEZONE_MISMATCH';
 const ERROR_SERIES_KEY_COLLISION = 'SERIES_KEY_COLLISION';
 const ERROR_FILL_INVALID = 'FILL_INVALID';
+const ERROR_TARGET_COLUMN_MISSING = 'TARGET_COLUMN_MISSING';
+const ERROR_TIME_COLUMN_MISSING_LOCAL = 'TIME_COLUMN_MISSING';
+const ERROR_FUTURE_ROWS_INVALID = 'FUTURE_ROWS_INVALID';
+const ERROR_MISSING_FUTURE_EXOG = 'MISSING_FUTURE_EXOG';
+const ERROR_MODEL_UNSUPPORTED = 'MODEL_UNSUPPORTED';
+const ERROR_MODEL_FAILED = 'MODEL_FAILED';
+const ERROR_INSUFFICIENT_HISTORY = 'INSUFFICIENT_HISTORY';
+const ERROR_INSUFFICIENT_HOLDOUT = 'INSUFFICIENT_HOLDOUT';
+const ERROR_CONSTANT_FORECAST = 'CONSTANT_FORECAST';
+const ERROR_PARTIAL_OUTPUT = 'PARTIAL_OUTPUT';
+const ERROR_PARAMS_INVALID = 'PARAMS_INVALID';
 
 function nodeFailCode(context, code, message, details = {}) {
   return new WorkflowError(code, `${context.node.kind}: ${message}`, {
@@ -4431,6 +4443,449 @@ function mergeNode(context) {
   result.merge_report = { fill: fillReports };
   return { data: result };
 }
+
+function toNumberTimestamp(v) {
+  if (typeof v === 'bigint') return Number(v);
+  return Number(v);
+}
+
+function seriesByKeyOrColumn(seriesList, name) {
+  if (!name) return null;
+  for (const s of seriesList) {
+    if (s?.metadata?.source_column === name) return s;
+    const key = seriesKeyOf(s);
+    if (key === name) return s;
+  }
+  // try key label value
+  for (const s of seriesList) {
+    const pairs = s?.metadata?.key || [];
+    for (const [k, v] of pairs) {
+      if (String(v) === String(name)) return s;
+    }
+  }
+  return null;
+}
+
+function inferStepMs(timestamps) {
+  if (!Array.isArray(timestamps) || timestamps.length < 2) return 1000;
+  const a = Number(timestamps[timestamps.length - 1]) - Number(timestamps[timestamps.length - 2]);
+  if (Number.isFinite(a) && a !== 0) return a;
+  // try median gap
+  const gaps = [];
+  for (let i = 1; i < timestamps.length; i++) {
+    const g = Number(timestamps[i]) - Number(timestamps[i - 1]);
+    if (Number.isFinite(g) && g !== 0) gaps.push(g);
+  }
+  if (gaps.length) return gaps[Math.floor(gaps.length / 2)];
+  return 1000;
+}
+
+function computeMetrics(actual, predicted) {
+  const n = actual.length;
+  if (n === 0) return { mae: null, rmse: null, mape: null, smape: null, bias: null, r2: null };
+  let abs = 0, sq = 0, bias = 0, mapeSum = 0, mapeCount = 0, smapeSum = 0, smapeCount = 0;
+  const meanA = actual.reduce((a, b) => a + b, 0) / n;
+  let ssRes = 0, ssTot = 0;
+  for (let i = 0; i < n; i++) {
+    const err = actual[i] - predicted[i];
+    abs += Math.abs(err);
+    sq += err * err;
+    bias += err;
+    ssRes += err * err;
+    ssTot += (actual[i] - meanA) ** 2;
+    if (actual[i] !== 0) { mapeSum += Math.abs(err / actual[i]); mapeCount += 1; }
+    const denom = Math.abs(actual[i]) + Math.abs(predicted[i]);
+    if (denom !== 0) { smapeSum += (2 * Math.abs(err)) / denom; smapeCount += 1; }
+  }
+  const r2 = ssTot === 0 ? null : 1 - ssRes / ssTot;
+  return {
+    mae: abs / n,
+    rmse: Math.sqrt(sq / n),
+    mape: mapeCount === 0 ? null : (mapeSum / mapeCount) * 100,
+    smape: smapeCount === 0 ? null : (smapeSum / smapeCount) * 100,
+    bias: bias / n,
+    r2,
+  };
+}
+
+function predictNode(context) {
+  const params = context.params || {};
+  const rawInput = context.inputs.data ?? context.inputs.series ?? context.inputs.input;
+  const set = ensureSeriesSet(rawInput, context);
+  const seriesList = set.series || [];
+  const targetColumn = params.targetColumn;
+  if (!targetColumn) throw nodeFailCode(context, ERROR_TARGET_COLUMN_MISSING, 'targetColumn is required', { param: 'targetColumn' });
+  const targetSeries = seriesByKeyOrColumn(seriesList, targetColumn);
+  if (!targetSeries) throw nodeFailCode(context, ERROR_TARGET_COLUMN_MISSING, `target column "${targetColumn}" not found`, { column: targetColumn });
+
+  const model = String(params.model || 'arima');
+  const intervalLevel = (typeof params.intervalLevel === 'number') ? params.intervalLevel : 0.95;
+  const seasonalPeriodParam = (params.seasonalPeriod == null) ? null : Number(params.seasonalPeriod);
+  const modelParams = (params.modelParams && typeof params.modelParams === 'object') ? params.modelParams : {};
+  const seed = params.seed ?? 42;
+
+  // exog columns
+  let exogColumns = params.exogColumns;
+  if (exogColumns === 'auto') {
+    exogColumns = seriesList.filter(s => s !== targetSeries).map(s => s?.metadata?.source_column).filter(Boolean);
+  }
+  if (!Array.isArray(exogColumns)) exogColumns = [];
+  const exogSeries = [];
+  for (const col of exogColumns) {
+    const s = seriesByKeyOrColumn(seriesList, col);
+    if (!s) throw nodeFailCode(context, ERROR_TARGET_COLUMN_MISSING, `exogenous column "${col}" not found`, { column: col });
+    exogSeries.push(s);
+  }
+  const nExog = exogSeries.length;
+
+  // observed finite target
+  const allTs = (targetSeries.timestamps_ms || []).map(toNumberTimestamp);
+  const allValsRaw = (targetSeries.values || []).map(sampleNumber);
+  // find last finite
+  let lastFinite = -1;
+  for (let i = allValsRaw.length - 1; i >= 0; i--) {
+    const v = allValsRaw[i];
+    if (v !== null && Number.isFinite(v)) { lastFinite = i; break; }
+  }
+  if (lastFinite < 0) throw nodeFailCode(context, ERROR_INSUFFICIENT_HISTORY, 'no finite target observations', {});
+  const nAll = allValsRaw.length;
+  const observedCount = lastFinite + 1;
+  const futureRowsExist = nAll > observedCount;
+  const observedTs = allTs.slice(0, observedCount);
+  const observedVals = allValsRaw.slice(0, observedCount).map(v => Number(v));
+
+  if (observedVals.length < 2) throw nodeFailCode(context, ERROR_INSUFFICIENT_HISTORY, 'insufficient history', { n: observedVals.length });
+
+  // future count
+  let horizon = params.horizon;
+  if (horizon != null) horizon = Number(horizon);
+  const horizonMode = params.horizonMode || 'auto';
+  let futureCount = 0;
+  if (futureRowsExist) {
+    futureCount = nAll - observedCount;
+  } else if (horizonMode === 'auto') {
+    // trailing null/NaN after last observed target already counted; if none, use horizon
+    futureCount = 0;
+  } else {
+    futureCount = 0;
+  }
+  if (futureCount === 0) {
+    if (horizon == null || !Number.isFinite(horizon) || horizon < 1) {
+      if (horizonMode === 'auto') {
+        // no future rows; horizon required
+        throw nodeFailCode(context, ERROR_PARAMS_INVALID, 'horizon is required when no future rows are detected', { param: 'horizon' });
+      }
+      throw nodeFailCode(context, ERROR_PARAMS_INVALID, 'horizon must be >= 1', { param: 'horizon' });
+    }
+    futureCount = Math.round(horizon);
+  }
+  // if future rows exist, use their count as horizon (override)
+  if (futureRowsExist) futureCount = nAll - observedCount;
+
+  const horizonFinal = futureCount;
+
+  // future timestamps
+  let futureTs;
+  if (futureRowsExist) {
+    futureTs = allTs.slice(observedCount, observedCount + futureCount);
+  } else {
+    const step = inferStepMs(observedTs);
+    const last = Number(observedTs[observedTs.length - 1]);
+    futureTs = Array.from({ length: futureCount }, (_, i) => last + step * (i + 1));
+  }
+
+  // exog future values
+  const exogFutureMatrix = []; // flat horizon x nExog
+  // observed exog matrix
+  const exogObsMatrix = []; // flat observedCount x nExog
+  for (let i = 0; i < observedCount; i++) {
+    for (const s of exogSeries) {
+      const v = sampleNumber((s.values || [])[i]);
+      exogObsMatrix.push((v === null || !Number.isFinite(v)) ? 0 : Number(v));
+    }
+  }
+  // future exog finite check
+  if (futureRowsExist && nExog > 0) {
+    for (let j = 0; j < nExog; j++) {
+      const s = exogSeries[j];
+      for (let i = observedCount; i < observedCount + futureCount; i++) {
+        const v = sampleNumber((s.values || [])[i]);
+        if (v === null || !Number.isFinite(v)) {
+          throw nodeFailCode(context, ERROR_MISSING_FUTURE_EXOG, `missing future exog value for ${exogColumns[j]}`, { column: exogColumns[j], index: i });
+        }
+        exogFutureMatrix.push(Number(v));
+      }
+      // arrange flat horizon-major: currently pushed column-major; fix below
+    }
+  }
+  // Rebuild future matrix horizon-major if needed
+  let futureFlat = [];
+  if (nExog > 0) {
+    if (futureRowsExist) {
+      // build horizon-major
+      for (let h = 0; h < futureCount; h++) {
+        for (let j = 0; j < nExog; j++) {
+          const s = exogSeries[j];
+          const v = sampleNumber((s.values || [])[observedCount + h]);
+          futureFlat.push(Number(v));
+        }
+      }
+    } else {
+      // no future exog; if model needs exog, error
+      if (nExog > 0) {
+        throw nodeFailCode(context, ERROR_MISSING_FUTURE_EXOG, 'future rows with exogenous values are required for exogenous forecasting', {});
+      }
+    }
+  }
+
+  // observed exog matrix already observedCount x nExog row-major? We built observedCount outer, exog inner => row-major yes.
+
+  // evaluation
+  const evalCfg = params.evaluation || {};
+  const evaluationEnabled = !!(evalCfg.enabled);
+  const holdoutFraction = (typeof evalCfg.holdoutFraction === 'number') ? evalCfg.holdoutFraction : 0.2;
+  const holdoutCutoff = evalCfg.holdoutCutoff ?? null;
+  const minTrainRows = (typeof evalCfg.minTrainRows === 'number') ? evalCfg.minTrainRows : 10;
+  const minTestRows = (typeof evalCfg.minTestRows === 'number') ? evalCfg.minTestRows : 3;
+  const testHorizonParam = (params.testHorizon != null) ? Number(params.testHorizon) : (evalCfg.testHorizon != null ? Number(evalCfg.testHorizon) : null);
+
+  let hTest = 0;
+  if (evaluationEnabled) {
+    if (holdoutCutoff != null) {
+      hTest = observedTs.filter(t => Number(t) >= Number(holdoutCutoff)).length;
+    } else if (testHorizonParam != null) {
+      hTest = Math.round(testHorizonParam);
+    } else {
+      hTest = Math.max(minTestRows, Math.round(observedVals.length * holdoutFraction));
+    }
+    // default last horizon or 20% whichever larger
+    if (horizonFinal > hTest) hTest = Math.max(hTest, Math.min(horizonFinal, observedVals.length - minTrainRows));
+    if (hTest < minTestRows) hTest = minTestRows;
+    if (observedVals.length - hTest < minTrainRows) hTest = observedVals.length - minTrainRows;
+    if (hTest < 1) hTest = 0;
+  }
+
+  const warnings = [];
+  const modelLower = model.toLowerCase();
+
+  function runForecast(trainTs, trainVals, exogObs, futureExog, h) {
+    const req = {
+      model: model,
+      timestamps_ms: trainTs.map(toNumberTimestamp),
+      values: trainVals,
+      horizon: h,
+      alpha: 1 - intervalLevel,
+      params: { ...modelParams },
+      exog: exogObs,
+      future_exog: futureExog,
+      n_exog: nExog,
+    };
+    // map seasonalPeriod
+    if (seasonalPeriodParam != null) {
+      req.params.seasonalPeriod = seasonalPeriodParam;
+      req.params.period = seasonalPeriodParam;
+    }
+    const res = core.forecastSeries(req);
+    if (res.error) {
+      const code = String(res.error);
+      if (/MODEL_UNSUPPORTED/i.test(code)) throw nodeFailCode(context, ERROR_MODEL_UNSUPPORTED, code, {});
+      throw nodeFailCode(context, ERROR_MODEL_FAILED, code, {});
+    }
+    return res;
+  }
+
+  // holdout
+  let holdoutMetrics = null;
+  let residualsHoldout = [];
+  let holdoutTestTs = [];
+  let insufficientHoldout = false;
+  if (evaluationEnabled) {
+    if (hTest < minTestRows || observedVals.length - hTest < minTrainRows || hTest >= observedVals.length) {
+      insufficientHoldout = true;
+      warnings.push({ code: ERROR_INSUFFICIENT_HOLDOUT, message: 'insufficient rows for holdout evaluation' });
+    } else {
+      const trainTs = observedTs.slice(0, observedVals.length - hTest);
+      const trainVals = observedVals.slice(0, observedVals.length - hTest);
+      // exog observed for train
+      const trainExog = [];
+      for (let i = 0; i < trainVals.length; i++) {
+        for (let j = 0; j < nExog; j++) {
+          // exogObsMatrix row-major observedCount x nExog
+          trainExog.push(exogObsMatrix[i * nExog + j]);
+        }
+      }
+      // future exog for test = observed exog rows in test segment
+      const testExog = [];
+      for (let i = observedVals.length - hTest; i < observedVals.length; i++) {
+        for (let j = 0; j < nExog; j++) {
+          testExog.push(exogObsMatrix[i * nExog + j]);
+        }
+      }
+      try {
+        const res = runForecast(trainTs, trainVals, trainExog, testExog, hTest);
+        const pred = res.forecasts || [];
+        const actual = observedVals.slice(observedVals.length - hTest);
+        holdoutTestTs = observedTs.slice(observedVals.length - hTest);
+        holdoutMetrics = computeMetrics(actual, pred);
+        holdoutMetrics.aic = (res.aic == null ? null : res.aic);
+        holdoutMetrics.bic = (res.bic == null ? null : res.bic);
+        residualsHoldout = actual.map((a, i) => a - pred[i]);
+      } catch (e) {
+        insufficientHoldout = true;
+        warnings.push({ code: ERROR_INSUFFICIENT_HOLDOUT, message: String(e?.message || e) });
+      }
+    }
+  }
+
+  // final forecast on all observed
+  let finalRes;
+  try {
+    finalRes = runForecast(observedTs, observedVals, exogObsMatrix, futureFlat, horizonFinal);
+  } catch (e) {
+    // per-series failure: mark null? throw
+    throw e;
+  }
+  const forecastValues = finalRes.forecasts || [];
+  const lower = finalRes.lower || null;
+  const upper = finalRes.upper || null;
+
+  // constant forecast diagnostics
+  if (forecastValues.length > 0 && forecastValues.every(v => v === forecastValues[0])) {
+    if (modelLower.includes('ses') || modelLower === 'simple_exponential_smoothing') {
+      warnings.push({ code: 'SES_FLAT_BY_DESIGN', message: 'SES constant forecast by design' });
+    } else if (modelLower.includes('arima') || modelLower === 'sarima') {
+      warnings.push({ code: 'ARIMA_FLAT_FORECAST', message: 'ARIMA flat forecast' });
+    } else {
+      warnings.push({ code: ERROR_CONSTANT_FORECAST, message: 'forecast values all equal' });
+    }
+  }
+
+  const targetKey = seriesKeyOf(targetSeries);
+
+  // analysis
+  const mean = observedVals.reduce((a, b) => a + b, 0) / observedVals.length;
+  const variance = observedVals.reduce((a, b) => a + (b - mean) ** 2, 0) / observedVals.length;
+  const std = Math.sqrt(variance);
+  const lastVal = observedVals[observedVals.length - 1];
+  const fMean = forecastValues.length ? forecastValues.reduce((a, b) => a + b, 0) / forecastValues.length : null;
+  // trend slope of forecast values over index
+  let slope = null;
+  if (forecastValues.length >= 2) {
+    const n = forecastValues.length;
+    const xs = forecastValues.map((_, i) => i);
+    const xMean = (n - 1) / 2;
+    const yMean = fMean;
+    let num = 0, den = 0;
+    for (let i = 0; i < n; i++) {
+      num += (i - xMean) * (forecastValues[i] - yMean);
+      den += (i - xMean) ** 2;
+    }
+    slope = den === 0 ? 0 : num / den;
+  }
+
+  const vis = params.outputVisibility || {};
+  const showForecast = vis.forecast !== false;
+  const showResiduals = vis.residuals !== false;
+  const showMetrics = vis.metrics !== false;
+  const showAnalysis = vis.analysis === true;
+
+  const trainingMetrics = {
+    mae: finalRes.mae ?? null,
+    rmse: finalRes.rmse ?? null,
+    mape: finalRes.mape ?? null,
+    smape: null,
+    bias: null,
+    r2: null,
+    aic: finalRes.aic ?? null,
+    bic: finalRes.bic ?? null,
+  };
+
+  const finalMetrics = holdoutMetrics ? {
+    mae: holdoutMetrics.mae,
+    rmse: holdoutMetrics.rmse,
+    mape: holdoutMetrics.mape,
+    smape: holdoutMetrics.smape,
+    bias: holdoutMetrics.bias,
+    r2: holdoutMetrics.r2,
+    aic: holdoutMetrics.aic,
+    bic: holdoutMetrics.bic,
+  } : trainingMetrics;
+
+  const metricsPayload = showMetrics ? {
+    kind: 'Metrics',
+    mae: finalMetrics.mae,
+    rmse: finalMetrics.rmse,
+    mape: finalMetrics.mape,
+    smape: finalMetrics.smape,
+    bias: finalMetrics.bias,
+    r2: finalMetrics.r2,
+    aic: finalMetrics.aic,
+    bic: finalMetrics.bic,
+    nTrain: observedVals.length,
+    nTest: evaluationEnabled && !insufficientHoldout ? hTest : 0,
+    nHorizon: horizonFinal,
+    series: [{
+      key: targetKey,
+      mae: finalMetrics.mae,
+      rmse: finalMetrics.rmse,
+      mape: finalMetrics.mape,
+      smape: finalMetrics.smape,
+      bias: finalMetrics.bias,
+      r2: finalMetrics.r2,
+      aic: finalMetrics.aic,
+      bic: finalMetrics.bic,
+      nTrain: observedVals.length,
+      nTest: evaluationEnabled && !insufficientHoldout ? hTest : 0,
+      nHorizon: horizonFinal,
+    }],
+    warnings: warnings,
+  } : null;
+
+  const forecastPayload = showForecast ? {
+    kind: 'Forecast',
+    horizon: horizonFinal,
+    series: [{
+      key: targetKey,
+      timestamps_ms: futureTs,
+      values: forecastValues,
+      lower: lower,
+      upper: upper,
+    }],
+    metrics: { kind: 'Metrics', series: [{ key: targetKey, ...trainingMetrics }] },
+  } : null;
+
+  const residualsPayload = showResiduals ? {
+    kind: 'Residuals',
+    series: [{
+      key: targetKey,
+      timestamps_ms: residualsHoldout.length ? holdoutTestTs : [],
+      values: residualsHoldout,
+    }],
+  } : null;
+
+  const analysisPayload = showAnalysis ? {
+    kind: 'Analysis',
+    series: [{
+      key: targetKey,
+      historyMean: mean,
+      historyStd: std,
+      lastValue: lastVal,
+      forecastMean: fMean,
+      trendSlope: slope,
+      model: model,
+      params: modelParams,
+    }],
+  } : null;
+
+  return {
+    forecast: forecastPayload,
+    residuals: residualsPayload,
+    metrics: metricsPayload,
+    analysis: analysisPayload,
+  };
+}
+
+
 const EXECUTORS = {
   'input.timeseries': inputTimeseries,
   'input.dataset': inputDataset,
@@ -4439,6 +4894,8 @@ const EXECUTORS = {
   'transform.rolling_mean': rollingMean,
   'transform.sort': sortSeries,
   'model.ar': modelAr,
+  'model.predict': predictNode,
+  'predict': predictNode,
   'forecast.ar': forecastAr,
   'evaluate.mae': evaluateMae,
   'metrics.summary': metricsSummary,

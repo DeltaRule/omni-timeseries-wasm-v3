@@ -30,7 +30,7 @@ use crate::validation::{
 /// Holt-Winters `[alpha, beta, gamma]` (plus damping when damped),
 /// AR(p) `[intercept, phi_1, .., phi_p]`.
 #[derive(Debug, PartialEq)]
-pub(crate) struct ForecastResult {
+pub struct ForecastResult {
     pub(crate) forecasts: Vec<f64>,
     pub(crate) fitted: Vec<f64>,
     pub(crate) fitted_start_index: usize,
@@ -47,7 +47,8 @@ pub(crate) struct ForecastResult {
 impl ForecastResult {
     /// Flatten to the boundary layout `[forecasts, mae, rmse, mape]`,
     /// plus the trailing selected order/period when present.
-    pub(crate) fn into_flat(self) -> Vec<f64> {
+    #[must_use]
+    pub fn into_flat(self) -> Vec<f64> {
         let mut output = self.forecasts;
         output.push(self.mae);
         output.push(self.rmse);
@@ -488,7 +489,8 @@ pub(crate) fn fit_seasonal_naive(
 /// `y_{n-m+((h-1) mod m)}`. Fitted values are `y_{t-m}` for
 /// `t = m..n-1`, so the metric window starts at index `period`.
 /// Requires `1 <= period < n` (at least one fitted observation).
-pub(crate) fn compute_seasonal_naive_forecast(
+#[allow(clippy::missing_errors_doc)]
+pub fn compute_seasonal_naive_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     period: u32,
@@ -600,7 +602,8 @@ pub(crate) fn fit_simple_exponential_smoothing(
 /// multi-start Nelder-Mead; level initialised at `y_0`). Metrics
 /// start at `t = 1`: the fitted value at `t = 0` is the initial level
 /// `y_0` itself, a trivially zero first error. Requires `n >= 2`.
-pub(crate) fn compute_simple_exponential_smoothing_forecast(
+#[allow(clippy::missing_errors_doc)]
+pub fn compute_simple_exponential_smoothing_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     horizon: u32,
@@ -880,9 +883,10 @@ pub(crate) fn fit_holt(
 
 /// Holt linear-trend fit with `alpha`/`beta` optimised for training
 /// SSE (deterministic multi-start Nelder-Mead; initial state from
-/// [`holt_initial_state`]). Forecast step `h` is `level + h * trend`
+/// `holt_initial_state`). Forecast step `h` is `level + h * trend`
 /// (undamped). Metrics start at `t = 1`, as for SES. Requires `n >= 2`.
-pub(crate) fn compute_holt_forecast(
+#[allow(clippy::missing_errors_doc)]
+pub fn compute_holt_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     horizon: u32,
@@ -1426,10 +1430,11 @@ pub(crate) fn fit_holt_winters(
 /// Holt-Winters fit (additive trend; additive or multiplicative
 /// seasonal per `model`) with `alpha`/`beta`/`gamma` optimised for
 /// training SSE (deterministic multi-start Nelder-Mead; initial
-/// state from [`holt_winters_initial_state`]). Metrics cover all
+/// state from `holt_winters_initial_state`). Metrics cover all
 /// observations from `t = 0`. Requires `period >= 2`, at least two
 /// full periods, and (multiplicative) strictly positive values.
-pub(crate) fn compute_holt_winters_forecast(
+#[allow(clippy::missing_errors_doc)]
+pub fn compute_holt_winters_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     period: u32,
@@ -1483,7 +1488,7 @@ pub(crate) fn compute_holt_winters_forecast(
 
 /// AR(p) forecast by conditional OLS: regress `y_t` on
 /// `[1, y_{t-1}, .., y_{t-p}]` for `t = p..n-1` (Householder QR via
-/// [`least_squares_qr`], perfect fits allowed), then forecast
+/// `least_squares_qr`, perfect fits allowed), then forecast
 /// recursively, feeding predictions back as lags. Metrics cover the
 /// regression window `t = p..n-1`. Requires `p >= 1` and more
 /// regression observations than parameters (`n - p > p + 1`).
@@ -1494,7 +1499,8 @@ pub(crate) fn compute_holt_winters_forecast(
 /// is allocated — the entry cap alone admits ~1,000 x 1,000 designs
 /// (~1e9 QR operations), and a 1,000,000-step horizon at large `p`
 /// would add another unbounded `horizon * p` term.
-pub(crate) fn compute_ar_forecast(
+#[allow(clippy::missing_errors_doc)]
+pub fn compute_ar_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     order: u32,
@@ -1807,7 +1813,8 @@ fn fit_theta_forecast(
 /// on a regular grid). A constant series is
 /// rejected (`ZeroVariance`): the SES smoothing parameter is
 /// unidentifiable when every alpha fits exactly.
-pub(crate) fn compute_theta_forecast(
+#[allow(clippy::missing_errors_doc)]
+pub fn compute_theta_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     period: u32,

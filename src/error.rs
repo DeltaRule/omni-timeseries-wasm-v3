@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+#[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::JsValue;
 
 /// Error type for the series operations.
@@ -14,7 +15,7 @@ use wasm_bindgen::prelude::JsValue;
 /// `Result` at the boundary (`Err(JsValue)` carrying this message), so
 /// the internal representation can change without breaking the API.
 #[derive(Debug, PartialEq)]
-pub(crate) enum SeriesError {
+pub enum SeriesError {
     /// Input slice/vector was empty.
     EmptyInput,
     /// Timestamps and values had different lengths.
@@ -1453,6 +1454,7 @@ impl std::error::Error for SeriesError {}
     clippy::needless_pass_by_value,
     reason = "the owned error is consumed by map_err at every boundary call site; taking a reference would force a closure at each site and save no clone"
 )]
+#[cfg(feature = "wasm")]
 pub(crate) fn to_js_value(error: SeriesError) -> JsValue {
     JsValue::from_str(&error.boundary_message())
 }

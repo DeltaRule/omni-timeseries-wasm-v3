@@ -10,7 +10,11 @@ repository = "https://github.com/DeltaRule/omni-timeseries-wasm-v3"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-wasm-bindgen = "=0.2.130"
+wasm-bindgen = { version = "=0.2.130", optional = true }
+
+[features]
+default = ["wasm"]
+wasm = ["dep:wasm-bindgen"]
 
 [dev-dependencies]
 # Note: wasm-bindgen-test's version stream diverged from wasm-bindgen's;
