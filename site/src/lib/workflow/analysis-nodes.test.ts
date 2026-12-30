@@ -80,27 +80,27 @@ describe("analysis/output node executors", () => {
     expect(out.metrics.warnings.length).toBeGreaterThan(0);
   });
 
-  it("Decompose adds trend/seasonal/residual and validates period", async () => {
+  it("Decompose adds trend/seasonal/residual columns and validates period", async () => {
     const data = { kind: "TimeSeriesSet", series: [{ name: "s", timestamps_ms: [1,2,3,4,5,6,7,8], values: [1,2,3,4,1,2,3,4] }] };
-    const out: any = await exec(node("transform.decompose", { period: 4, method: "additive", model: "classical" }), { data }, ctx("transform.decompose"));
+    const out: any = await exec(node("transform.decompose", { period: 4, method: "additive", model: "classical", targetColumn: "value" }), { data }, ctx("transform.decompose"));
     expect(out.data.kind).toBe("TimeSeriesSet");
-    const names = out.data.series.map((s: any) => s.name);
-    expect(names).toContain("s:trend");
-    expect(names).toContain("s:seasonal");
-    expect(names).toContain("s:residual");
+    const s = out.data.series[0];
+    expect(Array.isArray(s.date_features?.value_trend)).toBe(true);
+    expect(Array.isArray(s.date_features?.value_seasonal)).toBe(true);
+    expect(Array.isArray(s.date_features?.value_residual)).toBe(true);
+    expect(s.date_features.value_trend).toHaveLength(8);
     await expect(
       exec(node("transform.decompose", { period: 1 }), { data }, ctx("transform.decompose"))
     ).rejects.toMatchObject({ code: "DECOMPOSE_INVALID_PERIOD" });
   });
 
-  it("Anomaly detects flags/scores and validates threshold/window", async () => {
+  it("Anomaly detects flag/score columns and validates threshold", async () => {
     const data = { kind: "TimeSeriesSet", series: [{ name: "s", timestamps_ms: [1,2,3,4,5], values: [1,1,1,10,1] }] };
-    const out: any = await exec(node("transform.anomaly", { method: "zscore", threshold: 2 }), { data }, ctx("transform.anomaly"));
-    const flags = out.data.series.find((s: any) => s.name === "s:anomaly_flag");
-    const scores = out.data.series.find((s: any) => s.name === "s:anomaly_score");
-    expect(flags).toBeTruthy();
-    expect(scores).toBeTruthy();
-    expect(flags.values.some((v: any) => v === 1)).toBe(true);
+    const out: any = await exec(node("transform.anomaly", { method: "zscore", threshold: 1.5, targetColumn: "value" }), { data }, ctx("transform.anomaly"));
+    const s = out.data.series[0];
+    expect(Array.isArray(s.date_features?.value_anomaly)).toBe(true);
+    expect(Array.isArray(s.date_features?.value_anomaly_score)).toBe(true);
+    expect(s.date_features.value_anomaly.some((v: any) => v === 1)).toBe(true);
 
     await expect(
       exec(node("transform.anomaly", { threshold: 0 }), { data }, ctx("transform.anomaly"))

@@ -518,6 +518,67 @@ function extractBooleans(value: unknown): boolean[] {
   throw new Error("expected a Table payload of booleans");
 }
 
+function selectArrayColumn(value: unknown, column: string, rustTypeCompact: string): unknown {
+  if (!column || !value || typeof value !== "object") return value;
+  const rec = value as Record<string, unknown>;
+  // Table payload
+  if (Array.isArray(rec.columns)) {
+    const cols = rec.columns as { name?: string; values?: unknown[] }[];
+    const col = cols.find((c) => c.name === column);
+    if (col && Array.isArray(col.values)) {
+      // Coerce to the expected typed form
+      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(col.values.map((v) => BigInt(Math.trunc(numberValue(v)))));
+      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(col.values.map((v) => numberValue(v)));
+      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(col.values.map((v) => Math.trunc(numberValue(v))));
+      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return col.values.map((v) => Boolean(v));
+      return col.values;
+    }
+  }
+  if (Array.isArray(rec.rows)) {
+    const rows = rec.rows as Record<string, unknown>[];
+    const vals = rows.map((r) => r?.[column]);
+    if (vals.some((v) => v !== undefined)) {
+      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(vals.map((v) => BigInt(Math.trunc(numberValue(v)))));
+      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(vals.map((v) => numberValue(v)));
+      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(vals.map((v) => Math.trunc(numberValue(v))));
+      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return vals.map((v) => Boolean(v));
+      return vals;
+    }
+  }
+  // TimeSeriesSet / Dataset
+  if (Array.isArray(rec.series)) {
+    const entries = seriesEntries(value);
+    const isTime = column === "time" || column === "timestamp" || column === "timestamps_ms" || column === "timestamp_ms";
+    if (isTime) {
+      const ts = entries[0]?.timestamps_ms ?? [];
+      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(ts.map((t) => BigInt(t as any)));
+      // sometimes timestamps requested as f64
+      return Float64Array.from(ts.map((t) => Number(t)));
+    }
+    // named series / source column
+    const match = entries.find((e) => e.name === column || (e as any)?.metadata?.source_column === column);
+    const target = match ?? entries[0];
+    if (target) {
+      // if asking for a date_feature column
+      const df = (target as any).date_features;
+      if (df && Object.prototype.hasOwnProperty.call(df, column)) {
+        const arr = df[column] as unknown[];
+        if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(arr.map((v) => numberValue(v)));
+        if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(arr.map((v) => BigInt(Math.trunc(numberValue(v)))));
+        if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(arr.map((v) => Math.trunc(numberValue(v))));
+        if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return arr.map((v) => Boolean(v));
+        return arr;
+      }
+      // default: use values
+      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(finiteValues(target));
+      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from((target.timestamps_ms ?? []).map((t) => BigInt(t as any)));
+      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from((target.values ?? []).map((v) => Math.trunc(numberValue(v))));
+      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return (target.values ?? []).map((v) => Boolean(v));
+    }
+  }
+  return value;
+}
+
 function formatRawValue(value: unknown): unknown {
   if (value === null || value === undefined) {
     return value;
@@ -1222,137 +1283,168 @@ function curatedExecutor(
     }
     case "transform.decompose":
     case "decompose": {
-      const entries = seriesEntries(inputs.data);
+      const input = seriesEntries(inputs.data);
       const paramsRec = node.params as Record<string, unknown>;
+      const targetColumn = (paramsRec.targetColumn as string | null | undefined) ?? ((input[0] as any)?.metadata?.source_column ?? "value");
       const method = String(paramsRec.method ?? "additive");
+      const period = Math.trunc(Number(paramsRec.period));
       const model = String(paramsRec.model ?? "classical");
-      const periodRaw = paramsRec.period;
-      const period = Math.trunc(Number(periodRaw));
+      void model;
       if (!Number.isFinite(period) || period < 2) {
-        throw nodeError(NODE_ERROR.DECOMPOSE_INVALID_PERIOD, `Decomposition period must be an integer >= 2 (got ${String(periodRaw)})`);
+        throw nodeError(NODE_ERROR.DECOMPOSE_INVALID_PERIOD, `Decomposition period must be an integer >= 2 (got ${String(paramsRec.period)})`);
       }
       if (method !== "additive" && method !== "multiplicative") {
         throw nodeError(NODE_ERROR.DECOMPOSE_INVALID_PERIOD, `Unsupported decomposition method: ${method}`);
       }
-      const targetColumn = (paramsRec.targetColumn as string | null | undefined) ?? null;
-      const outSeries = entries.map((entry) => {
-        const values = asNumberArray((entry.values ?? []) as unknown[]);
-        const n = values.length;
-        // Classical decomposition (STL model falls back to classical here with same contract; model recorded).
+      const out = input.map((entry) => {
+        const e: any = { ...entry, timestamps_ms: [...entry.timestamps_ms], values: [...(entry.values as unknown[])] };
+        const colName = (e.metadata?.source_column as string) || "value";
+        const hasTarget = !!(e.date_features && Object.prototype.hasOwnProperty.call(e.date_features, targetColumn));
+        if (targetColumn && colName !== targetColumn && !hasTarget) return e;
+        const arr = (colName === targetColumn) ? (e.values ?? []) : (e.date_features?.[targetColumn] ?? []);
+        const vals = (arr as unknown[]).map((v) => (v === null || v === undefined ? null : Number(v)));
+        const n = vals.length;
+        if (period > Math.floor(n / 2)) {
+          throw nodeError(NODE_ERROR.DECOMPOSE_INVALID_PERIOD, `period too large for series length (period=${period}, n=${n})`);
+        }
         const trend: Array<number | null> = new Array(n).fill(null);
+        const seasonal: Array<number | null> = new Array(n).fill(null);
+        const residual: Array<number | null> = new Array(n).fill(null);
         const half = Math.floor(period / 2);
         for (let i = 0; i < n; i++) {
-          const start = i - half;
-          const end = start + period;
-          if (start < 0 || end > n) continue;
-          const window = values.slice(start, end).filter((v) => Number.isFinite(v));
-          if (window.length === period) {
-            trend[i] = window.reduce((a,b)=>a+b,0)/period;
+          let sum = 0, cnt = 0;
+          for (let j = i - half; j <= i + half; j++) {
+            if (j < 0 || j >= n) continue;
+            const v = vals[j];
+            if (v === null || !Number.isFinite(v)) continue;
+            sum += v; cnt++;
+          }
+          if (cnt > 0) trend[i] = sum / cnt;
+        }
+        const seasonAvg = new Array(period).fill(0);
+        const seasonCount = new Array(period).fill(0);
+        for (let i = 0; i < n; i++) {
+          if (trend[i] === null) continue;
+          const idx = i % period;
+          const v = vals[i];
+          if (v === null || !Number.isFinite(v)) continue;
+          const t = trend[i] as number;
+          const detrended = method === "multiplicative" ? (t !== 0 ? (v as number) / t : null) : ((v as number) - t);
+          if (detrended === null || !Number.isFinite(detrended)) continue;
+          seasonAvg[idx] += detrended;
+          seasonCount[idx]++;
+        }
+        for (let k = 0; k < period; k++) {
+          if (seasonCount[k] > 0) seasonAvg[k] /= seasonCount[k];
+        }
+        if (method === "additive") {
+          const m = seasonAvg.reduce((a, b) => a + b, 0) / period;
+          for (let k = 0; k < period; k++) seasonAvg[k] -= m;
+        } else {
+          const m = seasonAvg.reduce((a, b) => a + b, 0) / period;
+          if (m !== 0) for (let k = 0; k < period; k++) seasonAvg[k] /= m;
+        }
+        for (let i = 0; i < n; i++) {
+          seasonal[i] = seasonAvg[i % period];
+          const t = trend[i];
+          const se = seasonal[i];
+          const v = vals[i];
+          if (t === null || se === null || v === null || !Number.isFinite(v)) { residual[i] = null; continue; }
+          if (method === "multiplicative") {
+            residual[i] = (t * se !== 0) ? (v as number) / (t * se) : null;
+          } else {
+            residual[i] = (v as number) - t - se;
           }
         }
-        // seasonal indices
-        const seasonal: Array<number | null> = new Array(n).fill(null);
-        const buckets: number[][] = Array.from({ length: period }, () => []);
-        for (let i = 0; i < n; i++) {
-          const t = trend[i];
-          const v = values[i];
-          if (t === null || !Number.isFinite(v)) continue;
-          const detrended = method === "multiplicative" ? (t === 0 ? Number.NaN : v / t) : (v - t);
-          if (Number.isFinite(detrended)) buckets[i % period].push(detrended);
-        }
-        const seasonalAvg = buckets.map((b) => b.length ? b.reduce((a,x)=>a+x,0)/b.length : (method === "multiplicative" ? 1 : 0));
-        // normalize
-        if (method === "additive") {
-          const mean = seasonalAvg.reduce((a,b)=>a+b,0)/period;
-          for (let i = 0; i < period; i++) seasonalAvg[i] -= mean;
-        } else {
-          const mean = seasonalAvg.reduce((a,b)=>a+b,0)/period;
-          for (let i = 0; i < period; i++) seasonalAvg[i] = mean === 0 ? 1 : seasonalAvg[i] / mean;
-        }
-        for (let i = 0; i < n; i++) seasonal[i] = seasonalAvg[i % period];
-        const residual: Array<number | null> = new Array(n).fill(null);
-        for (let i = 0; i < n; i++) {
-          const v = values[i];
-          const t = trend[i];
-          const s = seasonal[i];
-          if (!Number.isFinite(v) || t === null || s === null) { residual[i] = null; continue; }
-          residual[i] = method === "multiplicative" ? (t === 0 || s === 0 ? null : v / (t * s)) : (v - t - s);
-        }
-        // Return as wide-ish table-like series by encoding components into rows via series naming.
-        // But the port is TimeSeriesSet. We'll emit a single series with component arrays stored as JSON-friendly
-        // structure by splitting into multiple series (one per component) sharing timestamps.
-        return { base: entry, trend, seasonal, residual, values };
+        const dateFeatures = { ...(e.date_features ?? {}) } as Record<string, unknown>;
+        const toJson = (v: number | null) => (v === null || v === undefined ? null : (Number.isNaN(v) ? "NaN" : v));
+        dateFeatures[`${targetColumn}_trend`] = trend.map(toJson);
+        dateFeatures[`${targetColumn}_seasonal`] = seasonal.map(toJson);
+        dateFeatures[`${targetColumn}_residual`] = residual.map(toJson);
+        e.date_features = dateFeatures;
+        return e;
       });
-      // Emit as multiple series: original + trend + seasonal + residual for each input series.
-      const out: SeriesEntry[] = [];
-      for (const item of outSeries) {
-        const name = item.base.name ?? "series";
-        const ts = item.base.timestamps_ms;
-        out.push({ name: `${name}:value`, timestamps_ms: ts, values: item.values.map((v) => Number.isFinite(v) ? v : null) });
-        out.push({ name: `${name}:trend`, timestamps_ms: ts, values: item.trend });
-        out.push({ name: `${name}:seasonal`, timestamps_ms: ts, values: item.seasonal });
-        out.push({ name: `${name}:residual`, timestamps_ms: ts, values: item.residual });
-      }
-      return { data: { kind: "TimeSeriesSet", series: out, meta: { decomposition: { method, model, period, targetColumn } } } };
+      return { data: { kind: "TimeSeriesSet", series: out } };
     }
     case "transform.anomaly":
     case "anomaly":
     case "anomaly.detect": {
-      const entries = seriesEntries(inputs.data);
+      const input = seriesEntries(inputs.data);
       const paramsRec = node.params as Record<string, unknown>;
+      const targetColumn = (paramsRec.targetColumn as string | null | undefined) ?? ((input[0] as any)?.metadata?.source_column ?? "value");
       const method = String(paramsRec.method ?? "zscore");
       const threshold = Number(paramsRec.threshold ?? 3);
       if (!Number.isFinite(threshold) || threshold <= 0) {
         throw nodeError(NODE_ERROR.ANOMALY_THRESHOLD_INVALID, `Anomaly threshold must be a positive number (got ${String(paramsRec.threshold)})`);
       }
       const windowRaw = paramsRec.window;
-      const window = windowRaw === null || windowRaw === undefined ? null : Math.trunc(Number(windowRaw));
-      if (method === "rolling" && (window === null || !Number.isFinite(window) || window < 2)) {
-        throw nodeError(NODE_ERROR.ANOMALY_THRESHOLD_INVALID, "Rolling anomaly detection requires window >= 2");
+      const window = windowRaw === null || windowRaw === undefined ? null : Number(windowRaw);
+      if (method !== "zscore" && method !== "iqr" && method !== "rolling") {
+        throw nodeError(NODE_ERROR.ANOMALY_THRESHOLD_INVALID, `Unsupported anomaly method: ${method}`);
       }
-      const out: SeriesEntry[] = [];
-      for (const entry of entries) {
-        const name = entry.name ?? "series";
-        const values = asNumberArray((entry.values ?? []) as unknown[]);
-        const ts = entry.timestamps_ms;
-        const scores: Array<number | null> = new Array(values.length).fill(null);
-        const flags: Array<number | null> = new Array(values.length).fill(null);
-        const finite = values.filter((v) => Number.isFinite(v));
-        const mean = finite.length ? finite.reduce((a,b)=>a+b,0)/finite.length : 0;
-        const std = finite.length ? Math.sqrt(finite.reduce((a,b)=>a+(b-mean)**2,0)/finite.length) : 0;
-        const sorted = [...finite].sort((a,b)=>a-b);
-        const q1 = quantile(sorted, 0.25);
-        const q3 = quantile(sorted, 0.75);
-        const iqr = q3 - q1;
-        for (let i = 0; i < values.length; i++) {
-          const v = values[i];
-          if (!Number.isFinite(v)) { scores[i] = null; flags[i] = null; continue; }
-          let score = 0;
-          if (method === "zscore") {
-            score = std === 0 ? 0 : Math.abs((v - mean) / std);
-          } else if (method === "iqr") {
-            if (iqr === 0) score = 0;
-            else if (v < q1) score = (q1 - v) / iqr;
-            else if (v > q3) score = (v - q3) / iqr;
-            else score = 0;
-          } else if (method === "rolling") {
-            const w = window as number;
-            const start = Math.max(0, i - w + 1);
-            const win = values.slice(start, i + 1).filter((x) => Number.isFinite(x));
-            const m = win.length ? win.reduce((a,b)=>a+b,0)/win.length : v;
-            const s = win.length ? Math.sqrt(win.reduce((a,b)=>a+(b-m)**2,0)/win.length) : 0;
-            score = s === 0 ? 0 : Math.abs((v - m) / s);
-          } else {
-            throw nodeError(NODE_ERROR.ANOMALY_THRESHOLD_INVALID, `Unsupported anomaly method: ${method}`);
+      const out = input.map((entry) => {
+        const e: any = { ...entry, timestamps_ms: [...entry.timestamps_ms], values: [...(entry.values as unknown[])] };
+        const colName = (e.metadata?.source_column as string) || "value";
+        const arr = (colName === targetColumn) ? (e.values ?? []) : (e.date_features?.[targetColumn] ?? (e.values ?? []));
+        const vals = (arr as unknown[]).map((v) => (v === null || v === undefined ? null : Number(v)));
+        const n = vals.length;
+        const score: Array<number | null> = new Array(n).fill(null);
+        const flag: Array<boolean> = new Array(n).fill(false);
+        if (method === "zscore") {
+          const nums = vals.filter((v): v is number => v !== null && Number.isFinite(v));
+          const mean = nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : 0;
+          const std = nums.length ? Math.sqrt(nums.reduce((a, b) => a + (b - mean) ** 2, 0) / nums.length) : 0;
+          for (let i = 0; i < n; i++) {
+            const v = vals[i];
+            if (v === null || !Number.isFinite(v)) { score[i] = null; flag[i] = false; continue; }
+            const z = std === 0 ? 0 : ((v as number) - mean) / std;
+            score[i] = z;
+            flag[i] = Math.abs(z) > threshold;
           }
-          scores[i] = score;
-          flags[i] = score >= threshold ? 1 : 0;
+        } else if (method === "iqr") {
+          const nums = vals.filter((v): v is number => v !== null && Number.isFinite(v)).slice().sort((a, b) => a - b);
+          const q = (p: number) => {
+            if (!nums.length) return 0;
+            const idx = (nums.length - 1) * p;
+            const lo = Math.floor(idx); const hi = Math.ceil(idx);
+            return nums[lo] + (nums[hi] - nums[lo]) * (idx - lo);
+          };
+          const q1 = q(0.25), q3 = q(0.75), iqr = q3 - q1;
+          const lower = q1 - threshold * iqr;
+          const upper = q3 + threshold * iqr;
+          for (let i = 0; i < n; i++) {
+            const v = vals[i];
+            if (v === null || !Number.isFinite(v)) { score[i] = null; flag[i] = false; continue; }
+            score[i] = (v as number) < lower ? (lower - (v as number)) : ((v as number) > upper ? ((v as number) - upper) : 0);
+            flag[i] = (v as number) < lower || (v as number) > upper;
+          }
+        } else {
+          // rolling
+          const w = (window !== null && Number.isFinite(window) && window > 0) ? Math.trunc(window) : 5;
+          for (let i = 0; i < n; i++) {
+            const start = Math.max(0, i - w + 1);
+            const windowVals: number[] = [];
+            for (let j = start; j <= i; j++) {
+              const v = vals[j];
+              if (v !== null && Number.isFinite(v)) windowVals.push(v as number);
+            }
+            const mean = windowVals.length ? windowVals.reduce((a, b) => a + b, 0) / windowVals.length : 0;
+            const std = windowVals.length ? Math.sqrt(windowVals.reduce((a, b) => a + (b - mean) ** 2, 0) / windowVals.length) : 0;
+            const v = vals[i];
+            if (v === null || !Number.isFinite(v)) { score[i] = null; flag[i] = false; continue; }
+            const z = std === 0 ? 0 : ((v as number) - mean) / std;
+            score[i] = z;
+            flag[i] = Math.abs(z) > threshold;
+          }
         }
-        out.push({ name: `${name}:value`, timestamps_ms: ts, values: values.map((v)=>Number.isFinite(v)?v:null) });
-        out.push({ name: `${name}:anomaly_score`, timestamps_ms: ts, values: scores });
-        out.push({ name: `${name}:anomaly_flag`, timestamps_ms: ts, values: flags });
-      }
-      return { data: { kind: "TimeSeriesSet", series: out, meta: { anomaly: { method, threshold, window } } } };
+        const dateFeatures = { ...(e.date_features ?? {}) } as Record<string, unknown>;
+        const toJson = (v: number | null) => (v === null || v === undefined ? null : (Number.isNaN(v) ? "NaN" : v));
+        dateFeatures[`${targetColumn}_anomaly`] = flag.map((b) => (b ? 1 : 0));
+        dateFeatures[`${targetColumn}_anomaly_score`] = score.map(toJson);
+        e.date_features = dateFeatures;
+        return e;
+      });
+      return { data: { kind: "TimeSeriesSet", series: out } };
     }
     case "output.chart":
     case "chart": {
@@ -1405,7 +1497,7 @@ function curatedExecutor(
         rows = Object.entries(values as Record<string, unknown>).map(([k, v]) => ({ name: k, value: v }));
         if (!yColumns.length) {
           // bar chart of metric values
-          return { chart: { kind: "Chart", chartType, xColumn: "name", yColumns: ["value"], rows, yScale, legend, sourceKind: rec.kind ?? "Metrics" } };
+          return { chart: { kind: "Chart", chartType, xColumn: "name", yColumns: ["value"], lowerColumn, upperColumn, rows, yScale, legend, sourceKind: (rec as any).kind ?? "Metrics", data } };
         }
       } else if (rec && Array.isArray(rec.mean)) {
         // Forecast-like
@@ -1452,6 +1544,7 @@ function curatedExecutor(
           yScale,
           legend,
           rows,
+          data,
         },
       };
     }
@@ -1469,7 +1562,7 @@ function curatedExecutor(
       let mime: string;
       if (format === "json") {
         const payload = includeMetadata ? data : (data && typeof data === "object" && "rows" in (data as any) ? (data as any).rows : data);
-        content = JSON.stringify(payload ?? null, null, 2);
+        content = JSON.stringify(jsonSafe(payload ?? null), null, 2);
         mime = "application/json";
       } else {
         // CSV/TSV from table/series-like payloads
@@ -1568,15 +1661,19 @@ export function createLocalExecutor(options: LocalExecutorOptions): NodeExecutor
     const args = raw.params.map((spec) => {
       const compact = spec.rustType.replace(/\s+/g, "");
       const isArray =
-        compact === "&[i64]" || compact === "Vec<i64>" || compact === "&[f64]" || compact === "Vec<f64>" ||
-        compact === "&[u32]" || compact === "Vec<u32>" || compact === "&[bool]" || compact === "Vec<bool>";
+        compact === "&[i64]" || compact === "Vec<i64]" || compact === "&[f64]" || compact === "Vec<f64]" ||
+        compact === "&[u32]" || compact === "Vec<u32]" || compact === "&[bool]" || compact === "Vec<bool]";
       // Scalars map to node params; array args map to wired inputs (column/data source).
+      const columnSelector = isArray ? ((node.params as Record<string, unknown>)[`${spec.name}Column`] as string | undefined) : undefined;
       const rawValue = isArray
         ? (inputs[spec.name] !== undefined ? inputs[spec.name] : (node.params as Record<string, unknown>)[spec.name])
         : ((node.params as Record<string, unknown>)[spec.name] !== undefined
             ? (node.params as Record<string, unknown>)[spec.name]
             : inputs[spec.name]);
-      return rawArgument(spec.rustType, rawValue, spec.name, spec.optional);
+      const selected = (isArray && columnSelector && rawValue && typeof rawValue === "object" && !Array.isArray(rawValue) && !(rawValue instanceof Float64Array) && !(rawValue instanceof BigInt64Array) && !(rawValue instanceof Uint32Array) && !(rawValue instanceof Int32Array))
+        ? selectArrayColumn(rawValue, columnSelector, compact)
+        : rawValue;
+      return rawArgument(spec.rustType, selected, spec.name, spec.optional);
     });
     const result = fn.apply(wasm, args);
     const outputType = manifest.outputs[0]?.type ?? "JSON";

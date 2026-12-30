@@ -5609,6 +5609,18 @@ function chartNode(context) {
     available = input.columns.map((c) => String(c?.name ?? ''));
     const len = input.columns.reduce((m,c)=>Math.max(m,(c.values||[]).length),0);
     for (let i=0;i<len;i++){ const row={}; for(const c of input.columns){ row[c.name]=c.values?.[i]; } rows.push(row); }
+  } else if (input && input.kind === 'Metrics' && input.values && typeof input.values === 'object') {
+    available = Object.keys(input.values);
+    rows = Object.entries(input.values).map(([k,v]) => ({ name: k, value: v }));
+    if (!yColumns.length) {
+      const spec = { kind: 'Chart', chartType, xColumn: 'name', yColumns: ['value'], rows, yScale, legend, sourceKind: input.kind, data: input };
+      return { chart: spec };
+    }
+  } else if (input && Array.isArray(input.mean)) {
+    const mean = input.mean;
+    const ts = Array.isArray(input.timestamps) ? input.timestamps : mean.map((_,i)=>i);
+    available = ['time','mean','fitted','actual','lower','upper'];
+    rows = mean.map((v,i) => ({ time: ts[i], mean: v, fitted: Array.isArray(input.fitted) ? input.fitted[i] : null, actual: Array.isArray(input.actual) ? input.actual[i] : null }));
   } else if (input && typeof input === 'object') {
     available = Object.keys(input);
     rows = [input];
@@ -5654,9 +5666,19 @@ function downloadNode(context) {
 
   let content;
   let mime;
+  const jsonSafe = (value) => JSON.parse(JSON.stringify(value, (_k, v) => {
+    if (typeof v === 'bigint') {
+      const n = Number(v);
+      return Number.isSafeInteger(n) ? n : v.toString();
+    }
+    if (v instanceof BigInt64Array) return Array.from(v, (x) => { const n = Number(x); return Number.isSafeInteger(n) ? n : x.toString(); });
+    if (v instanceof Float64Array || v instanceof Uint32Array || v instanceof Int32Array) return Array.from(v);
+    if (typeof v === 'number' && !Number.isFinite(v)) return null;
+    return v;
+  }));
   if (format === 'json') {
     const payload = includeMetadata ? data : (data && typeof data === 'object' && Array.isArray(data.rows) ? data.rows : data);
-    content = JSON.stringify(payload ?? null, null, 2);
+    content = JSON.stringify(jsonSafe(payload ?? null), null, 2);
     mime = 'application/json';
   } else {
     const delim = format === 'tsv' ? '\t' : ',';
