@@ -4606,12 +4606,7 @@ function predictNode(context) {
   // resolve exogColumns
   let exogColumns = params.exogColumns;
   if (exogColumns === 'auto' || exogColumns === undefined || exogColumns === null) {
-    const exogRoleCols = distinctCols.filter((col) => col !== targetColumn && seriesList.some((s) => s?.metadata?.source_column === col && s?.metadata?.labels?.splitRole === 'exog'));
-    if (exogRoleCols.length > 0) {
-      exogColumns = exogRoleCols;
-    } else {
-      exogColumns = distinctCols.filter((col) => col !== targetColumn && col !== params.timeColumn);
-    }
+    exogColumns = distinctCols.filter((col) => col !== targetColumn && seriesList.some((s) => s?.metadata?.source_column === col && s?.metadata?.labels?.splitRole === 'exog'));
   }
   if (!Array.isArray(exogColumns)) exogColumns = [];
   // validate
@@ -4965,6 +4960,10 @@ function predictNode(context) {
       const forecastValues = finalRes.forecasts || [];
       const lower = finalRes.lower || null;
       const upper = finalRes.upper || null;
+
+      if (!Array.isArray(lower) || !Array.isArray(upper)) {
+        warnings.push({ code: 'NULL_INTERVAL_BOUNDS', message: 'forecast interval bounds are null for this model' });
+      }
 
       // constant forecast diagnostics
       if (forecastValues.length > 0 && forecastValues.every((v) => v === forecastValues[0])) {
