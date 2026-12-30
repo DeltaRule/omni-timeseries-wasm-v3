@@ -3129,6 +3129,9 @@ function groupByKeyNode(context) {
     throw nodeFailCode(context, ERROR_INPUT_PARSE, 'selectedKeys must be "all" or an array of strings', { selectedKeys });
   }
 
+  if (exposeKeys.length > maxDynamicOutputs) {
+    throw nodeFailCode(context, ERROR_TOO_MANY_SERIES, `selectedKeys would produce ${exposeKeys.length} outputs (max ${maxDynamicOutputs})`, { count: exposeKeys.length, maxDynamicOutputs });
+  }
   const outputs = Object.create(null);
   outputs.partitioned = cloneSeriesSetForOutput(input, partitionedSeries);
   for (const key of exposeKeys) {
