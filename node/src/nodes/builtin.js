@@ -9,6 +9,7 @@ import {
   emptyDatasetMetadata,
   normalizeDatasetPayload,
   seriesKeyOf,
+  labelsOfSeriesKey,
   tableToJsonRows,
 } from '../dataset.js';
 import { ERROR_CODES, WorkflowError } from '../errors.js';
@@ -949,8 +950,30 @@ function tableToSeriesSet(table, context, options = {}) {
   return { kind: 'TimeSeriesSet', series };
 }
 
+function forecastToSeriesSet(value) {
+  const series = (value?.series || []).map((fs) => {
+    const labels = (typeof fs.key === 'string') ? labelsOfSeriesKey(fs.key) : {};
+    const keyPairs = Object.entries(labels).sort(([a],[b]) => (a < b ? -1 : a > b ? 1 : 0));
+    const sourceColumn = (keyPairs.find(([k]) => k === 'series')?.[1]) || (typeof fs.key === 'string' ? fs.key : 'value');
+    return {
+      metadata: {
+        key: keyPairs.length ? keyPairs : [['series', String(fs.key ?? '0')]],
+        unit: null,
+        timezone: null,
+        frequency: null,
+        source_column: sourceColumn,
+        labels: {},
+      },
+      timestamps_ms: (fs.timestamps_ms || []).slice(),
+      values: (fs.values || []).slice(),
+    };
+  });
+  return { kind: 'TimeSeriesSet', series };
+}
+
 function ensureSeriesSet(value, context) {
   if (!value) throw nodeFailed(context, 'missing input data');
+  if (value.kind === 'Forecast' && Array.isArray(value.series)) return forecastToSeriesSet(value);
   if ((value.kind === 'TimeSeriesSet' || value.kind === 'Dataset') && Array.isArray(value.series)) return value;
   if (value.kind === 'Table') return tableToSeriesSet(value, context);
   // maybe a raw table-like object
@@ -4615,7 +4638,8 @@ function predictNode(context) {
   for (const entry of targetEntries) {
     const targetKey = seriesKeyOf(entry);
     try {
-      const allTs = (entry.timestamps_ms || []).map(toNumberTimestamp);
+      const allTsRaw = (entry.timestamps_ms || []).slice();
+      const allTsNum = allTsRaw.map(timestampNumber);
       const allValsRaw = (entry.values || []).map(sampleNumber);
       let lastFinite = -1;
       for (let i = allValsRaw.length - 1; i >= 0; i--) {
@@ -4625,9 +4649,20 @@ function predictNode(context) {
       if (lastFinite < 0) throw nodeFailCode(context, ERROR_INSUFFICIENT_HISTORY, 'no finite target observations', {});
       const nAll = allValsRaw.length;
       const observedCount = lastFinite + 1;
-      const observedTs = allTs.slice(0, observedCount);
-      const observedVals = allValsRaw.slice(0, observedCount).map((v) => Number(v));
+      const observedTsRaw = allTsRaw.slice(0, observedCount);
+      const observedTs = allTsNum.slice(0, observedCount);
+      const observedVals = [];
+      for (let i = 0; i < observedCount; i++) {
+        const v = allValsRaw[i];
+        if (v === null || !Number.isFinite(v)) {
+          throw nodeFailCode(context, ERROR_INSUFFICIENT_HISTORY, 'missing target in observed history at index ' + i, { index: i });
+        }
+        observedVals.push(Number(v));
+      }
       if (observedVals.length < 2) throw nodeFailCode(context, ERROR_INSUFFICIENT_HISTORY, 'insufficient history', { n: observedVals.length });
+      if (allTsRaw.length !== allValsRaw.length) {
+        throw nodeFailCode(context, ERROR_FUTURE_ROWS_INVALID, 'timestamps and values length mismatch', {});
+      }
 
       // exog arrays aligned to this series
       const exogColArrays = {};
@@ -4643,32 +4678,70 @@ function predictNode(context) {
         exogColArrays[col] = arr;
       }
 
-      // future count
+      // Validate horizonMode
+      if (!['auto', 'config', 'futureRows'].includes(horizonMode)) {
+        throw nodeFailCode(context, ERROR_PARAMS_INVALID, 'invalid horizonMode ' + horizonMode, { param: 'horizonMode' });
+      }
+
       const futureRowsExist = nAll > observedCount;
+      const availableFutureCount = futureRowsExist ? (nAll - observedCount) : 0;
+
       let futureCount = 0;
-      if (futureRowsExist) futureCount = nAll - observedCount;
-      if (futureCount === 0) {
+      if (horizonMode === 'futureRows') {
+        if (!futureRowsExist) {
+          throw nodeFailCode(context, ERROR_FUTURE_ROWS_INVALID, 'no future rows detected', {});
+        }
+        futureCount = availableFutureCount;
+      } else if (horizonMode === 'config') {
         let h = horizonParam;
         if (h != null) h = Number(h);
         if (h == null || !Number.isFinite(h) || h < 1) {
-          if (horizonMode === 'auto') {
-            throw nodeFailCode(context, ERROR_PARAMS_INVALID, 'horizon is required when no future rows are detected', { param: 'horizon' });
-          }
           throw nodeFailCode(context, ERROR_PARAMS_INVALID, 'horizon must be >= 1', { param: 'horizon' });
         }
         futureCount = Math.round(h);
+      } else {
+        // auto
+        if (futureRowsExist) {
+          futureCount = availableFutureCount;
+        } else {
+          let h = horizonParam;
+          if (h != null) h = Number(h);
+          if (h == null || !Number.isFinite(h) || h < 1) {
+            throw nodeFailCode(context, ERROR_PARAMS_INVALID, 'horizon is required when no future rows are detected', { param: 'horizon' });
+          }
+          futureCount = Math.round(h);
+        }
       }
-      if (futureRowsExist) futureCount = nAll - observedCount;
+      if (futureCount < 1) {
+        throw nodeFailCode(context, ERROR_PARAMS_INVALID, 'horizon must be >= 1', { param: 'horizon' });
+      }
       const horizonFinal = futureCount;
 
-      // future timestamps
-      let futureTs;
-      if (futureRowsExist) {
-        futureTs = allTs.slice(observedCount, observedCount + futureCount);
-      } else {
-        const step = inferStepMs(observedTs);
-        const last = Number(observedTs[observedTs.length - 1]);
-        futureTs = Array.from({ length: futureCount }, (_, i) => last + step * (i + 1));
+      // future timestamps (preserve bigint when input timestamps are bigint)
+      const originalIsBigInt = observedTsRaw.length > 0 && typeof observedTsRaw[0] === 'bigint';
+      const step = inferStepMs(observedTs);
+      const stepBigInt = BigInt(Math.trunc(step));
+      const futureTs = [];
+      let lastNum = observedTs.length ? Number(observedTs[observedTs.length - 1]) : 0;
+      let lastBigInt = observedTsRaw.length ? observedTsRaw[observedTsRaw.length - 1] : 0n;
+      if (typeof lastBigInt !== 'bigint') lastBigInt = BigInt(Math.trunc(lastNum));
+      for (let i = 0; i < futureCount; i++) {
+        const idx = observedCount + i;
+        if (futureRowsExist && idx < nAll) {
+          futureTs.push(allTsRaw[idx]);
+          lastNum = timestampNumber(allTsRaw[idx]);
+          if (typeof allTsRaw[idx] === 'bigint') lastBigInt = allTsRaw[idx];
+          else lastBigInt = BigInt(Math.trunc(lastNum));
+        } else {
+          if (originalIsBigInt) {
+            lastBigInt = lastBigInt + stepBigInt;
+            futureTs.push(lastBigInt);
+            lastNum = Number(lastBigInt);
+          } else {
+            lastNum = lastNum + step;
+            futureTs.push(lastNum);
+          }
+        }
       }
 
       // observed exog matrix (row-major) + finite check
@@ -4687,21 +4760,19 @@ function predictNode(context) {
       // future exog matrix
       const futureFlat = [];
       if (exogColumns.length > 0) {
-        if (futureRowsExist) {
-          for (let h = 0; h < futureCount; h++) {
+        for (let i = 0; i < futureCount; i++) {
+          const idx = observedCount + i;
+          if (futureRowsExist && idx < nAll) {
             for (const col of exogColumns) {
               const arr = exogColArrays[col];
-              const v = sampleNumber((arr || [])[observedCount + h]);
+              const v = sampleNumber((arr || [])[idx]);
               if (v === null || !Number.isFinite(v)) {
-                throw nodeFailCode(context, ERROR_MISSING_FUTURE_EXOG, `missing future exog value for ${col}`, { column: col, index: observedCount + h });
+                throw nodeFailCode(context, ERROR_MISSING_FUTURE_EXOG, 'missing future exog value for ' + col, { column: col, index: idx });
               }
               futureFlat.push(Number(v));
             }
-          }
-        } else {
-          // no future rows; if exog needed, error
-          if (exogColumns.length > 0) {
-            throw nodeFailCode(context, ERROR_MISSING_FUTURE_EXOG, 'future rows with exogenous values are required for exogenous forecasting', {});
+          } else {
+            throw nodeFailCode(context, ERROR_MISSING_FUTURE_EXOG, 'future rows with exogenous values are required for exogenous forecasting', { index: idx });
           }
         }
       }
@@ -4799,7 +4870,7 @@ function predictNode(context) {
             const res = runForecast(trainTs, trainVals, trainExog, testExog, hTest, trainEndog, nEndo, targetIndex);
             const pred = res.forecasts || [];
             const actual = observedVals.slice(observedVals.length - hTest);
-            holdoutTestTs = observedTs.slice(observedVals.length - hTest);
+            holdoutTestTs = observedTsRaw.slice(observedVals.length - hTest);
             holdoutMetrics = computeMetrics(actual, pred);
             holdoutMetrics.aic = (res.aic == null ? null : res.aic);
             holdoutMetrics.bic = (res.bic == null ? null : res.bic);

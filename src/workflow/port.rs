@@ -8,6 +8,7 @@
 //! value already *is* a valid value of the target type:
 //!
 //! * `Table` accepts `TimeSeriesSet`, `Dataset` and `Forecast` (each is
+//!   a widening); `TimeSeriesSet` also accepts `Forecast`.
 //!   a tabular value with a time axis);
 //! * `Json` accepts `Metrics` (a metrics record is a JSON document).
 //!
@@ -93,6 +94,7 @@ impl PortType {
         }
         match self {
             Self::Table => matches!(output, Self::TimeSeriesSet | Self::Dataset | Self::Forecast),
+            Self::TimeSeriesSet => matches!(output, Self::Forecast),
             Self::Json => matches!(output, Self::Metrics),
             _ => false,
         }
@@ -142,6 +144,7 @@ mod tests {
                             output,
                             PortType::TimeSeriesSet | PortType::Dataset | PortType::Forecast
                         ))
+                    || (input == PortType::TimeSeriesSet && output == PortType::Forecast)
                     || (input == PortType::Json && output == PortType::Metrics);
                 assert_eq!(
                     input.accepts(output),

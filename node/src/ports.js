@@ -3,8 +3,8 @@
 // There is no `Any` type and no implicit numeric/string coercion. The
 // only non-identity edges are representational widenings where the
 // source value already is a valid value of the target type:
-// Table accepts TimeSeriesSet, Dataset and Forecast; JSON accepts
-// Metrics. Error is exact-match only.
+// Table accepts TimeSeriesSet, Dataset and Forecast; TimeSeriesSet accepts
+// Forecast; JSON accepts Metrics. Error is exact-match only.
 
 export const PORT_TYPES = Object.freeze([
   'Table',
@@ -29,6 +29,9 @@ export function portTypeAccepts(input, output) {
   if (input === output) return true;
   if (input === 'Table') {
     return output === 'TimeSeriesSet' || output === 'Dataset' || output === 'Forecast';
+  }
+  if (input === 'TimeSeriesSet') {
+    return output === 'Forecast';
   }
   if (input === 'JSON') return output === 'Metrics';
   return false;
