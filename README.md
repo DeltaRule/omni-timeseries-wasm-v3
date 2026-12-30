@@ -621,7 +621,7 @@ ls -lh pkg/*.wasm && sha256sum pkg/*.wasm
 ```
 
 `time_series_wasm_v3_bg.wasm` is **897,526 bytes** (SHA-256
-`a7b99aed8e8ac749ad7a5bbc205d656bed3e7eaf1e7f1ac458ea709b46156e6e`; the
+`6a2e0f73efdff04b247f84606e70a2ef55cfd5710c387837d34031509d8c8c72`; the
 wasm binary is identical for the `web` and `nodejs` targets). The
 `crate_version`-only scaffold was 13,747 bytes, the placeholder-only
 surface was 53,703 bytes, and the data-contract surface was 65,761
