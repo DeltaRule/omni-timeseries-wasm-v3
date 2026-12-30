@@ -29,13 +29,198 @@ export function findNode(graph: WorkflowGraph, nodeId: string) {
   return graph.nodes.find((node) => node.id === nodeId);
 }
 
+function normalizeSelectedKeyForMatch(key: unknown): string | null {
+  if (typeof key !== "string") return null;
+  return key;
+}
+
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function encodeDynamicSuffix(value: string): string {
+  // encodeURIComponent leaves !'()*~ unescaped, but port names only allow [A-Za-z0-9_.:%-] plus ':' / '%'.
+  // It also throws on lone surrogates; reject them explicitly (invalid port segment).
+  if (hasLoneSurrogate(value)) return "__invalid_lone_surrogate__";
+  return encodeURIComponent(value).replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function isValidEncodedPortSegment(segment: string): boolean {
+  if (segment.length === 0) return false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (ch === "%") {
+      if (i + 2 >= segment.length) return false;
+      const a = segment[i + 1];
+      const b = segment[i + 2];
+      if (!/[0-9A-Fa-f]/.test(a) || !/[0-9A-Fa-f]/.test(b)) return false;
+      i += 2;
+      continue;
+    }
+    if (!/[A-Za-z0-9_.-]/.test(ch)) return false;
+  }
+  try {
+    const decoded = decodeURIComponent(segment);
+    if (hasLoneSurrogate(decoded)) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function percentEncodeLabelPart(text: string): string {
+  let out = "";
+  const bytes = new TextEncoder().encode(String(text));
+  for (const byte of bytes) {
+    const ch = String.fromCharCode(byte);
+    if (/[A-Za-z0-9_.~-]/.test(ch)) out += ch;
+    else out += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  return out;
+}
+
+function canonicalSeriesKeyFromLabels(labels: Record<string, string>): string {
+  return Object.entries(labels)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${percentEncodeLabelPart(k)}=${percentEncodeLabelPart(v)}`)
+    .join("|");
+}
+
+function parseCanonicalSeriesKeyString(key: string): Record<string, string> | null {
+  // Accept "a=1|b=2" (canonical) form.
+  if (!key.includes("=")) return null;
+  const out: Record<string, string> = {};
+  for (const part of key.split("|")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) return null;
+    const rawK = part.slice(0, idx);
+    const rawV = part.slice(idx + 1);
+    try {
+      out[decodeURIComponent(rawK)] = decodeURIComponent(rawV);
+    } catch {
+      out[rawK] = rawV;
+    }
+  }
+  return out;
+}
+
+function canonicalizeSelectedGroupKey(
+  entry: string,
+  keyColumns: readonly string[],
+): string | null {
+  // Mirror runtime: canonical "k=v|..." accepted; raw value accepted only when unambiguous.
+  const parsed = parseCanonicalSeriesKeyString(entry);
+  if (parsed) return canonicalSeriesKeyFromLabels(parsed);
+  if (keyColumns.length === 1) {
+    return canonicalSeriesKeyFromLabels({ [keyColumns[0]]: entry });
+  }
+  return null;
+}
+
+function isDynamicPortAllowed(
+  manifest: NodeManifest,
+  direction: "input" | "output",
+  portName: string,
+  params: Record<string, unknown> | undefined,
+): PortSpec | undefined {
+  const specs = direction === "input" ? manifest.dynamicInputs : manifest.dynamicOutputs;
+  if (!specs || specs.length === 0) return undefined;
+  for (const spec of specs) {
+    if (!portName.startsWith(spec.prefix) || portName.length <= spec.prefix.length) continue;
+    const suffix = portName.slice(spec.prefix.length);
+
+    // Param-aware validation for known structural nodes.
+    if (manifest.name === "transform.split_columns" && spec.prefix === "out:col:") {
+      if (!isValidEncodedPortSegment(suffix)) return undefined;
+      const cols = Array.isArray(params?.valueColumns) ? (params?.valueColumns as unknown[]) : [];
+      // If no explicit selection is provided, we cannot prove the port from params alone; accept prefix.
+      if (cols.length === 0) {
+        return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
+      }
+      const ok = cols.some((c) => typeof c === "string" && encodeDynamicSuffix(c) === suffix);
+      if (!ok) return undefined;
+      return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
+    }
+
+    if (manifest.name === "transform.group_by_key" && spec.prefix === "out:series:") {
+      if (!isValidEncodedPortSegment(suffix)) return undefined;
+      const selected = params?.selectedKeys;
+      if (selected === "all" || selected === undefined) {
+        return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
+      }
+      if (Array.isArray(selected)) {
+        const keyColumns = Array.isArray(params?.keyColumns) && (params?.keyColumns as unknown[]).length > 0
+          ? (params?.keyColumns as unknown[]).filter((v): v is string => typeof v === "string")
+          : ["series_id"];
+        let hasUnresolvableRaw = false;
+        const ok = selected.some((k) => {
+          const s = normalizeSelectedKeyForMatch(k);
+          if (s === null) return false;
+          const canonical = canonicalizeSelectedGroupKey(s, keyColumns);
+          if (canonical !== null && encodeDynamicSuffix(canonical) === suffix) return true;
+          if (canonical === null && !s.includes("=") && keyColumns.length > 1) {
+            // Raw value for multi-key grouping can only be resolved at runtime against actual data.
+            hasUnresolvableRaw = true;
+            return false;
+          }
+          // Fallback: allow exact encoded form of the entry itself.
+          if (encodeDynamicSuffix(s) === suffix) return true;
+          return false;
+        });
+        if (!ok && hasUnresolvableRaw) {
+          // Cannot prove invalid from params alone.
+          return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
+        }
+        if (!ok) return undefined;
+        return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
+      }
+      return undefined;
+    }
+
+    if (manifest.name === "transform.temporal_split" && spec.prefix === "fold_") {
+      // fold_<i>_train or fold_<i>_test (only for kfold/rolling modes)
+      const mode = typeof params?.mode === "string" ? params.mode : "fraction";
+      if (mode !== "kfold" && mode !== "rolling") return undefined;
+      const m = /^(0|[1-9]\d*)_(train|test)$/.exec(suffix);
+      if (!m) return undefined;
+      const idx = Number(m[1]);
+      const foldsRaw = params?.folds;
+      const folds = typeof foldsRaw === "number" && Number.isInteger(foldsRaw) ? foldsRaw : 5;
+      if (!Number.isFinite(folds) || folds <= 0 || folds > 200 || idx < 0 || idx >= folds) return undefined;
+      return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
+    }
+
+    if (manifest.name === "transform.merge" && spec.prefix === "in_") {
+      if (!/^(0|[1-9]\d*)$/.test(suffix)) return undefined;
+      return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
+    }
+
+    // Generic fallback: prefix match.
+    return { name: portName, type: spec.type, optional: spec.optional, description: spec.description };
+  }
+  return undefined;
+}
+
 export function findPort(
   manifest: NodeManifest,
   direction: "input" | "output",
   portName: string,
+  params?: Record<string, unknown>,
 ): PortSpec | undefined {
   const ports = direction === "input" ? manifest.inputs : manifest.outputs;
-  return ports.find((port) => port.name === portName);
+  const found = ports.find((port) => port.name === portName);
+  if (found) return found;
+  return isDynamicPortAllowed(manifest, direction, portName, params);
 }
 
 export interface ConnectionCheck {
@@ -116,7 +301,7 @@ export function validateConnection(
       }`,
     };
   }
-  const output = findPort(fromManifest, "output", from.port);
+  const output = findPort(fromManifest, "output", from.port, (fromNode.params ?? {}) as Record<string, unknown>);
   if (!output) {
     return {
       ok: false,
@@ -124,7 +309,7 @@ export function validateConnection(
       reason: `${fromManifest.name} has no output port "${from.port}"`,
     };
   }
-  const input = findPort(toManifest, "input", to.port);
+  const input = findPort(toManifest, "input", to.port, (toNode.params ?? {}) as Record<string, unknown>);
   if (!input) {
     return {
       ok: false,
@@ -366,8 +551,8 @@ export function reconcileEdges(
     } else if (!sourceManifest || !targetManifest) {
       invalidReason = `${WORKFLOW_ERROR.NODE_TYPE_UNKNOWN}: unknown node type`;
     } else {
-      const output = findPort(sourceManifest, "output", edge.from.port);
-      const input = findPort(targetManifest, "input", edge.to.port);
+      const output = findPort(sourceManifest, "output", edge.from.port, (source?.params ?? {}) as Record<string, unknown>);
+      const input = findPort(targetManifest, "input", edge.to.port, (target?.params ?? {}) as Record<string, unknown>);
       if (!output || !input) {
         invalidReason = `${WORKFLOW_ERROR.PORT_INCOMPATIBLE}: port no longer exists`;
       } else if (!portTypeAccepts(input.type, output.type)) {

@@ -197,6 +197,261 @@ describe("graph reconciliation", () => {
       WORKFLOW_ERROR.NODE_TYPE_UNKNOWN,
     );
   });
+
+  it("invalidates removed dynamic ports on selection change but preserves edges for undo", () => {
+    const splitManifest: NodeManifest = {
+      name: "transform.split_columns",
+      category: "Transform",
+      description: "split",
+      inputs: [{ name: "data", type: "Table", optional: false, description: "" }],
+      outputs: [],
+      params: [],
+      source: { kind: "Curated" },
+      dynamicOutputs: [
+        { prefix: "out:col:", type: "TimeSeriesSet", optional: false, description: "col" },
+      ],
+    };
+    const sinkManifest = manifest("sink", [
+      { name: "series", type: "TimeSeriesSet", optional: false, description: "" },
+    ]);
+    const lookup = manifestMap([splitManifest, sinkManifest]);
+    const g: WorkflowGraph = {
+      nodes: [
+        { id: "s", kind: "transform.split_columns", params: { valueColumns: ["temp", "humidity"] }, position: { x: 0, y: 0 } },
+        { id: "t1", kind: "sink", params: {}, position: { x: 0, y: 0 } },
+        { id: "t2", kind: "sink", params: {}, position: { x: 0, y: 0 } },
+      ],
+      edges: [
+        { id: "e1", from: { node: "s", port: "out:col:temp" }, to: { node: "t1", port: "series" } },
+        { id: "e2", from: { node: "s", port: "out:col:humidity" }, to: { node: "t2", port: "series" } },
+      ],
+    };
+
+    // Selection changes: humidity removed, temp survives.
+    const changed: WorkflowGraph = {
+      ...g,
+      nodes: g.nodes.map((n) => n.id === "s" ? { ...n, params: { valueColumns: ["temp"] } } : n),
+    };
+    const reconciled = reconcileEdges(changed, lookup);
+    expect(reconciled.edges).toHaveLength(2); // preserved for undo
+    const e1 = reconciled.edges.find((e) => e.id === "e1")!;
+    const e2 = reconciled.edges.find((e) => e.id === "e2")!;
+    expect(e1.invalidReason ?? null).toBeNull(); // surviving port keeps id/edge valid
+    expect(e2.invalidReason).toContain(WORKFLOW_ERROR.PORT_INCOMPATIBLE); // removed port invalid
+
+    // Undo (restore selection) restores validity without recreating edge.
+    const restored = reconcileEdges(
+      { ...changed, nodes: g.nodes },
+      lookup,
+    );
+    expect(restored.edges.find((e) => e.id === "e2")!.invalidReason ?? null).toBeNull();
+  });
+
+  it("invalidates removed dynamic group_by_key ports when selectedKeys change but preserves edges for undo", () => {
+    const groupManifest: NodeManifest = {
+      name: "transform.group_by_key",
+      category: "Transform",
+      description: "group",
+      inputs: [{ name: "data", type: "TimeSeriesSet", optional: false, description: "" }],
+      outputs: [{ name: "partitioned", type: "TimeSeriesSet", optional: false, description: "" }],
+      params: [],
+      source: { kind: "Curated" },
+      dynamicOutputs: [
+        { prefix: "out:series:", type: "TimeSeriesSet", optional: false, description: "series" },
+      ],
+    };
+    const sinkManifest = manifest("sink", [
+      { name: "series", type: "TimeSeriesSet", optional: false, description: "" },
+    ]);
+    const lookup = manifestMap([groupManifest, sinkManifest]);
+    const g: WorkflowGraph = {
+      nodes: [
+        { id: "g", kind: "transform.group_by_key", params: { keyColumns: ["region"], selectedKeys: ["US", "EU"] }, position: { x: 0, y: 0 } },
+        { id: "s1", kind: "sink", params: {}, position: { x: 0, y: 0 } },
+        { id: "s2", kind: "sink", params: {}, position: { x: 0, y: 0 } },
+      ],
+      edges: [
+        { id: "e1", from: { node: "g", port: "out:series:region%3DUS" }, to: { node: "s1", port: "series" } },
+        { id: "e2", from: { node: "g", port: "out:series:region%3DEU" }, to: { node: "s2", port: "series" } },
+      ],
+    };
+
+    const changed: WorkflowGraph = {
+      ...g,
+      nodes: g.nodes.map((n) => n.id === "g" ? { ...n, params: { keyColumns: ["region"], selectedKeys: ["US"] } } : n),
+    };
+    const reconciled = reconcileEdges(changed, lookup);
+    expect(reconciled.edges.find((e) => e.id === "e1")!.invalidReason ?? null).toBeNull();
+    expect(reconciled.edges.find((e) => e.id === "e2")!.invalidReason).toContain(WORKFLOW_ERROR.PORT_INCOMPATIBLE);
+
+    const restored = reconcileEdges({ ...changed, nodes: g.nodes }, lookup);
+    expect(restored.edges.find((e) => e.id === "e2")!.invalidReason ?? null).toBeNull();
+  });
+
+  it("invalidates removed temporal_split fold ports when mode/folds change but preserves edges for undo", () => {
+    const splitManifest: NodeManifest = {
+      name: "transform.temporal_split",
+      category: "Transform",
+      description: "temporal split",
+      inputs: [{ name: "data", type: "TimeSeriesSet", optional: false, description: "" }],
+      outputs: [
+        { name: "train", type: "TimeSeriesSet", optional: false, description: "" },
+        { name: "test", type: "TimeSeriesSet", optional: false, description: "" },
+      ],
+      params: [],
+      source: { kind: "Curated" },
+      dynamicOutputs: [
+        { prefix: "fold_", type: "TimeSeriesSet", optional: true, description: "fold output" },
+      ],
+    };
+    const sinkManifest = manifest("sink", [
+      { name: "series", type: "TimeSeriesSet", optional: false, description: "" },
+    ]);
+    const lookup = manifestMap([splitManifest, sinkManifest]);
+    const g: WorkflowGraph = {
+      nodes: [
+        { id: "sp", kind: "transform.temporal_split", params: { mode: "kfold", folds: 2 }, position: { x: 0, y: 0 } },
+        { id: "s1", kind: "sink", params: {}, position: { x: 0, y: 0 } },
+        { id: "s2", kind: "sink", params: {}, position: { x: 0, y: 0 } },
+      ],
+      edges: [
+        { id: "e1", from: { node: "sp", port: "fold_0_train" }, to: { node: "s1", port: "series" } },
+        { id: "e2", from: { node: "sp", port: "fold_1_test" }, to: { node: "s2", port: "series" } },
+      ],
+    };
+
+    // Reduce folds: fold_1 becomes invalid, fold_0 survives.
+    const fewerFolds: WorkflowGraph = {
+      ...g,
+      nodes: g.nodes.map((n) => n.id === "sp" ? { ...n, params: { mode: "kfold", folds: 1 } } : n),
+    };
+    let reconciled = reconcileEdges(fewerFolds, lookup);
+    expect(reconciled.edges.find((e) => e.id === "e1")!.invalidReason ?? null).toBeNull();
+    expect(reconciled.edges.find((e) => e.id === "e2")!.invalidReason).toContain(WORKFLOW_ERROR.PORT_INCOMPATIBLE);
+
+    // Switch to non-fold mode: all fold ports invalid.
+    const fractionMode: WorkflowGraph = {
+      ...g,
+      nodes: g.nodes.map((n) => n.id === "sp" ? { ...n, params: { mode: "fraction", folds: 2 } } : n),
+    };
+    reconciled = reconcileEdges(fractionMode, lookup);
+    expect(reconciled.edges.find((e) => e.id === "e1")!.invalidReason).toContain(WORKFLOW_ERROR.PORT_INCOMPATIBLE);
+    expect(reconciled.edges.find((e) => e.id === "e2")!.invalidReason).toContain(WORKFLOW_ERROR.PORT_INCOMPATIBLE);
+
+    // Undo restores.
+    const restored = reconcileEdges({ ...fractionMode, nodes: g.nodes }, lookup);
+    expect(restored.edges.find((e) => e.id === "e1")!.invalidReason ?? null).toBeNull();
+    expect(restored.edges.find((e) => e.id === "e2")!.invalidReason ?? null).toBeNull();
+  });
+
+  it("encodes dynamic split/group port names like runtime (encodes !'()*~)", () => {
+    const splitManifest: NodeManifest = {
+      name: "transform.split_columns",
+      category: "Transform",
+      description: "split",
+      inputs: [{ name: "data", type: "Table", optional: false, description: "" }],
+      outputs: [],
+      params: [],
+      source: { kind: "Curated" },
+      dynamicOutputs: [{ prefix: "out:col:", type: "TimeSeriesSet", optional: false, description: "col" }],
+    };
+    const groupManifest: NodeManifest = {
+      name: "transform.group_by_key",
+      category: "Transform",
+      description: "group",
+      inputs: [{ name: "data", type: "TimeSeriesSet", optional: false, description: "" }],
+      outputs: [{ name: "partitioned", type: "TimeSeriesSet", optional: false, description: "" }],
+      params: [],
+      source: { kind: "Curated" },
+      dynamicOutputs: [{ prefix: "out:series:", type: "TimeSeriesSet", optional: false, description: "series" }],
+    };
+    const sinkManifest = manifest("sink", [{ name: "series", type: "TimeSeriesSet", optional: false, description: "" }]);
+    const lookup = manifestMap([splitManifest, groupManifest, sinkManifest]);
+
+    // split_columns: chars that raw encodeURIComponent leaves unescaped must be encoded.
+    const colName = "temp C!(ok)'*~";
+    const g1: WorkflowGraph = {
+      nodes: [
+        { id: "s", kind: "transform.split_columns", params: { valueColumns: [colName] }, position: { x: 0, y: 0 } },
+        { id: "t", kind: "sink", params: {}, position: { x: 0, y: 0 } },
+      ],
+      edges: [
+        { id: "e1", from: { node: "s", port: "out:col:temp%20C%21%28ok%29%27%2A%7E" }, to: { node: "t", port: "series" } },
+      ],
+    };
+    const r1 = reconcileEdges(g1, lookup);
+    expect(r1.edges[0].invalidReason ?? null).toBeNull();
+
+    // group_by_key: same chars inside selected key value (double-encoded through key+port encoding).
+    const g2: WorkflowGraph = {
+      nodes: [
+        { id: "g", kind: "transform.group_by_key", params: { keyColumns: ["region"], selectedKeys: ["US east!"] }, position: { x: 0, y: 0 } },
+        { id: "t", kind: "sink", params: {}, position: { x: 0, y: 0 } },
+      ],
+      edges: [
+        { id: "e1", from: { node: "g", port: "out:series:region%3DUS%2520east%2521" }, to: { node: "t", port: "series" } },
+      ],
+    };
+    const r2 = reconcileEdges(g2, lookup);
+    expect(r2.edges[0].invalidReason ?? null).toBeNull();
+  });
+
+  it("invalidates removed merge dynamic input ports but preserves edges for undo", () => {
+    const mergeManifest: NodeManifest = {
+      name: "transform.merge",
+      category: "Transform",
+      description: "merge",
+      inputs: [
+        { name: "in_0", type: "TimeSeriesSet", optional: false, description: "" },
+        { name: "in_1", type: "TimeSeriesSet", optional: false, description: "" },
+      ],
+      outputs: [{ name: "data", type: "TimeSeriesSet", optional: false, description: "" }],
+      params: [],
+      source: { kind: "Curated" },
+      dynamicInputs: [
+        { prefix: "in_", type: "TimeSeriesSet", optional: true, description: "extra" },
+      ],
+    };
+    const srcManifest = manifest("source", [], [
+      { name: "series", type: "TimeSeriesSet", optional: false, description: "" },
+    ]);
+    const lookup = manifestMap([mergeManifest, srcManifest]);
+    const g: WorkflowGraph = {
+      nodes: [
+        { id: "a", kind: "source", params: {}, position: { x: 0, y: 0 } },
+        { id: "b", kind: "source", params: {}, position: { x: 0, y: 0 } },
+        { id: "c", kind: "source", params: {}, position: { x: 0, y: 0 } },
+        { id: "m", kind: "transform.merge", params: {}, position: { x: 0, y: 0 } },
+      ],
+      edges: [
+        { id: "e0", from: { node: "a", port: "series" }, to: { node: "m", port: "in_0" } },
+        { id: "e1", from: { node: "b", port: "series" }, to: { node: "m", port: "in_1" } },
+        { id: "e2", from: { node: "c", port: "series" }, to: { node: "m", port: "in_2" } },
+      ],
+    };
+
+    // in_2 is valid by dynamic input pattern; a non-numeric name is not.
+    const withBadName: WorkflowGraph = {
+      ...g,
+      edges: [
+        ...g.edges,
+        { id: "eBad", from: { node: "a", port: "series" }, to: { node: "m", port: "in_foo" } },
+      ],
+    };
+    const reconciled = reconcileEdges(withBadName, lookup);
+    expect(reconciled.edges.find((e) => e.id === "e2")!.invalidReason ?? null).toBeNull();
+    expect(reconciled.edges.find((e) => e.id === "eBad")!.invalidReason).toContain(WORKFLOW_ERROR.PORT_INCOMPATIBLE);
+
+    // Removing source node c makes e2 invalid (node missing), preserved for undo.
+    const removedNode: WorkflowGraph = {
+      ...g,
+      nodes: g.nodes.filter((n) => n.id !== "c"),
+    };
+    const reconciled2 = reconcileEdges(removedNode, lookup);
+    expect(reconciled2.edges.find((e) => e.id === "e2")!.invalidReason).toContain(WORKFLOW_ERROR.NODE_TYPE_UNKNOWN);
+    const restored = reconcileEdges(g, lookup);
+    expect(restored.edges.find((e) => e.id === "e2")!.invalidReason ?? null).toBeNull();
+  });
 });
 
 describe("ordering and reachability", () => {

@@ -1550,6 +1550,7 @@ impl<B: WorkerBackend> GraphEngine<B> {
     fn edge_is_error_channel(&self, edge: &EngineEdge) -> bool {
         self.manifest(edge.from.node.as_str())
             .and_then(|manifest| manifest.output(&edge.from.port))
+            .as_ref()
             .is_some_and(is_error_output)
     }
 

@@ -18,9 +18,10 @@ import {
 } from './json.js';
 import { DEFAULT_SEED, validateId, validatePortName } from './ids.js';
 import { portTypeAccepts } from './ports.js';
-import { getRegistry, getNodeManifest, effectiveParams } from './registry.js';
+import { getRegistry, getNodeManifest, effectiveParams, resolvePortSpec } from './registry.js';
 import { ERROR_CODES, WorkflowError } from './errors.js';
 import * as core from './wasm/core.js';
+import { canonicalSeriesKey as canonicalSeriesKeyText } from './dataset.js';
 
 export const SCHEMA_VERSION = 1;
 export const MAX_WORKFLOW_NODES = 10_000;
@@ -434,9 +435,189 @@ function nodeMap(workflow) {
   return map;
 }
 
-function findPort(manifest, direction, port) {
-  const ports = direction === 'input' ? manifest.inputs : manifest.outputs;
-  return ports.find((item) => item.name === port);
+function hasLoneSurrogate(value) {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function encodeDynamicPortSuffix(value) {
+  // Must match runtime/site encoding: encodeURIComponent then percent-encode !'()*~
+  const s = String(value);
+  if (hasLoneSurrogate(s)) return '__invalid_lone_surrogate__';
+  return encodeURIComponent(s).replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function isValidEncodedPortSegment(segment) {
+  if (typeof segment !== 'string' || segment.length === 0) return false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (ch === '%') {
+      if (i + 2 >= segment.length) return false;
+      const a = segment[i + 1];
+      const b = segment[i + 2];
+      if (!/[0-9A-Fa-f]/.test(a) || !/[0-9A-Fa-f]/.test(b)) return false;
+      i += 2;
+      continue;
+    }
+    if (!/[A-Za-z0-9_.-]/.test(ch)) return false;
+  }
+  try {
+    const decoded = decodeURIComponent(segment);
+    if (hasLoneSurrogate(decoded)) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function percentEncodeLabelPart(text) {
+  let out = '';
+  const bytes = new TextEncoder().encode(String(text));
+  for (const byte of bytes) {
+    const ch = String.fromCharCode(byte);
+    if (/[A-Za-z0-9_.~-]/.test(ch)) out += ch;
+    else out += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+  return out;
+}
+
+function canonicalSeriesKeyFromLabels(labels) {
+  return Object.entries(labels)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${percentEncodeLabelPart(k)}=${percentEncodeLabelPart(v)}`)
+    .join('|');
+}
+
+function parseCanonicalSeriesKeyString(key) {
+  if (!key.includes('=')) return null;
+  const out = Object.create(null);
+  for (const part of key.split('|')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) return null;
+    const rawK = part.slice(0, idx);
+    const rawV = part.slice(idx + 1);
+    try {
+      out[decodeURIComponent(rawK)] = decodeURIComponent(rawV);
+    } catch {
+      out[rawK] = rawV;
+    }
+  }
+  return out;
+}
+
+function canonicalizeSelectedGroupKey(entry, keyColumns) {
+  const parsed = parseCanonicalSeriesKeyString(entry);
+  if (parsed) {
+    try { return canonicalSeriesKeyText(parsed); } catch { return canonicalSeriesKeyFromLabels(parsed); }
+  }
+  if (keyColumns.length === 1) {
+    try { return canonicalSeriesKeyText({ [keyColumns[0]]: entry }); } catch { return canonicalSeriesKeyFromLabels({ [keyColumns[0]]: entry }); }
+  }
+  return null;
+}
+
+function isDynamicPortActiveForParams(manifest, direction, portName, params) {
+  if (new TextEncoder().encode(String(portName)).length > 256) return undefined;
+  const specs = direction === 'input' ? manifest.dynamicInputs : manifest.dynamicOutputs;
+  if (!Array.isArray(specs) || specs.length === 0) return undefined;
+  for (const spec of specs) {
+    if (!spec || typeof spec.prefix !== 'string') continue;
+    if (!portName.startsWith(spec.prefix) || portName.length <= spec.prefix.length) continue;
+    const suffix = portName.slice(spec.prefix.length);
+
+    if (manifest.name === 'transform.split_columns' && spec.prefix === 'out:col:') {
+      if (!isValidEncodedPortSegment(suffix)) return undefined;
+      const cols = Array.isArray(params?.valueColumns) ? params.valueColumns : [];
+      // Empty/unspecified selection means runtime emits all columns; cannot prove invalid from params alone.
+      if (cols.length === 0) {
+        return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+      }
+      const ok = cols.some((c) => typeof c === 'string' && encodeDynamicPortSuffix(c) === suffix);
+      if (!ok) return undefined;
+      return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+    }
+
+    if (manifest.name === 'transform.group_by_key' && spec.prefix === 'out:series:') {
+      if (!isValidEncodedPortSegment(suffix)) return undefined;
+      const selected = params?.selectedKeys;
+      if (selected === 'all' || selected === undefined) {
+        return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+      }
+      if (Array.isArray(selected)) {
+        const keyColumns = Array.isArray(params?.keyColumns) && params.keyColumns.length > 0
+          ? params.keyColumns.filter((v) => typeof v === 'string')
+          : ['series_id'];
+        let hasUnresolvableRaw = false;
+        const ok = selected.some((k) => {
+          if (typeof k !== 'string') return false;
+          const canonical = canonicalizeSelectedGroupKey(k, keyColumns);
+          if (canonical !== null && encodeDynamicPortSuffix(canonical) === suffix) return true;
+          if (canonical === null && !k.includes('=') && keyColumns.length > 1) {
+            // Raw value for multi-key grouping can only be resolved at runtime against actual data.
+            hasUnresolvableRaw = true;
+            return false;
+          }
+          return encodeDynamicPortSuffix(k) === suffix;
+        });
+        if (!ok && hasUnresolvableRaw) {
+          // Cannot prove invalid from params alone.
+          return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+        }
+        if (!ok) return undefined;
+        return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+      }
+      return undefined;
+    }
+
+    if (manifest.name === 'transform.temporal_split' && spec.prefix === 'fold_') {
+      const mode = typeof params?.mode === 'string' ? params.mode : 'fraction';
+      if (mode !== 'kfold' && mode !== 'rolling') return undefined;
+      const m = /^(0|[1-9]\d*)_(train|test)$/.exec(suffix);
+      if (!m) return undefined;
+      const idx = Number(m[1]);
+      const foldsRaw = params?.folds;
+      const folds = typeof foldsRaw === 'number' && Number.isInteger(foldsRaw) ? foldsRaw : (typeof foldsRaw === 'bigint' ? Number(foldsRaw) : 5);
+      if (!Number.isFinite(folds) || folds <= 0 || folds > 200 || idx < 0 || idx >= folds) return undefined;
+      return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+    }
+
+    if (manifest.name === 'transform.merge' && spec.prefix === 'in_') {
+      if (!/^(0|[1-9]\d*)$/.test(suffix)) return undefined;
+      return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+    }
+
+    // Generic fallback: syntactic prefix match.
+    return { name: portName, type: spec.type, optional: Boolean(spec.optional), description: spec.description };
+  }
+  return undefined;
+}
+
+function findPort(manifest, direction, port, params) {
+  const ports = direction === 'input' ? (manifest?.inputs ?? []) : (manifest?.outputs ?? []);
+  const found = ports.find((item) => item.name === port);
+  if (found) return found;
+  // For dynamic ports, prefer param-aware validation when params are provided.
+  if (params && typeof params === 'object') {
+    const active = isDynamicPortActiveForParams(manifest, direction, port, params);
+    if (active) return active;
+    // If it looks like a dynamic port syntactically but is not active for params, reject.
+    // But only reject when the name matches a known dynamic prefix for this manifest; otherwise fall through.
+    const dynamic = direction === 'input' ? manifest?.dynamicInputs : manifest?.dynamicOutputs;
+    if (Array.isArray(dynamic) && dynamic.some((spec) => spec && typeof spec.prefix === 'string' && port.startsWith(spec.prefix) && port.length > spec.prefix.length)) {
+      // Could be syntactically invalid OR stale. resolvePortSpec gives the syntax check.
+      return undefined;
+    }
+  }
+  return resolvePortSpec(manifest, direction, port);
 }
 
 /** Validate one connection, without requiring the edge to exist yet. */
@@ -455,7 +636,7 @@ function validateConnectionIn(nodes, from, to) {
   if (!fromManifest) throw new WorkflowError(ERROR_CODES.UNKNOWN_NODE_TYPE, `unknown node type ${fromNode.kind}`);
   const toManifest = getNodeManifest(toNode.kind);
   if (!toManifest) throw new WorkflowError(ERROR_CODES.UNKNOWN_NODE_TYPE, `unknown node type ${toNode.kind}`);
-  const output = findPort(fromManifest, 'output', from.port);
+  const output = findPort(fromManifest, 'output', from.port, fromNode.params ?? {});
   if (!output) {
     throw new WorkflowError(ERROR_CODES.UNKNOWN_PORT, `node ${from.node} has no output port ${from.port}`, {
       nodeId: from.node,
@@ -463,7 +644,7 @@ function validateConnectionIn(nodes, from, to) {
       direction: 'output',
     });
   }
-  const input = findPort(toManifest, 'input', to.port);
+  const input = findPort(toManifest, 'input', to.port, toNode.params ?? {});
   if (!input) {
     throw new WorkflowError(ERROR_CODES.UNKNOWN_PORT, `node ${to.node} has no input port ${to.port}`, {
       nodeId: to.node,
@@ -539,7 +720,7 @@ export function validateWorkflowGraph(workflow) {
     }
     const manifest = getNodeManifest(node.kind);
     if (!manifest) throw new WorkflowError(ERROR_CODES.UNKNOWN_NODE_TYPE, `unknown node type ${node.kind}`);
-    if (!findPort(manifest, 'output', output.port)) {
+    if (!findPort(manifest, 'output', output.port, node.params ?? {})) {
       throw new WorkflowError(ERROR_CODES.UNKNOWN_PORT, `node ${node.id} has no output port ${output.port}`, {
         nodeId: node.id,
         port: output.port,
@@ -675,16 +856,182 @@ function validationEntry(error) {
   };
 }
 
+const FIT_DEPENDENT_KINDS = new Set([
+  'transform.normalize',
+  'feature.select',
+  'clean.impute',
+  'transform.impute',
+]);
+
+function isTrainPort(port) {
+  return port === 'train' || /^fold_\d+_train$/.test(port);
+}
+function isTestPort(port) {
+  return port === 'test' || /^fold_\d+_test$/.test(port);
+}
+
+/**
+ * Leakage lint: warn/error when fit-dependent nodes consume full/pre-split data
+ * or test-split data. Predict internal holdout is exempt.
+ * Returns array of {code, nodeId, message, details}.
+ */
+export function lintWorkflow(workflow) {
+  const warnings = [];
+  if (!workflow || !Array.isArray(workflow.nodes) || !Array.isArray(workflow.edges)) return warnings;
+  const nodes = new Map(workflow.nodes.map((n) => [n.id, n]));
+  const edgesByTo = new Map();
+  for (const e of workflow.edges) {
+    const key = e?.to?.node;
+    if (!key) continue;
+    if (!edgesByTo.has(key)) edgesByTo.set(key, []);
+    edgesByTo.get(key).push(e);
+  }
+  const hasTemporalSplit = workflow.nodes.some((n) => n && n.kind === 'transform.temporal_split');
+
+  // Nodes that can reach a temporal_split are on the "pre-split" path and are relevant
+  // for leakage linting. This avoids false positives for unrelated branches in graphs
+  // that merely contain a temporal split somewhere else.
+  const edgesByFrom = new Map();
+  for (const e of workflow.edges) {
+    const key = e?.from?.node;
+    if (!key) continue;
+    if (!edgesByFrom.has(key)) edgesByFrom.set(key, []);
+    edgesByFrom.get(key).push(e);
+  }
+  const reachesTemporalSplit = new Map();
+  function nodeReachesTemporalSplit(nodeId, stack = new Set()) {
+    if (reachesTemporalSplit.has(nodeId)) return reachesTemporalSplit.get(nodeId);
+    if (stack.has(nodeId)) return false;
+    stack.add(nodeId);
+    const node = nodes.get(nodeId);
+    if (!node) { reachesTemporalSplit.set(nodeId, false); return false; }
+    if (node.kind === 'transform.temporal_split') { reachesTemporalSplit.set(nodeId, true); return true; }
+    for (const e of (edgesByFrom.get(nodeId) || [])) {
+      if (nodeReachesTemporalSplit(e.to?.node, stack)) { reachesTemporalSplit.set(nodeId, true); return true; }
+    }
+    reachesTemporalSplit.set(nodeId, false);
+    return false;
+  }
+  if (hasTemporalSplit) {
+    for (const n of workflow.nodes) nodeReachesTemporalSplit(n?.id);
+  }
+
+  // Determine provenance of a (node, port) value: 'train' | 'test' | 'full' | 'unknown'
+  const provenanceCache = new Map();
+  function provenance(nodeId, port, stack = new Set()) {
+    const cacheKey = `${nodeId}\u0000${port}`;
+    if (provenanceCache.has(cacheKey)) return provenanceCache.get(cacheKey);
+    if (stack.has(cacheKey)) return 'unknown';
+    stack.add(cacheKey);
+    const node = nodes.get(nodeId);
+    if (!node) return 'unknown';
+    if (node.kind === 'transform.temporal_split') {
+      const p = isTrainPort(port) ? 'train' : (isTestPort(port) ? 'test' : 'unknown');
+      provenanceCache.set(cacheKey, p);
+      return p;
+    }
+    // Trace upstream through edges into this node's inputs. If any upstream is test -> test.
+    // If all upstream are train -> train. If any full/pre-split source and no split boundary -> full.
+    const inEdges = edgesByTo.get(nodeId) || [];
+    if (inEdges.length === 0) {
+      // Source/input node: only treat as pre-split/full when this source feeds into a temporal split.
+      const p = (hasTemporalSplit && nodeReachesTemporalSplit(nodeId)) ? 'full' : 'unknown';
+      provenanceCache.set(cacheKey, p);
+      return p;
+    }
+    let sawTrain = false;
+    let sawTest = false;
+    let sawFull = false;
+    let sawUnknown = false;
+    for (const e of inEdges) {
+      const up = provenance(e.from.node, e.from.port, stack);
+      if (up === 'train') sawTrain = true;
+      else if (up === 'test') sawTest = true;
+      else if (up === 'full') sawFull = true;
+      else sawUnknown = true;
+    }
+    let p = 'unknown';
+    if (sawTest) p = 'test';
+    else if (sawFull) p = 'full';
+    else if (sawTrain && !sawUnknown) p = 'train';
+    else if (sawTrain) p = 'train'; // conservative
+    else p = (hasTemporalSplit && nodeReachesTemporalSplit(nodeId)) ? 'full' : 'unknown';
+    provenanceCache.set(cacheKey, p);
+    return p;
+  }
+
+  for (const node of workflow.nodes) {
+    if (!node || typeof node !== 'object') continue;
+    const kind = node.kind;
+    const isFitDependent = FIT_DEPENDENT_KINDS.has(kind) || /imput/i.test(String(kind));
+    if (!isFitDependent) continue;
+    // Predict internal holdout is exempt
+    if (kind === 'model.predict' || kind === 'predict' || kind === 'forecast.ar') continue;
+    // For normalize, fitOn=train is explicitly safe (no fit leakage)
+    if (kind === 'transform.normalize' && (node.params?.fitOn ?? 'full') === 'train') continue;
+
+    const inEdges = edgesByTo.get(node.id) || [];
+    // Find the data-bearing input edge(s)
+    const dataEdges = inEdges.filter((e) => e?.to?.port === 'data' || e?.to?.port === 'series' || e?.to?.port === 'input');
+    const edgesToCheck = dataEdges.length > 0 ? dataEdges : inEdges;
+    for (const e of edgesToCheck) {
+      const src = nodes.get(e.from.node);
+      const srcKind = src?.kind;
+      const prov = provenance(e.from.node, e.from.port);
+      if (prov === 'test') {
+        warnings.push({
+          code: 'LEAKAGE_RISK',
+          nodeId: node.id,
+          message: `${kind} node "${node.id}" consumes test-split data from ${e.from.node}:${e.from.port}; fit/selection must not use test data.`,
+          details: { nodeId: node.id, nodeType: kind, sourceNode: e.from.node, sourcePort: e.from.port, provenance: prov },
+        });
+      } else if (prov === 'full' && hasTemporalSplit) {
+        // Full/pre-split data feeds a fit-dependent node while a temporal split exists.
+        // This is leakage when the split is meant to separate train/test.
+        const isBeforeSplit = !isTrainPort(e.from.port) && srcKind !== 'transform.temporal_split';
+        if (isBeforeSplit) {
+          warnings.push({
+            code: 'LEAKAGE_RISK',
+            nodeId: node.id,
+            message: `${kind} node "${node.id}" consumes full/pre-split data while a temporal split exists; fit on train split only (or place before split only when intentional).`,
+            details: { nodeId: node.id, nodeType: kind, sourceNode: e.from.node, sourcePort: e.from.port, provenance: prov },
+          });
+        }
+      }
+    }
+
+    // Special case: normalize with fitOn=full in a split-relevant branch.
+    // Warn only when normalize consumes full/pre-split (or ambiguous) data; consuming train-only is safe.
+    if (kind === 'transform.normalize' && (node.params?.fitOn ?? 'full') === 'full' && hasTemporalSplit) {
+      const provs = edgesToCheck.map((e) => provenance(e.from.node, e.from.port));
+      const consumesTrainOnly = provs.length > 0 && provs.every((p) => p === 'train');
+      const consumesFullOrUnknown = provs.some((p) => p === 'full' || p === 'unknown');
+      const splitRelevant = nodeReachesTemporalSplit(node.id) || provs.some((p) => p === 'train' || p === 'test' || p === 'full');
+      const already = warnings.some((w) => w.nodeId === node.id);
+      if (splitRelevant && !already && !consumesTrainOnly && consumesFullOrUnknown) {
+        warnings.push({
+          code: 'LEAKAGE_RISK',
+          nodeId: node.id,
+          message: `transform.normalize node "${node.id}" uses fitOn=full in a workflow with temporal_split; prefer fitOn=train to avoid leakage.`,
+          details: { nodeId: node.id, nodeType: kind, fitOn: 'full' },
+        });
+      }
+    }
+  }
+  return warnings;
+}
+
 /**
  * Validate any workflow-shaped value without throwing.
  *
- * @returns {{valid:boolean, errors:Array<{code:string,path:string,message:string}>, workflow?:object}}
+ * @returns {{valid:boolean, errors:Array<{code:string,path:string,message:string}>, warnings?:Array<object>, workflow?:object}}
  */
 export function validateWorkflow(workflow) {
   try {
     const parsed = migrateWorkflow(workflow);
     validateWorkflowGraph(parsed);
-    return { valid: true, errors: [], workflow: parsed };
+    const warnings = lintWorkflow(parsed);
+    return { valid: true, errors: [], warnings, workflow: parsed };
   } catch (error) {
     return { valid: false, errors: [validationEntry(error)], workflow: undefined };
   }

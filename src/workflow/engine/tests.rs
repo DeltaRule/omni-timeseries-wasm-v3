@@ -99,6 +99,8 @@ fn test_manifest(
         },
         docs_link: "docs/workflow-engine.md".to_owned(),
         source: NodeSource::Curated,
+        dynamic_inputs: Vec::new(),
+        dynamic_outputs: Vec::new(),
     }
 }
 

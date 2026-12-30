@@ -24,6 +24,13 @@ export interface PortSpec {
   description: string;
 }
 
+export interface DynamicPortSpec {
+  prefix: string;
+  type: PortType;
+  optional: boolean;
+  description: string;
+}
+
 export interface ParamSpec {
   name: string;
   type: string;
@@ -65,6 +72,8 @@ export interface NodeManifest {
     | { kind: 'Curated' }
     | { kind: 'RawWasm'; export: string }
     | { kind: 'Custom' };
+  dynamicInputs?: DynamicPortSpec[];
+  dynamicOutputs?: DynamicPortSpec[];
 }
 
 export interface PortRef {
@@ -247,9 +256,17 @@ export interface ValidationError {
   message: string;
 }
 
+export interface WorkflowLintWarning {
+  code: string;
+  nodeId: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
 export interface ValidationResult {
   valid: boolean;
   errors: ValidationError[];
+  warnings?: WorkflowLintWarning[];
   workflow?: WorkflowV1;
 }
 
@@ -300,6 +317,7 @@ export function runWorkflow(
   settings?: Partial<EngineSettings>,
 ): Promise<RunResult>;
 export function validateWorkflow(workflow: unknown): ValidationResult;
+export function lintWorkflow(workflow: unknown): WorkflowLintWarning[];
 export function migrateWorkflow(input: unknown): WorkflowV1;
 export function listNodes(filter?: { category?: string; search?: string }): NodeManifest[];
 export function getNodeManifest(id: string, version?: number): NodeManifest | undefined;

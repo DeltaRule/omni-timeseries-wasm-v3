@@ -17,6 +17,7 @@ export {
   validateConnection,
   topologicalOrder,
   loadWorkflow,
+  lintWorkflow,
   workflowToJson,
   workflowToJsonText,
   workflowToJsonPretty,

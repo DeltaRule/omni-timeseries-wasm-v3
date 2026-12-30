@@ -19,7 +19,7 @@
 import '../nodes/builtin.js';
 import { canonicalClone, canonicalJson, compareScalars } from '../json.js';
 import { loadWorkflow, topologicalOrder } from '../schema.js';
-import { effectiveParams, getExecutor, getNodeManifest, isCuratedExecutor } from '../registry.js';
+import { effectiveParams, getExecutor, getNodeManifest, isCuratedExecutor, resolvePortSpec } from '../registry.js';
 import { deriveSeed } from '../ids.js';
 import { SessionCache, VersionStore, cacheKey, inputPortRef, OutputVersion } from './cache.js';
 import { normalizeSettings } from './settings.js';
@@ -86,6 +86,18 @@ const PASSTHROUGH_CODES = new Set([
   'FEATURE_METHOD_UNSUPPORTED',
   'LEAKAGE_WARNING',
   'RESAMPLE_FREQUENCY_INVALID',
+  // Structural node error codes (ticket f4fac82c)
+  'COLUMN_MISSING',
+  'DUPLICATE_COLUMN',
+  'TOO_MANY_SERIES',
+  'TEMPORAL_SPLIT_INVALID',
+  'LEAKAGE_RISK',
+  'MERGE_SCHEMA_MISMATCH',
+  'FREQUENCY_MISMATCH',
+  'UNIT_MISMATCH',
+  'TIMEZONE_MISMATCH',
+  'SERIES_KEY_COLLISION',
+  'FILL_INVALID',
 ]);
 
 // Foundation codes raised while decoding an --input value (CSV/TSV/JSON
@@ -101,7 +113,6 @@ const INPUT_PARSE_CODES = new Set([
   'INVALID_SERIES_KEY',
   'DUPLICATE_SERIES_KEY',
   'METADATA_COLLISION',
-  'DUPLICATE_COLUMN',
   'MISSING_COLUMN',
   'COLUMN_TYPE_MISMATCH',
   'COLUMN_LENGTH_MISMATCH',
@@ -582,7 +593,7 @@ export class Engine {
         const result = settled.result ?? {};
         let invalidPort = null;
         for (const port of Object.keys(result)) {
-          if (!manifest.outputs.some((item) => item.name === port)) invalidPort = port;
+          if (!resolvePortSpec(manifest, 'output', port)) invalidPort = port;
         }
         if (invalidPort !== null) {
           errors.push({

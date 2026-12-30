@@ -29,7 +29,7 @@ test('v1 workflows parse, validate and round-trip canonically', () => {
   assert.deepEqual(topologicalOrder(workflow), ['c0', 'o0']);
   const text = workflowToJsonText(workflow);
   assert.equal(workflowToJsonText(migrateWorkflow(text)), text);
-  assert.deepEqual(validateWorkflow(text), { valid: true, errors: [], workflow });
+  assert.deepEqual(validateWorkflow(text), { valid: true, errors: [], warnings: [], workflow });
 });
 
 test('the foundation golden workflow JSON round-trips byte-for-byte', () => {
@@ -196,4 +196,88 @@ test('metadata keys such as __proto__ survive parsing and canonical round-trip',
   const again = migrateWorkflow(text);
   assert.equal(again.metadata['__proto__'], 'p');
   assert.equal(again.metadata.constructor, 'c');
+});
+
+test('dynamic merge input port names are validated (invalid suffix rejected)', () => {
+  const workflow = baseWorkflow({
+    nodes: [
+      { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'b', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'm', kind: 'transform.merge', params: { mode: 'join' }, position: null },
+    ],
+    edges: [
+      { id: 'e0', from: { node: 'a', port: 'series' }, to: { node: 'm', port: 'in_0' } },
+      { id: 'e1', from: { node: 'b', port: 'series' }, to: { node: 'm', port: 'in_foo' } },
+    ],
+  });
+  const report = validateWorkflow(workflow);
+  assert.equal(report.valid, false);
+  assert.equal(report.errors[0].code, 'UNKNOWN_PORT');
+});
+
+test('dynamic fold output port names are validated', () => {
+  const workflow = baseWorkflow({
+    nodes: [
+      { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+      { id: 's', kind: 'transform.temporal_split', params: { mode: 'kfold', folds: 2 }, position: null },
+      { id: 'o', kind: 'output.dataset', params: {}, position: null },
+    ],
+    edges: [
+      { id: 'e0', from: { node: 'a', port: 'series' }, to: { node: 's', port: 'data' } },
+      { id: 'e1', from: { node: 's', port: 'fold_bad_train' }, to: { node: 'o', port: 'dataset' } },
+    ],
+  });
+  const report = validateWorkflow(workflow);
+  assert.equal(report.valid, false);
+  assert.equal(report.errors[0].code, 'UNKNOWN_PORT');
+});
+
+test('stale dynamic ports are rejected when params no longer expose them (split/group/temporal)', () => {
+  // split_columns: out:col:humidity is stale when valueColumns only selects temp
+  const split = baseWorkflow({
+    nodes: [
+      { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+      { id: 's', kind: 'transform.split_columns', params: { valueColumns: ['temp'] }, position: null },
+      { id: 'o', kind: 'output.dataset', params: {}, position: null },
+    ],
+    edges: [
+      { id: 'e0', from: { node: 'a', port: 'series' }, to: { node: 's', port: 'data' } },
+      { id: 'e1', from: { node: 's', port: 'out:col:humidity' }, to: { node: 'o', port: 'dataset' } },
+    ],
+  });
+  const splitReport = validateWorkflow(split);
+  assert.equal(splitReport.valid, false);
+  assert.equal(splitReport.errors[0].code, 'UNKNOWN_PORT');
+
+  // group_by_key: stale selected key output is rejected
+  const group = baseWorkflow({
+    nodes: [
+      { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'g', kind: 'transform.group_by_key', params: { keyColumns: ['region'], selectedKeys: ['US'] }, position: null },
+      { id: 'o', kind: 'output.dataset', params: {}, position: null },
+    ],
+    edges: [
+      { id: 'e0', from: { node: 'a', port: 'series' }, to: { node: 'g', port: 'data' } },
+      { id: 'e1', from: { node: 'g', port: 'out:series:region%3DEU' }, to: { node: 'o', port: 'dataset' } },
+    ],
+  });
+  const groupReport = validateWorkflow(group);
+  assert.equal(groupReport.valid, false);
+  assert.equal(groupReport.errors[0].code, 'UNKNOWN_PORT');
+
+  // temporal_split: fold ports invalid when mode/folds do not expose them
+  const temporal = baseWorkflow({
+    nodes: [
+      { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+      { id: 't', kind: 'transform.temporal_split', params: { mode: 'fraction', trainFraction: 0.8 }, position: null },
+      { id: 'o', kind: 'output.dataset', params: {}, position: null },
+    ],
+    edges: [
+      { id: 'e0', from: { node: 'a', port: 'series' }, to: { node: 't', port: 'data' } },
+      { id: 'e1', from: { node: 't', port: 'fold_0_train' }, to: { node: 'o', port: 'dataset' } },
+    ],
+  });
+  const temporalReport = validateWorkflow(temporal);
+  assert.equal(temporalReport.valid, false);
+  assert.equal(temporalReport.errors[0].code, 'UNKNOWN_PORT');
 });

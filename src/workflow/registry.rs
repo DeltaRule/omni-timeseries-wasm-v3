@@ -114,6 +114,19 @@ pub(crate) struct PortSpec {
     pub(crate) description: String,
 }
 
+/// One dynamic port pattern on a node (name prefix match).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DynamicPortSpec {
+    /// Required port-name prefix.
+    pub(crate) prefix: String,
+    /// Strict port type for matching ports.
+    pub(crate) ty: PortType,
+    /// Whether an edge may omit this input.
+    pub(crate) optional: bool,
+    /// Human description.
+    pub(crate) description: String,
+}
+
 /// Parameter value kinds accepted by a manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParamType {
@@ -257,17 +270,400 @@ pub(crate) struct NodeManifest {
     pub(crate) docs_link: String,
     /// Provenance.
     pub(crate) source: NodeSource,
+    /// Dynamic input port patterns (prefix-matched).
+    pub(crate) dynamic_inputs: Vec<DynamicPortSpec>,
+    /// Dynamic output port patterns (prefix-matched).
+    pub(crate) dynamic_outputs: Vec<DynamicPortSpec>,
+}
+
+fn is_valid_encoded_port_segment(segment: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return false;
+            }
+            let h1 = bytes[i + 1];
+            let h2 = bytes[i + 2];
+            if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        let ok = b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    // Percent-decoding must produce valid UTF-8. (Rust strings are UTF-8, but the decoded
+    // bytes could form an invalid sequence if someone encoded bad bytes.)
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut j = 0usize;
+    while j < bytes.len() {
+        if bytes[j] == b'%' {
+            let hi = (bytes[j + 1] as char).to_digit(16).unwrap() as u8;
+            let lo = (bytes[j + 2] as char).to_digit(16).unwrap() as u8;
+            decoded.push((hi << 4) | lo);
+            j += 3;
+        } else {
+            decoded.push(bytes[j]);
+            j += 1;
+        }
+    }
+    std::str::from_utf8(&decoded).is_ok()
+}
+
+fn is_valid_dynamic_port_suffix(prefix: &str, suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    match prefix {
+        "in_" => {
+            let bytes = suffix.as_bytes();
+            if bytes.is_empty() {
+                return false;
+            }
+            if bytes.len() == 1 {
+                return bytes[0].is_ascii_digit();
+            }
+            bytes[0] > b'0' && bytes[0] <= b'9' && bytes.iter().all(u8::is_ascii_digit)
+        }
+        "fold_" => {
+            // <digits>_(train|test)
+            let (n, rest) = if let Some(r) = suffix.strip_suffix("_train") {
+                (r, "_train")
+            } else if let Some(r) = suffix.strip_suffix("_test") {
+                (r, "_test")
+            } else {
+                return false;
+            };
+            let _ = rest;
+            let bytes = n.as_bytes();
+            if bytes.is_empty() {
+                return false;
+            }
+            if bytes.len() == 1 {
+                return bytes[0].is_ascii_digit();
+            }
+            bytes[0] > b'0' && bytes[0] <= b'9' && bytes.iter().all(u8::is_ascii_digit)
+        }
+        "out:col:" | "out:series:" => is_valid_encoded_port_segment(suffix),
+        _ => !suffix.is_empty(),
+    }
+}
+
+fn encode_dynamic_port_suffix(value: &str) -> String {
+    // Must match JS encodeURIComponent + percent-encode !'()*~
+    let mut out = String::with_capacity(value.len());
+    for b in value.as_bytes() {
+        let ch = *b as char;
+        let unreserved = ch.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.');
+        if unreserved {
+            out.push(ch);
+        } else {
+            // encodeURIComponent leaves !'()*-._~ unescaped except we must also encode !'()* for port-name safety.
+            // JS: encodeURIComponent leaves A-Z a-z 0-9 - _ . ! ~ * ' ( )
+            // Then we additionally percent-encode ! ' ( ) * ~
+            // So final unescaped set is A-Z a-z 0-9 - _ .
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{:02X}", b);
+        }
+    }
+    // But the above encodes !'()*~ too, which is what we want. It also encodes characters
+    // that encodeURIComponent would leave unescaped but that are safe to encode.
+    // For compatibility with the JS path (encodeURIComponent then replace !'()*~), we must
+    // produce the same bytes for the same UTF-8 input. encodeURIComponent leaves
+    // A-Z a-z 0-9 - _ . ! ~ * ' ( ) unescaped; our JS then encodes !'()*~.
+    // So the only chars left unescaped are A-Z a-z 0-9 - _ . which matches above.
+    out
+}
+
+fn percent_encode_label_part(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.as_bytes() {
+        let ch = *b as char;
+        if ch.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-' | b'~') {
+            out.push(ch);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{:02X}", b);
+        }
+    }
+    out
+}
+
+fn canonical_series_key_from_labels(labels: &std::collections::BTreeMap<String, String>) -> String {
+    let mut parts: Vec<String> = labels
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                percent_encode_label_part(k),
+                percent_encode_label_part(v)
+            )
+        })
+        .collect();
+    parts.sort();
+    parts.join("|")
+}
+
+fn parse_canonical_series_key_string(
+    key: &str,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    if !key.contains('=') {
+        return None;
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for part in key.split('|') {
+        let idx = part.find('=')?;
+        if idx == 0 {
+            return None;
+        }
+        let raw_k = &part[..idx];
+        let raw_v = &part[idx + 1..];
+        let k = percent_decode_lossy(raw_k);
+        let v = percent_decode_lossy(raw_v);
+        out.insert(k, v);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn percent_decode_lossy(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
+}
+
+fn canonicalize_selected_group_key(entry: &str, key_columns: &[String]) -> Option<String> {
+    if let Some(parsed) = parse_canonical_series_key_string(entry) {
+        return Some(canonical_series_key_from_labels(&parsed));
+    }
+    if key_columns.len() == 1 {
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert(key_columns[0].clone(), entry.to_owned());
+        return Some(canonical_series_key_from_labels(&labels));
+    }
+    None
+}
+
+fn json_string(value: &JsonValue) -> Option<String> {
+    match value {
+        JsonValue::String(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn json_i64(value: &JsonValue) -> Option<i64> {
+    value.as_i64()
 }
 
 impl NodeManifest {
     /// Look up an input port.
-    pub(crate) fn input(&self, name: &str) -> Option<&PortSpec> {
-        self.inputs.iter().find(|port| port.name == name)
+    pub(crate) fn input(&self, name: &str) -> Option<PortSpec> {
+        if let Some(port) = self.inputs.iter().find(|port| port.name == name) {
+            return Some(port.clone());
+        }
+        self.dynamic_inputs.iter().find_map(|spec| {
+            if name.starts_with(&spec.prefix) && name.len() > spec.prefix.len() {
+                let suffix = &name[spec.prefix.len()..];
+                if !is_valid_dynamic_port_suffix(&spec.prefix, suffix) {
+                    return None;
+                }
+                Some(PortSpec {
+                    name: name.to_owned(),
+                    ty: spec.ty,
+                    optional: spec.optional,
+                    description: spec.description.clone(),
+                })
+            } else {
+                None
+            }
+        })
     }
 
     /// Look up an output port.
-    pub(crate) fn output(&self, name: &str) -> Option<&PortSpec> {
-        self.outputs.iter().find(|port| port.name == name)
+    pub(crate) fn output(&self, name: &str) -> Option<PortSpec> {
+        if let Some(port) = self.outputs.iter().find(|port| port.name == name) {
+            return Some(port.clone());
+        }
+        self.dynamic_outputs.iter().find_map(|spec| {
+            if name.starts_with(&spec.prefix) && name.len() > spec.prefix.len() {
+                let suffix = &name[spec.prefix.len()..];
+                if !is_valid_dynamic_port_suffix(&spec.prefix, suffix) {
+                    return None;
+                }
+                Some(PortSpec {
+                    name: name.to_owned(),
+                    ty: spec.ty,
+                    optional: spec.optional,
+                    description: spec.description.clone(),
+                })
+            } else {
+                None
+            }
+        })
+    }
+
+    fn dynamic_port_active_for_params(
+        &self,
+        spec: &DynamicPortSpec,
+        suffix: &str,
+        params: &std::collections::BTreeMap<String, JsonValue>,
+    ) -> bool {
+        match self.name.as_str() {
+            "transform.split_columns" if spec.prefix == "out:col:" => {
+                let cols = params.get("valueColumns").and_then(|v| v.as_array());
+                match cols {
+                    None => true, // unspecified => runtime emits all columns; cannot prove invalid
+                    Some([]) => true,
+                    Some(arr) => arr.iter().any(|v| match v {
+                        JsonValue::String(s) => encode_dynamic_port_suffix(s) == suffix,
+                        _ => false,
+                    }),
+                }
+            }
+            "transform.group_by_key" if spec.prefix == "out:series:" => {
+                let selected = params.get("selectedKeys");
+                match selected {
+                    None => true,
+                    Some(JsonValue::String(s)) if s == "all" => true,
+                    Some(JsonValue::Array(arr)) => {
+                        let key_columns: Vec<String> = params
+                            .get("keyColumns")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(json_string).collect())
+                            .filter(|v: &Vec<String>| !v.is_empty())
+                            .unwrap_or_else(|| vec!["series_id".to_owned()]);
+                        arr.iter().any(|v| {
+                            let Some(k) = json_string(v) else {
+                                return false;
+                            };
+                            if let Some(canonical) =
+                                canonicalize_selected_group_key(&k, &key_columns)
+                            {
+                                if encode_dynamic_port_suffix(&canonical) == suffix {
+                                    return true;
+                                }
+                            }
+                            encode_dynamic_port_suffix(&k) == suffix
+                        })
+                    }
+                    _ => true,
+                }
+            }
+            "transform.temporal_split" if spec.prefix == "fold_" => {
+                let mode = params
+                    .get("mode")
+                    .and_then(json_string)
+                    .unwrap_or_else(|| "fraction".to_owned());
+                if mode != "kfold" && mode != "rolling" {
+                    return false;
+                }
+                let (n_str, _kind) = if let Some(r) = suffix.strip_suffix("_train") {
+                    (r, "train")
+                } else if let Some(r) = suffix.strip_suffix("_test") {
+                    (r, "test")
+                } else {
+                    return false;
+                };
+                let Ok(idx) = n_str.parse::<i64>() else {
+                    return false;
+                };
+                let folds = params.get("folds").and_then(json_i64).unwrap_or(5);
+                folds > 0 && folds <= 200 && idx >= 0 && idx < folds
+            }
+            "transform.merge" if spec.prefix == "in_" => {
+                // Any valid in_<n> is acceptable; count is dynamic.
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Look up an output port with param-aware dynamic-port validation.
+    pub(crate) fn output_for_params(
+        &self,
+        name: &str,
+        params: &std::collections::BTreeMap<String, JsonValue>,
+    ) -> Option<PortSpec> {
+        if let Some(port) = self.outputs.iter().find(|port| port.name == name) {
+            return Some(port.clone());
+        }
+        self.dynamic_outputs.iter().find_map(|spec| {
+            if name.starts_with(&spec.prefix) && name.len() > spec.prefix.len() {
+                let suffix = &name[spec.prefix.len()..];
+                if !is_valid_dynamic_port_suffix(&spec.prefix, suffix) {
+                    return None;
+                }
+                if !self.dynamic_port_active_for_params(spec, suffix, params) {
+                    return None;
+                }
+                Some(PortSpec {
+                    name: name.to_owned(),
+                    ty: spec.ty,
+                    optional: spec.optional,
+                    description: spec.description.clone(),
+                })
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Look up an input port with param-aware dynamic-port validation.
+    pub(crate) fn input_for_params(
+        &self,
+        name: &str,
+        params: &std::collections::BTreeMap<String, JsonValue>,
+    ) -> Option<PortSpec> {
+        if let Some(port) = self.inputs.iter().find(|port| port.name == name) {
+            return Some(port.clone());
+        }
+        self.dynamic_inputs.iter().find_map(|spec| {
+            if name.starts_with(&spec.prefix) && name.len() > spec.prefix.len() {
+                let suffix = &name[spec.prefix.len()..];
+                if !is_valid_dynamic_port_suffix(&spec.prefix, suffix) {
+                    return None;
+                }
+                if !self.dynamic_port_active_for_params(spec, suffix, params) {
+                    return None;
+                }
+                Some(PortSpec {
+                    name: name.to_owned(),
+                    ty: spec.ty,
+                    optional: spec.optional,
+                    description: spec.description.clone(),
+                })
+            } else {
+                None
+            }
+        })
     }
 
     /// Look up a parameter declaration.
@@ -478,6 +874,8 @@ fn raw_manifest(spec: &RawNodeSpec) -> Result<NodeManifest, WorkflowError> {
         source: NodeSource::RawWasm {
             export: spec.name.to_owned(),
         },
+        dynamic_inputs: Vec::new(),
+        dynamic_outputs: Vec::new(),
     })
 }
 
@@ -538,6 +936,49 @@ fn curated(
         cancellation,
         docs_link: "docs/workflow-foundation.md".to_owned(),
         source: NodeSource::Curated,
+        dynamic_inputs: Vec::new(),
+        dynamic_outputs: Vec::new(),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a manifest has exactly these declarative fields; a builder struct would hide the registry contract"
+)]
+fn curated_dynamic(
+    name: &str,
+    category: NodeCategory,
+    description: &str,
+    inputs: Vec<PortSpec>,
+    outputs: Vec<PortSpec>,
+    params: Vec<ParamSpec>,
+    work_budget: WorkBudget,
+    cancellation: CancellationSupport,
+    dynamic_inputs: Vec<DynamicPortSpec>,
+    dynamic_outputs: Vec<DynamicPortSpec>,
+) -> NodeManifest {
+    NodeManifest {
+        name: name.to_owned(),
+        category,
+        description: description.to_owned(),
+        inputs,
+        outputs,
+        params,
+        work_budget,
+        cancellation,
+        docs_link: "docs/workflow-foundation.md".to_owned(),
+        source: NodeSource::Curated,
+        dynamic_inputs,
+        dynamic_outputs,
+    }
+}
+
+fn dyn_port(prefix: &str, ty: PortType, optional: bool, description: &str) -> DynamicPortSpec {
+    DynamicPortSpec {
+        prefix: prefix.to_owned(),
+        ty,
+        optional,
+        description: description.to_owned(),
     }
 }
 
@@ -1421,6 +1862,96 @@ fn curated_nodes() -> Vec<NodeManifest> {
             ],
             crate_limits(),
             compute_cancellation(),
+        ),
+        curated_dynamic(
+            "transform.split_columns",
+            Transform,
+            "Split a series set into one output per selected value column, keeping shared columns.",
+            vec![port("data", TimeSeriesSet, "Input series set")],
+            vec![],
+            vec![
+                param("valueColumns", ParamType::Json, false, Some(JsonValue::Array(Vec::new())), "Value/feature columns to emit as separate outputs"),
+                param("sharedColumns", ParamType::Json, false, Some(JsonValue::Null), "Columns to keep in every output (default: time + date_* columns)"),
+                param("includeSeriesMetadata", ParamType::Boolean, false, Some(JsonValue::Bool(true)), "Preserve series metadata on each output"),
+            ],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported { reason: "column split is a bounded in-memory projection".to_owned() },
+            vec![],
+            vec![dyn_port("out:col:", TimeSeriesSet, false, "One output per selected column (out:col:<encoded column>)")],
+        ),
+        curated_dynamic(
+            "transform.group_by_key",
+            Transform,
+            "Partition a long-format series set by key columns into a partitioned dataset and optional per-key outputs.",
+            vec![port("data", TimeSeriesSet, "Input long-format series set")],
+            vec![port("partitioned", TimeSeriesSet, "Partitioned series set containing all groups")],
+            vec![
+                param("keyColumns", ParamType::Json, false, Some(JsonValue::Array(vec![JsonValue::from("series_id")])), "Columns/labels that identify a series group"),
+                param("selectedKeys", ParamType::Json, false, Some(JsonValue::from("all")), "Keys to expose as dynamic outputs (\"all\" or array of key strings)"),
+                param("maxDynamicOutputs", ParamType::Integer, false, Some(JsonValue::from(50_i64)), "Maximum number of dynamic per-key outputs when selectedKeys=\"all\""),
+            ],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported { reason: "grouping is a bounded in-memory partition".to_owned() },
+            vec![],
+            vec![dyn_port("out:series:", TimeSeriesSet, false, "One output per selected series key (out:series:<encoded key>)")],
+        ),
+        curated_dynamic(
+            "transform.temporal_split",
+            Transform,
+            "Split a time series by time into train/test (and optional folds) with deterministic semantics.",
+            vec![port("data", TimeSeriesSet, "Input series set")],
+            vec![
+                port("train", TimeSeriesSet, "Training split"),
+                port("test", TimeSeriesSet, "Test split"),
+            ],
+            vec![
+                param("mode", ParamType::Enum(vec!["cutoff".into(),"fraction".into(),"rolling".into(),"kfold".into(),"group".into()]), false, Some(JsonValue::from("fraction")), "Temporal split mode"),
+                param("cutoffTime", ParamType::Json, false, Some(JsonValue::Null), "Cutoff timestamp for cutoff mode"),
+                param("trainFraction", ParamType::Number, false, Some(JsonValue::from(0.8_f64)), "Train fraction for fraction mode"),
+                param("testHorizon", ParamType::Json, false, Some(JsonValue::Null), "Test horizon (row count)"),
+                param("folds", ParamType::Integer, false, Some(JsonValue::from(5_i64)), "Number of folds for kfold/rolling modes"),
+                param("gap", ParamType::Integer, false, Some(JsonValue::from(0_i64)), "Gap (rows) between train and test"),
+                param("seriesMode", ParamType::Enum(vec!["global".into(),"perSeries".into()]), false, Some(JsonValue::from("global")), "Apply split globally or per series"),
+                param("seed", ParamType::Integer, false, Some(JsonValue::from(42_i64)), "Deterministic seed"),
+                param("shuffle", ParamType::Boolean, false, Some(JsonValue::Bool(false)), "Deterministic shuffle (only where allowed)"),
+                param("groupColumn", ParamType::Json, false, Some(JsonValue::Null), "Group/date_feature column for group mode"),
+            ],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported { reason: "temporal split is a bounded in-memory partition".to_owned() },
+            vec![],
+            vec![dyn_port("fold_", TimeSeriesSet, true, "Fold outputs named fold_<i>_train / fold_<i>_test")],
+        ),
+        curated_dynamic(
+            "transform.merge",
+            Transform,
+            "Merge or concatenate multiple series-set inputs with explicit join/fill/collision semantics.",
+            vec![
+                port("in_0", TimeSeriesSet, "First input series set"),
+                port("in_1", TimeSeriesSet, "Second input series set"),
+            ],
+            vec![port("data", TimeSeriesSet, "Merged/concatenated series set")],
+            vec![
+                param("mode", ParamType::Enum(vec!["join".into(),"concat".into()]), false, Some(JsonValue::from("join")), "Merge mode"),
+                param("joinType", ParamType::Enum(vec!["outer".into(),"inner".into(),"left".into(),"right".into()]), false, Some(JsonValue::from("outer")), "Join type for join mode"),
+                param("joinKeys", ParamType::Json, false, Some(JsonValue::Array(vec![JsonValue::from("time")])), "Join keys"),
+                param("fill", ParamType::Enum(vec!["none".into(),"ffill".into(),"bfill".into(),"linear".into(),"nearest".into(),"asof".into(),"extrapolate".into(),"resample".into()]), false, Some(JsonValue::from("none")), "Fill strategy for missing aligned values"),
+                param("ffillMaxGap", ParamType::Json, false, Some(JsonValue::Null), "Max gap for forward fill"),
+                param("bfillMaxGap", ParamType::Json, false, Some(JsonValue::Null), "Max gap for backward fill"),
+                param("linearMaxGap", ParamType::Json, false, Some(JsonValue::Null), "Max gap for linear interpolation"),
+                param("asofToleranceMs", ParamType::Json, false, Some(JsonValue::Null), "As-of tolerance in ms"),
+                param("extrapolateMaxGap", ParamType::Json, false, Some(JsonValue::Null), "Max gap for extrapolation"),
+                param("resampleFrequency", ParamType::Json, false, Some(JsonValue::Null), "Resample frequency when fill=resample"),
+                param("resampleAggregation", ParamType::Enum(vec!["mean".into(),"sum".into(),"min".into(),"max".into(),"count".into(),"last".into()]), false, Some(JsonValue::from("mean")), "Aggregation for resample fill"),
+                param("columnCollisionPolicy", ParamType::Enum(vec!["error".into(),"coalesce".into(),"suffix".into()]), false, Some(JsonValue::from("coalesce")), "Policy for same-name value columns"),
+                param("seriesKeyCollisionPolicy", ParamType::Enum(vec!["error".into(),"rename".into()]), false, Some(JsonValue::from("error")), "Policy for series key collisions in concat mode"),
+                param("columnUnion", ParamType::Boolean, false, Some(JsonValue::Bool(false)), "Allow concat of inputs with different column schemas by unioning columns (missing values become null)"),
+                param("unitMismatch", ParamType::Enum(vec!["error".into(),"allow".into(),"convert".into()]), false, Some(JsonValue::from("error")), "Explicit resolution when input units differ: error (default), allow, or convert (explicit opt-in)"),
+                param("timezoneMismatch", ParamType::Enum(vec!["error".into(),"allow".into(),"align".into()]), false, Some(JsonValue::from("error")), "Explicit resolution when input timezones differ: error (default), allow, or align (explicit opt-in)"),
+            ],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported { reason: "merge is a bounded in-memory operation".to_owned() },
+            vec![dyn_port("in_", TimeSeriesSet, true, "Additional merge inputs (in_0, in_1, ..., in_N)")],
+            vec![],
         ),
     ]
 }
