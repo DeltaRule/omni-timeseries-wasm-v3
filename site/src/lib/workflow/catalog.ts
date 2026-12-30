@@ -506,7 +506,7 @@ export const CURATED_MANIFESTS: readonly NodeManifest[] = Object.freeze([
     "Evaluation",
     "Analyze a time series and emit summary statistics plus an analysis payload.",
     [port("data", "TimeSeriesSet", "Input time series set")],
-    [port("summary", "Table", "Summary statistics table"), port("analysis", "JSON", "Analysis payload")],
+    [port("summary", "Table", "Summary statistics table"), port("analysis", "Analysis", "Analysis payload")],
     [
       param("columns", "JSON", false, "all-numeric", 'Columns to analyze ("all-numeric" or array)'),
       param("stats", "JSON", false, ["mean","median","std","min","max","sum","count","missing","quantiles"], "Statistics to compute"),
@@ -520,7 +520,7 @@ export const CURATED_MANIFESTS: readonly NodeManifest[] = Object.freeze([
     "Evaluation",
     "Evaluate predictions against actuals (backtest).",
     [port("actual", "TimeSeriesSet", "Actual values"), port("predicted", "TimeSeriesSet", "Predicted values", true)],
-    [port("metrics", "Metrics", "Evaluation metrics"), port("residuals", "JSON", "Residuals")],
+    [port("metrics", "Metrics", "Evaluation metrics"), port("residuals", "Residuals", "Residuals")],
     [
       param("actualColumn", "String", false, null, "Actual column name"),
       param("predictedColumn", "String", false, null, "Predicted column name"),
@@ -559,7 +559,7 @@ export const CURATED_MANIFESTS: readonly NodeManifest[] = Object.freeze([
     "Output",
     "Render a chart specification from a payload.",
     [port("data", "JSON", "Input data (TimeSeriesSet, Forecast, Residuals or Metrics)")],
-    [port("chart", "JSON", "Chart specification")],
+    [port("chart", "Chart", "Chart specification")],
     [
       param("chartType", "Enum(line|bar|area|area-band|multi)", false, "line", "Chart type"),
       param("xColumn", "String", false, "time", "X column"),

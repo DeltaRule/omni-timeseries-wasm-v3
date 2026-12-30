@@ -668,26 +668,6 @@ function asNumberArray(values: unknown[]): number[] {
   return values.map((v) => (v === null || v === undefined ? Number.NaN : Number(v)));
 }
 
-function allNumericColumnNames(entries: SeriesEntry[], requested: unknown): string[] {
-  // The in-memory series representation is single-valued; accept "all-numeric", "value",
-  // or a specific series name. Anything else is unsupported for this payload shape.
-  if (requested === undefined || requested === null || requested === "all-numeric") {
-    return ["value"];
-  }
-  if (Array.isArray(requested)) {
-    const names = requested.map((v) => String(v));
-    const bad = names.filter((n) => n !== "value" && !entries.some((e) => e.name === n));
-    if (bad.length > 0) {
-      throw nodeError(NODE_ERROR.STATS_UNSUPPORTED, `Unsupported/non-numeric column selection: ${bad.join(", ")}`);
-    }
-    return names.length ? names : ["value"];
-  }
-  if (typeof requested === "string") {
-    if (requested === "value" || entries.some((e) => e.name === requested)) return [requested];
-    throw nodeError(NODE_ERROR.STATS_UNSUPPORTED, `Unsupported/non-numeric column selection: ${requested}`);
-  }
-  throw nodeError(NODE_ERROR.STATS_UNSUPPORTED, "columns must be \"all-numeric\" or an array of column names");
-}
 
 function quantile(sorted: number[], q: number): number {
   if (sorted.length === 0) return Number.NaN;
@@ -800,17 +780,29 @@ function computeBacktestMetrics(actual: number[], predicted: number[], requested
   return { values: out, warnings };
 }
 
-function pickColumnFromSeriesEntries(entries: SeriesEntry[], column: string | null | undefined): number[] {
+function pickColumnFromSeriesEntries(entries: SeriesEntry[], column: string | null | undefined, fallbackNames: string[] = []): number[] {
   // Single-value series representation: accept "value" or the series name; default to value.
-  if (!column || column === "value") {
-    return asNumberArray((entries[0]?.values ?? []) as unknown[]);
+  if (column) {
+    if (column === "value") {
+      if (entries.length === 1) return asNumberArray((entries[0]?.values ?? []) as unknown[]);
+      // if multiple series, prefer a series literally named "value"
+      const named = entries.find((e) => e.name === column);
+      if (named) return asNumberArray(named.values as unknown[]);
+      return asNumberArray((entries[0]?.values ?? []) as unknown[]);
+    }
+    const match = entries.find((e) => e.name === column);
+    if (match) return asNumberArray(match.values as unknown[]);
+    const byMeta = entries.find((e) => ((e as any).metadata?.source_column === column));
+    if (byMeta) return asNumberArray(byMeta.values as unknown[]);
+    // If there is exactly one series, allow column to refer to its value.
+    if (entries.length === 1) return asNumberArray((entries[0].values ?? []) as unknown[]);
+    throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, `Column "${column}" not found in dataset`);
   }
-  // If a series name matches, use that series' values.
-  const match = entries.find((e) => e.name === column);
-  if (match) return asNumberArray(match.values as unknown[]);
-  // If there is exactly one series, allow "value"-like aliases by falling back.
-  if (entries.length === 1) return asNumberArray((entries[0].values ?? []) as unknown[]);
-  throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, `Column "${column}" not found in dataset`);
+  for (const name of fallbackNames) {
+    const found = entries.find((e) => e.name === name);
+    if (found) return asNumberArray(found.values as unknown[]);
+  }
+  return asNumberArray((entries[0]?.values ?? []) as unknown[]);
 }
 
 function parseAssertions(value: unknown): { column: string; operator: string; value?: unknown }[] {
@@ -1049,41 +1041,100 @@ function curatedExecutor(
     case "analysis": {
       const entries = seriesEntries(inputs.data);
       const paramsRec = node.params as Record<string, unknown>;
-      const columns = allNumericColumnNames(entries, paramsRec.columns ?? "all-numeric");
+      const columnsParam = paramsRec.columns ?? "all-numeric";
       const statsListRaw = paramsRec.stats;
       const statsList = Array.isArray(statsListRaw) ? statsListRaw.map(String) : ["mean","median","std","min","max","sum","count","missing","quantiles"];
       const quantilesRaw = paramsRec.quantiles;
       const quantiles = Array.isArray(quantilesRaw) ? quantilesRaw.map((q) => Number(q)).filter((q) => Number.isFinite(q)) : [0.25, 0.5, 0.75];
       const perSeries = paramsRec.perSeries !== false;
       const groupBySeries = paramsRec.groupBySeries !== false;
+
+      const supportedStats = new Set(["mean","median","std","min","max","sum","count","missing","quantiles"]);
+      for (const st of statsList) {
+        if (!supportedStats.has(String(st))) {
+          throw nodeError(NODE_ERROR.STATS_UNSUPPORTED, `Unsupported statistic: ${String(st)}`);
+        }
+      }
+
       const rows: Record<string, unknown>[] = [];
       const perSeriesOut: Record<string, unknown>[] = [];
+
       entries.forEach((entry, idx) => {
         const seriesKey = entry.name ?? `series-${idx}`;
-        const colName = columns[0] ?? "value";
-        const values = asNumberArray((entry.values ?? []) as unknown[]);
-        const finite = values.filter((v) => Number.isFinite(v));
-        for (const stat of statsList) {
-          const items = computeStat(values, stat, quantiles);
-          for (const item of items) {
-            rows.push({
-              seriesKey: groupBySeries ? seriesKey : "all",
-              column: colName,
-              stat: item.stat,
-              value: item.value,
-            });
+        const meta = (entry as any).metadata as Record<string, unknown> | undefined;
+        const colName = (typeof meta?.source_column === "string" && meta.source_column) ? meta.source_column : "value";
+        const dateFeatures = ((entry as any).date_features && typeof (entry as any).date_features === "object")
+          ? ((entry as any).date_features as Record<string, unknown>)
+          : null;
+
+        const isValidColumn = (c: string): boolean => {
+          if (c === colName || c === "value") return true;
+          if (dateFeatures && Array.isArray(dateFeatures[c])) return true;
+          return false;
+        };
+        const getColumnValues = (c: string): unknown[] => {
+          if (c === colName || c === "value") return (entry.values ?? []) as unknown[];
+          if (dateFeatures && Array.isArray(dateFeatures[c])) return dateFeatures[c] as unknown[];
+          return (entry.values ?? []) as unknown[];
+        };
+
+        let colsToAnalyze: string[];
+        if (columnsParam === "all-numeric" || columnsParam === "all" || columnsParam === undefined || columnsParam === null) {
+          colsToAnalyze = [colName];
+          if (dateFeatures) {
+            for (const [fname, arr] of Object.entries(dateFeatures)) {
+              if (Array.isArray(arr)) colsToAnalyze.push(fname);
+            }
+          }
+        } else if (Array.isArray(columnsParam)) {
+          colsToAnalyze = columnsParam.map(String);
+          for (const c of colsToAnalyze) {
+            if (!isValidColumn(c)) {
+              throw nodeError(NODE_ERROR.STATS_UNSUPPORTED, `Unsupported/non-numeric column selection: ${c}`);
+            }
+          }
+          if (colsToAnalyze.length === 0) colsToAnalyze = [colName];
+        } else if (typeof columnsParam === "string") {
+          if (!isValidColumn(columnsParam)) {
+            throw nodeError(NODE_ERROR.STATS_UNSUPPORTED, `Unsupported/non-numeric column selection: ${columnsParam}`);
+          }
+          colsToAnalyze = [columnsParam];
+        } else {
+          throw nodeError(NODE_ERROR.STATS_UNSUPPORTED, "columns must be \"all-numeric\" or an array of column names");
+        }
+
+        for (const col of colsToAnalyze) {
+          const values = asNumberArray(getColumnValues(col));
+          for (const stat of statsList) {
+            const items = computeStat(values, stat, quantiles);
+            for (const item of items) {
+              rows.push({
+                seriesKey: groupBySeries ? seriesKey : "all",
+                column: col,
+                stat: item.stat,
+                value: item.value,
+              });
+            }
           }
         }
+
         if (perSeries) {
-          const mean = finite.length ? finite.reduce((a,b)=>a+b,0)/finite.length : null;
-          const std = finite.length ? Math.sqrt(finite.reduce((a,b)=>a+(b-(mean as number))**2,0)/finite.length) : null;
+          const values = asNumberArray((entry.values ?? []) as unknown[]);
+          const finite = values.filter((v) => Number.isFinite(v));
+          const mean = finite.length ? finite.reduce((a, b) => a + b, 0) / finite.length : null;
+          const std = finite.length ? Math.sqrt(finite.reduce((a, b) => a + (b - (mean as number)) ** 2, 0) / finite.length) : null;
+          let lastValue: number | null = null;
+          for (let i = values.length - 1; i >= 0; i--) {
+            const v = values[i];
+            if (Number.isFinite(v)) { lastValue = v; break; }
+          }
           perSeriesOut.push({
             seriesKey,
             column: colName,
             history: {
               mean,
               std,
-              lastValue: values.length ? (Number.isFinite(values[values.length-1]) ? values[values.length-1] : null) : null,
+              lastValue,
             },
             forecast: { mean: null },
             trend: { slope: linearTrendSlope(values) },
@@ -1092,8 +1143,9 @@ function curatedExecutor(
           });
         }
       });
+
       return {
-        summary: { kind: "Table", columns: ["seriesKey","column","stat","value"], rows },
+        summary: { kind: "Table", columns: ["seriesKey", "column", "stat", "value"], rows },
         analysis: { kind: "Analysis", perSeries: perSeriesOut, groupBySeries },
       };
     }
@@ -1109,7 +1161,7 @@ function curatedExecutor(
       let actualValues: number[] = [];
       let predictedValues: number[] = [];
 
-      const actualInput = inputs.actual;
+      const actualInput = inputs.actual ?? inputs.data ?? inputs.series;
       const predictedInput = inputs.predicted;
       if (actualInput === undefined || actualInput === null) {
         throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Backtest requires an actual input dataset/series");
@@ -1119,8 +1171,8 @@ function curatedExecutor(
         // Two-input case
         const actualEntries = seriesEntries(actualInput);
         const predictedEntries = seriesEntries(predictedInput);
-        actualValues = pickColumnFromSeriesEntries(actualEntries, actualCol);
-        predictedValues = pickColumnFromSeriesEntries(predictedEntries, predictedCol);
+        actualValues = pickColumnFromSeriesEntries(actualEntries, actualCol, ["actual","y","target","truth"]);
+        predictedValues = pickColumnFromSeriesEntries(predictedEntries, predictedCol, ["predicted","forecast","yhat","pred"]);
       } else {
         // Single-dataset case: both columns live in the same payload.
         const entries = seriesEntries(actualInput);

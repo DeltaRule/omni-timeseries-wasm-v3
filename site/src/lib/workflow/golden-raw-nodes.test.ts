@@ -10,9 +10,22 @@ import type { GraphNode, NodeManifest } from "./types";
 import type { TimeSeriesWasm } from "../wasm";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const wasmGluePath = path.join(here, "../../../public/wasm/time_series_wasm_v3.js");
-const wasmBytesPath = path.join(here, "../../../public/wasm/time_series_wasm_v3_bg.wasm");
-const hasRealWasm = existsSync(wasmGluePath) && existsSync(wasmBytesPath);
+const wasmCandidates = [
+  path.join(here, "../../../public/wasm"),
+  path.join(here, "../../../dist/wasm"),
+];
+function findWasmDir(): string | null {
+  for (const dir of wasmCandidates) {
+    if (existsSync(path.join(dir, "time_series_wasm_v3.js")) && existsSync(path.join(dir, "time_series_wasm_v3_bg.wasm"))) {
+      return dir;
+    }
+  }
+  return null;
+}
+const wasmDir = findWasmDir();
+const wasmGluePath = path.join((wasmDir ?? wasmCandidates[0]), "time_series_wasm_v3.js");
+const wasmBytesPath = path.join((wasmDir ?? wasmCandidates[0]), "time_series_wasm_v3_bg.wasm");
+const hasRealWasm = wasmDir !== null;
 
 function isArrayRustType(rustType: string): boolean {
   const c = rustType.replace(/\s+/g, "");
@@ -170,17 +183,22 @@ describe("golden raw WASM node definitions (per export)", () => {
   });
 });
 
-describe.skipIf(!hasRealWasm)("golden raw WASM node execution vs direct WASM (per export)", () => {
+describe("golden raw WASM node execution vs direct WASM (per export)", () => {
   let wasm: TimeSeriesWasm;
   const manifests = rawWasmManifests();
 
   beforeAll(async () => {
+    if (!hasRealWasm) {
+      throw new Error(
+        "Missing prebuilt WASM artifacts. Build them first (e.g. `wasm-pack build --release --locked --target web --out-dir site/public/wasm` or `./site/build.sh`) so golden raw-node execution tests can run."
+      );
+    }
     const glueUrl = pathToFileURL(wasmGluePath).href;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const glue: any = await import(/* @vite-ignore */ glueUrl);
     await glue.default({ module_or_path: readFileSync(wasmBytesPath) });
     wasm = glue as unknown as TimeSeriesWasm;
-  }, 60_000);
+  }, 120_000);
 
   it("every export has a matching WASM function", () => {
     for (const m of manifests) {

@@ -84,7 +84,10 @@ export const PORT_CLASSES: Record<PortType, string> = {
   String: "border-pink-300 bg-pink-50 text-pink-800",
   JSON: "border-orange-300 bg-orange-50 text-orange-800",
   Forecast: "border-blue-300 bg-blue-50 text-blue-800",
+  Residuals: "border-rose-300 bg-rose-50 text-rose-800",
   Metrics: "border-teal-300 bg-teal-50 text-teal-800",
+  Analysis: "border-indigo-300 bg-indigo-50 text-indigo-800",
+  Chart: "border-cyan-300 bg-cyan-50 text-cyan-800",
   Boolean: "border-lime-300 bg-lime-50 text-lime-800",
   Error: "border-red-300 bg-red-50 text-red-800",
 };

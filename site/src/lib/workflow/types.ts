@@ -11,7 +11,10 @@ export const PORT_TYPES = [
   "String",
   "JSON",
   "Forecast",
+  "Residuals",
   "Metrics",
+  "Analysis",
+  "Chart",
   "Boolean",
   "Error",
 ] as const;

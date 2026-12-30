@@ -18,6 +18,9 @@ export function portTypeAccepts(target: PortType, source: PortType): boolean {
   if (target === "Table") {
     return source === "TimeSeriesSet" || source === "Dataset" || source === "Forecast";
   }
+  if (target === "TimeSeriesSet") {
+    return source === "Forecast";
+  }
   if (target === "JSON") {
     return source !== "Error";
   }

@@ -11,6 +11,9 @@ function expected(target: PortType, source: PortType): boolean {
   if (target === "Table") {
     return source === "TimeSeriesSet" || source === "Dataset" || source === "Forecast";
   }
+  if (target === "TimeSeriesSet") {
+    return source === "Forecast";
+  }
   if (target === "JSON") {
     return source !== "Error";
   }
@@ -18,8 +21,11 @@ function expected(target: PortType, source: PortType): boolean {
 }
 
 describe("port compatibility matrix", () => {
-  it("matches every target/source pair of the 10x10 contract", () => {
-    expect(PORT_TYPES).toHaveLength(10);
+  it("matches every target/source pair of the port contract", () => {
+    expect(PORT_TYPES).toHaveLength(13);
+    expect(PORT_TYPES).toContain("Analysis");
+    expect(PORT_TYPES).toContain("Residuals");
+    expect(PORT_TYPES).toContain("Chart");
     for (const target of PORT_TYPES) {
       for (const source of PORT_TYPES) {
         expect(
