@@ -11,8 +11,10 @@ import type { TimeSeriesWasm } from "../wasm";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const wasmCandidates = [
+  ...(process.env.TS_WASM_WEB_DIR ? [process.env.TS_WASM_WEB_DIR] : []),
   path.join(here, "../../../public/wasm"),
   path.join(here, "../../../dist/wasm"),
+  "/tmp/tswasm-web",
 ];
 function findWasmDir(): string | null {
   for (const dir of wasmCandidates) {

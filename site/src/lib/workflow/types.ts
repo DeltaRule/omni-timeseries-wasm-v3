@@ -95,6 +95,9 @@ export interface NodeManifest {
   dynamicInputs?: DynamicPortSpec[];
   /** Dynamic output port templates (e.g. split out:col:*). */
   dynamicOutputs?: DynamicPortSpec[];
+  /** Work-budget / cancellation metadata (required for raw WASM nodes). */
+  workBudget?: { kind: string; [key: string]: unknown };
+  cancellation?: { kind: string; [key: string]: unknown };
 }
 
 /** JSON-safe parameter/document value. */

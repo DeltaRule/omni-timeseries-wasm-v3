@@ -487,6 +487,8 @@ export function rawManifestFromFfi(node: ParsedFfiNode): NodeManifest {
             },
           ],
     params,
+    workBudget: { kind: "CrateLimits", notes: "bounded by the crate's documented MAX_* work budgets" },
+    cancellation: { kind: "Unsupported", reason: "raw WASM calls run as a single synchronous FFI invocation; use the worker/runtime work-budget guard instead of mid-flight cancellation" },
     source: { kind: "RawWasm", export: node.name },
     raw: {
       params: rawParams,
