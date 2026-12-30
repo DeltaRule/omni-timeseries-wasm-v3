@@ -506,7 +506,7 @@ function jsonSafe(value) {
     return Number.isSafeInteger(n) ? n : value.toString();
   }
   if (value instanceof BigInt64Array) return Array.from(value, (v) => jsonSafe(v));
-  if (value instanceof Float64Array) return Array.from(value);
+  if (value instanceof Float64Array) return Array.from(value, (v) => jsonSafe(v));
   if (value instanceof Uint32Array || value instanceof Uint8Array || value instanceof Int32Array) return Array.from(value);
   if (Array.isArray(value)) return value.map(jsonSafe);
   if (value && typeof value === 'object') {
@@ -521,24 +521,39 @@ function jsonSafe(value) {
 export function rawOutput(portType, returnType, result) {
   if (returnType === null || returnType === undefined || String(returnType).trim() === '' || String(returnType).trim() === '()') return {};
   if (result instanceof Float64Array || result instanceof BigInt64Array) {
-    const numbers = result instanceof Float64Array ? Array.from(result) : Array.from(result, Number);
+    const values = Array.from(result, (v) => jsonSafe(v));
     if (portType === 'TimeSeriesSet') {
-      const timestamps = result instanceof BigInt64Array ? Array.from(result, (v) => jsonSafe(v)) : Array.from(result, (_v, i) => i);
-      return { output: { kind: 'TimeSeriesSet', series: [{ timestamps_ms: timestamps, values: numbers }] } };
+      const timestamps = result instanceof BigInt64Array ? values.slice() : Array.from(result, (_v, i) => i);
+      return { output: { kind: 'TimeSeriesSet', series: [{ timestamps_ms: timestamps, values }] } };
     }
     if (portType === 'Table') {
-      return { output: { kind: 'Table', columns: [{ name: 'value', type: result instanceof BigInt64Array ? 'integer' : 'number', values: numbers }] } };
+      return {
+        output: {
+          kind: 'Table',
+          row_count: values.length,
+          columns: [{ name: 'value', type: result instanceof BigInt64Array ? 'Int64' : 'Float64', values }],
+          metadata: {},
+        },
+      };
     }
-    return { output: numbers };
+    return { output: values };
   }
   if (Array.isArray(result)) {
+    const values = result.map((v) => jsonSafe(v));
     if (portType === 'TimeSeriesSet') {
-      return { output: { kind: 'TimeSeriesSet', series: [{ timestamps_ms: result.map((_v, i) => i), values: result.map((v) => (v === null || v === undefined ? null : (typeof v === 'number' ? v : Number(v)))) }] } };
+      return { output: { kind: 'TimeSeriesSet', series: [{ timestamps_ms: values.map((_v, i) => i), values }] } };
     }
     if (portType === 'Table') {
-      return { output: { kind: 'Table', columns: ['value'], rows: result.map((v) => ({ value: jsonSafe(v) })) } };
+      return {
+        output: {
+          kind: 'Table',
+          row_count: values.length,
+          columns: [{ name: 'value', type: 'Any', values }],
+          metadata: {},
+        },
+      };
     }
-    return { output: jsonSafe(result) };
+    return { output: values };
   }
   if (result && typeof result === 'object' && portType === 'TimeSeriesSet' && Array.isArray(result.series)) {
     return { output: jsonSafe(result) };

@@ -650,7 +650,7 @@ function jsonSafe(value: unknown): unknown {
     return Number.isSafeInteger(n) ? n : value.toString();
   }
   if (value instanceof BigInt64Array) return Array.from(value, (v) => jsonSafe(v));
-  if (value instanceof Float64Array) return Array.from(value);
+  if (value instanceof Float64Array) return Array.from(value, (v) => jsonSafe(v));
   if (value instanceof Uint32Array) return Array.from(value);
   if (value instanceof Int32Array) return Array.from(value);
   if (value instanceof Uint8Array) return Array.from(value);
@@ -674,8 +674,7 @@ export function rawOutput(
     return {};
   }
   if (result instanceof Float64Array || result instanceof BigInt64Array) {
-    const numbers =
-      result instanceof Float64Array ? Array.from(result) : Array.from(result, Number);
+    const numbers: unknown[] = Array.from({ length: result.length }, (_, i) => jsonSafe(result[i]));
     if (portType === "TimeSeriesSet") {
       // A TimeSeriesSet needs one timestamp per value. A Vec<i64> return is
       // the timestamp vector; a value-only Vec<f64> return has no times of
@@ -683,8 +682,8 @@ export function rawOutput(
       // mismatched (empty timestamps, N values) series.
       const timestamps =
         result instanceof BigInt64Array
-          ? Array.from(result, (v) => jsonSafe(v) as number)
-          : Array.from(result, (_value, index) => index);
+          ? numbers.slice()
+          : Array.from({ length: result.length }, (_value, index) => index);
       return {
         output: {
           kind: "TimeSeriesSet",
@@ -696,36 +695,46 @@ export function rawOutput(
       return {
         output: {
           kind: "Table",
+          row_count: numbers.length,
           columns: [
             {
               name: "value",
-              type: result instanceof BigInt64Array ? "integer" : "number",
+              type: result instanceof BigInt64Array ? "Int64" : "Float64",
               values: numbers,
             },
           ],
+          metadata: {},
         },
       };
     }
     return { output: numbers };
   }
   if (Array.isArray(result)) {
+    const values = (result as unknown[]).map((v) => jsonSafe(v));
     if (portType === "TimeSeriesSet") {
       return {
         output: {
           kind: "TimeSeriesSet",
           series: [
             {
-              timestamps_ms: result.map((_value, index) => index),
-              values: (result as unknown[]).map((v) => (v === null || v === undefined ? null : (typeof v === "number" ? v : Number(v as any)))) ,
+              timestamps_ms: values.map((_value, index) => index),
+              values,
             },
           ],
         },
       };
     }
     if (portType === "Table") {
-      return { output: { kind: "Table", columns: ["value"], rows: result.map((v) => ({ value: jsonSafe(v) })) } };
+      return {
+        output: {
+          kind: "Table",
+          row_count: values.length,
+          columns: [{ name: "value", type: "Any", values }],
+          metadata: {},
+        },
+      };
     }
-    return { output: jsonSafe(result) };
+    return { output: values };
   }
   if (portType === "TimeSeriesSet" && result && typeof result === "object") {
     return { output: jsonSafe(result) as Record<string, unknown> };
@@ -1341,16 +1350,16 @@ function curatedExecutor(
       const paramsRec = node.params as Record<string, unknown>;
       const explicitTarget = paramsRec.targetColumn == null || paramsRec.targetColumn === "" ? null : String(paramsRec.targetColumn);
       const method = String(paramsRec.method ?? "additive");
-      const period = Math.trunc(Number(paramsRec.period));
+      const periodNum = Number(paramsRec.period);
+      const period = Math.trunc(periodNum);
       const model = String(paramsRec.model ?? "classical");
-      void model;
-      if (!Number.isFinite(period) || period < 2) {
+      if (!Number.isFinite(periodNum) || !Number.isInteger(periodNum) || periodNum < 2) {
         throw nodeError(NODE_ERROR.DECOMPOSE_INVALID_PERIOD, `Decomposition period must be an integer >= 2 (got ${String(paramsRec.period)})`);
       }
       if (method !== "additive" && method !== "multiplicative") {
         throw nodeError(NODE_ERROR.DECOMPOSE_INVALID_PERIOD, `Unsupported decomposition method: ${method}`);
       }
-      if (model !== "classical" && model !== "stl") {
+      if (model !== "classical") {
         throw nodeError(NODE_ERROR.DECOMPOSE_INVALID_PERIOD, `Unsupported decomposition model: ${model}`);
       }
       const out = input.map((entry) => {
@@ -1643,16 +1652,25 @@ function curatedExecutor(
         }
       }
       // xColumn validation: allow "time"/"timestamp" aliases
-      if (available.length > 0 && !available.includes(xColumn) && !(xColumn === "time" && available.includes("timestamp")) && !(xColumn === "timestamp" && available.includes("time"))) {
-        throw nodeError(NODE_ERROR.CHART_COLUMN_MISSING, `Chart x column not found: ${xColumn}`);
+      let resolvedXColumn = xColumn;
+      if (available.length > 0 && !available.includes(resolvedXColumn)) {
+        const timeAlias = (resolvedXColumn === "time" && available.includes("timestamp")) || (resolvedXColumn === "timestamp" && available.includes("time"));
+        if (timeAlias) {
+          // keep alias as requested
+        } else if ((resolvedXColumn === "time" || resolvedXColumn === "timestamp") && available.includes("name") && available.includes("value")) {
+          // Metrics rows are normalized to {name,value}; default x is not present.
+          resolvedXColumn = "name";
+        } else {
+          throw nodeError(NODE_ERROR.CHART_COLUMN_MISSING, `Chart x column not found: ${xColumn}`);
+        }
       }
 
-      const finalY = yColumns.length ? yColumns : (available.includes("value") ? ["value"] : available.filter((c) => c !== xColumn && c !== "time" && c !== "timestamp").slice(0, 1));
+      const finalY = yColumns.length ? yColumns : (available.includes("value") ? ["value"] : available.filter((c) => c !== resolvedXColumn && c !== "time" && c !== "timestamp").slice(0, 1));
       return {
         chart: {
           kind: "Chart",
           chartType,
-          xColumn,
+          xColumn: resolvedXColumn,
           yColumns: finalY,
           lowerColumn,
           upperColumn,

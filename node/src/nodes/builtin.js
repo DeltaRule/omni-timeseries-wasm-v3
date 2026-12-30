@@ -5454,10 +5454,10 @@ function decomposeNode(context) {
   if (method !== 'additive' && method !== 'multiplicative') {
     throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, `unsupported decomposition method "${method}"`, { method });
   }
-  if (model !== 'classical' && model !== 'stl') {
+  if (model !== 'classical') {
     throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, `unsupported decomposition model "${model}"`, { model });
   }
-  if (!Number.isFinite(period) || period < 2) {
+  if (!Number.isFinite(period) || !Number.isInteger(period) || period < 2) {
     throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, 'invalid period', { period: params.period });
   }
   const out = cloneSeriesSet(input);
@@ -5705,15 +5705,24 @@ function chartNode(context) {
       throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `chart column not found: ${col}`, { column: col, available });
     }
   }
-  if (available.length > 0 && !available.includes(xColumn) && !(xColumn === 'time' && available.includes('timestamp')) && !(xColumn === 'timestamp' && available.includes('time'))) {
-    throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `chart x column not found: ${xColumn}`, { column: xColumn, available });
+  let resolvedXColumn = xColumn;
+  if (available.length > 0 && !available.includes(resolvedXColumn)) {
+    const timeAlias = (resolvedXColumn === 'time' && available.includes('timestamp')) || (resolvedXColumn === 'timestamp' && available.includes('time'));
+    if (timeAlias) {
+      // keep alias as requested
+    } else if ((resolvedXColumn === 'time' || resolvedXColumn === 'timestamp') && available.includes('name') && available.includes('value')) {
+      // Metrics rows are normalized to {name,value}; default x is not present.
+      resolvedXColumn = 'name';
+    } else {
+      throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `chart x column not found: ${xColumn}`, { column: xColumn, available });
+    }
   }
 
   const finalY = yColumns.length ? yColumns : (available.includes('value') ? ['value'] : available.filter((c)=>c!=='time'&&c!=='timestamp'&&c!=='name'&&c!=='index').slice(0,1));
   const spec = {
     kind: 'Chart',
     chartType,
-    xColumn,
+    xColumn: resolvedXColumn,
     yColumns: finalY,
     lowerColumn,
     upperColumn,
@@ -5793,14 +5802,18 @@ function assertNode(context) {
     const vals = [];
     if (input && Array.isArray(input.series)) {
       for (const s of input.series) {
-        if (s?.metadata?.source_column === col || col === 'value' || col === 'values') {
+        const sourceCol = s?.metadata?.source_column;
+        const sk = seriesKeyOf(s);
+        const valueMatched =
+          sourceCol === col ||
+          col === 'value' ||
+          col === 'values' ||
+          sk === col;
+        if (valueMatched) {
           vals.push(...(s.values || []));
         }
         if (s?.date_features && Array.isArray(s.date_features[col])) {
           vals.push(...s.date_features[col]);
-        }
-        if (seriesKeyOf(s) === col) {
-          vals.push(...(s.values || []));
         }
       }
     } else if (input && Array.isArray(input.columns)) {

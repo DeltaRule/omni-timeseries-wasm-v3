@@ -2105,12 +2105,13 @@ fn curated_nodes() -> Vec<NodeManifest> {
         curated(
             "download",
             Output,
-            "Offer a payload for download.",
-            vec![port("data", Json, "Payload to download")],
-            vec![],
+            "Offer a payload for download. Browser triggers explicit download only; CLI writes automatically.",
+            vec![port("data", Json, "Payload to download (Table/TimeSeriesSet/Forecast/Residuals/Metrics/Analysis/JSON/Chart)")],
+            vec![port("download", Json, "Download payload (content + metadata)")],
             vec![
                 param("format", ParamType::Enum(vec!["csv".into(),"tsv".into(),"json".into()]), false, Some(JsonValue::from("json")), "Download format"),
                 param("fileName", ParamType::String, false, Some(JsonValue::from("download")), "File name"),
+                param("filename", ParamType::String, false, None, "Legacy filename alias"),
                 param("includeMetadata", ParamType::Boolean, false, Some(JsonValue::Bool(true)), "Include metadata"),
             ],
             WorkBudget::Unbounded,
