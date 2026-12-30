@@ -71,6 +71,24 @@ describe("analysis/output node executors", () => {
     ).rejects.toMatchObject({ code: "BACKTEST_MISMATCH" });
   });
 
+  it("Evaluate/Backtest rejects misspelled/missing column names on single-series inputs", async () => {
+    const actual = { kind: "TimeSeriesSet", series: [{ name: "actual", timestamps_ms: [1,2,3,4], values: [1,2,3,4] }] };
+    const pred = { kind: "TimeSeriesSet", series: [{ name: "predicted", timestamps_ms: [1,2,3,4], values: [1,2,2,5] }] };
+    // misspelled actualColumn in two-input case (single series each)
+    await expect(
+      exec(node("evaluate.backtest", { actualColumn: "actuall", predictedColumn: "predicted" }), { actual, predicted: pred }, ctx("evaluate.backtest"))
+    ).rejects.toMatchObject({ code: "BACKTEST_MISMATCH" });
+    // misspelled predictedColumn in two-input case
+    await expect(
+      exec(node("evaluate.backtest", { actualColumn: "actual", predictedColumn: "predicte" }), { actual, predicted: pred }, ctx("evaluate.backtest"))
+    ).rejects.toMatchObject({ code: "BACKTEST_MISMATCH" });
+    // misspelled column in single-dataset case (two series, one input)
+    const combined = { kind: "TimeSeriesSet", series: [actual.series[0], pred.series[0]] };
+    await expect(
+      exec(node("evaluate.backtest", { actualColumn: "actual", predictedColumn: "nope" }), { actual: combined }, ctx("evaluate.backtest"))
+    ).rejects.toMatchObject({ code: "BACKTEST_MISMATCH" });
+  });
+
   it("Evaluate/Backtest returns null MAPE/sMAPE on zero actual with warning", async () => {
     const actual = { kind: "TimeSeriesSet", series: [{ name: "actual", timestamps_ms: [1,2], values: [0, 2] }] };
     const pred = { kind: "TimeSeriesSet", series: [{ name: "predicted", timestamps_ms: [1,2], values: [1, 2] }] };

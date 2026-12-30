@@ -855,8 +855,9 @@ function pickColumnFromSeriesEntries(entries: SeriesEntry[], column: string | nu
     if (match) return asNumberArray(match.values as unknown[]);
     const byMeta = entries.find((e) => ((e as any).metadata?.source_column === column));
     if (byMeta) return asNumberArray(byMeta.values as unknown[]);
-    // If there is exactly one series, allow column to refer to its value.
-    if (entries.length === 1) return asNumberArray((entries[0].values ?? []) as unknown[]);
+    // Single-series datasets may expose the lone column as "value" (or by
+    // series name/source_column, matched above). An explicit but unknown name
+    // is a mismatch so misspelled column params fail loudly.
     throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, `Column "${column}" not found in dataset`);
   }
   for (const name of fallbackNames) {

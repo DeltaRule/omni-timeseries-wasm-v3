@@ -17,6 +17,7 @@ export const PORT_TYPES = Object.freeze([
   'Residuals',
   'Metrics',
   'Analysis',
+  'Chart',
   'Boolean',
   'Error',
 ]);

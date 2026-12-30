@@ -641,7 +641,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     'Output',
     'Render a chart specification from a payload.',
     [port('data', 'JSON', 'Input data (TimeSeriesSet, Forecast, Residuals or Metrics)')],
-    [port('chart', 'JSON', 'Chart specification')],
+    [port('chart', 'Chart', 'Chart specification')],
     [
       param('chartType', 'Enum(line|bar|area|area-band|multi)', false, 'line', 'Chart type'),
       param('xColumn', 'String', false, 'time', 'X column'),
