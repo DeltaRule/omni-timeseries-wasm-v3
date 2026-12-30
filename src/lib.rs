@@ -425,7 +425,11 @@ pub use forecast::{
     compute_theta_forecast, ForecastResult,
 };
 #[allow(unused_imports)]
+pub use garch::compute_garch_forecast;
+#[allow(unused_imports)]
 pub use uc::{compute_uc_forecast, UcForecastResult};
+#[allow(unused_imports)]
+pub use var::compute_var_forecast;
 
 #[cfg(feature = "wasm")]
 pub use ffi::{

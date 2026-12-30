@@ -637,6 +637,9 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
     let exog = json_vec_f64(&parsed, "exog");
     let future_exog = json_vec_f64(&parsed, "future_exog");
     let n_exog = json_u32(&parsed, "n_exog", 0);
+    let endog = json_vec_f64(&parsed, "endog");
+    let n_series = json_u32(&parsed, "n_series", 0);
+    let target_index = json_u32(&parsed, "targetIndex", 0);
 
     let result_str = match model.as_str() {
         "seasonalNaive" | "seasonal_naive" => {
@@ -834,6 +837,33 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
                     let aic = v.get(off+3).copied();
                     let bic = v.get(off+4).copied();
                     ok_forecast(forecasts, lower, upper, mae, rmse, mape, aic, bic, None)
+                }
+                Err(e) => err_json(&format!("{e}")),
+            }
+        }
+        "var" => {
+            let order = json_u32(p, "order", 1).max(1);
+            let ns = if n_series == 0 { 1 } else { n_series };
+            let endog_slice = if endog.is_empty() { values.clone() } else { endog.clone() };
+            match time_series_wasm_v3::compute_var_forecast(&endog_slice, ns, &exog, n_exog, order, horizon, &future_exog) {
+                Ok(forecasts) => {
+                    let h = horizon as usize;
+                    let nsz = ns as usize;
+                    let ti = target_index as usize;
+                    let mut target_forecasts = Vec::with_capacity(h);
+                    for step in 0..h {
+                        let idx = step * nsz + ti;
+                        target_forecasts.push(*forecasts.get(idx).unwrap_or(&0.0));
+                    }
+                    ok_forecast(&target_forecasts, None, None, 0.0, 0.0, None, None, None, None)
+                }
+                Err(e) => err_json(&format!("{e}")),
+            }
+        }
+        "garch" => {
+            match time_series_wasm_v3::compute_garch_forecast(&ts, &values, horizon) {
+                Ok((forecasts, aic, bic)) => {
+                    ok_forecast(&forecasts, None, None, 0.0, 0.0, None, Some(aic), Some(bic), None)
                 }
                 Err(e) => err_json(&format!("{e}")),
             }
