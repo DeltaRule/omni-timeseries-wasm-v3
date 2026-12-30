@@ -1441,7 +1441,10 @@ function curatedExecutor(
         throw nodeError(NODE_ERROR.ANOMALY_THRESHOLD_INVALID, `Anomaly threshold must be a positive number (got ${String(paramsRec.threshold)})`);
       }
       const windowRaw = paramsRec.window;
-      const window = windowRaw === null || windowRaw === undefined ? null : Number(windowRaw);
+      const window = windowRaw === null || windowRaw === undefined || windowRaw === "" ? null : Number(windowRaw);
+      if (window !== null && (!Number.isFinite(window) || !Number.isInteger(window) || window <= 0)) {
+        throw nodeError(NODE_ERROR.ANOMALY_THRESHOLD_INVALID, `Anomaly rolling window must be a positive integer when provided (got ${String(windowRaw)})`);
+      }
       if (method !== "zscore" && method !== "iqr" && method !== "rolling") {
         throw nodeError(NODE_ERROR.ANOMALY_THRESHOLD_INVALID, `Unsupported anomaly method: ${method}`);
       }
@@ -1491,7 +1494,7 @@ function curatedExecutor(
           }
         } else {
           // rolling
-          const w = (window !== null && Number.isFinite(window) && window > 0) ? Math.trunc(window) : 5;
+          const w = window ?? 5;
           for (let i = 0; i < n; i++) {
             const start = Math.max(0, i - w + 1);
             const windowVals: number[] = [];
@@ -1590,9 +1593,18 @@ function curatedExecutor(
           cols.forEach((c) => { r[String(c.name ?? "")] = c.values?.[i]; });
           return r;
         });
-      } else if (rec && (rec.kind === "Metrics" || rec.values)) {
-        const values = (rec.values && typeof rec.values === "object") ? (rec.values as Record<string, unknown>) : rec;
-        available = Object.keys(values as object);
+      } else if (rec && Array.isArray((rec as any).values) && Array.isArray((rec as any).actual) && Array.isArray((rec as any).predicted)) {
+        // Residuals-like payload (check before Metrics: residuals also have a `values` array)
+        const rvals = (rec as any).values as unknown[];
+        const avals = (rec as any).actual as unknown[];
+        const pvals = (rec as any).predicted as unknown[];
+        available = ["index", "residual", "actual", "predicted"];
+        const n = Math.max(rvals.length, avals.length, pvals.length);
+        rows = Array.from({ length: n }, (_, i) => ({ index: i, residual: rvals[i], actual: avals[i], predicted: pvals[i] }));
+      } else if (rec && (rec.kind === "Metrics" || (rec.values && typeof rec.values === "object" && !Array.isArray(rec.values)))) {
+        const values = (rec.values && typeof rec.values === "object" && !Array.isArray(rec.values)) ? (rec.values as Record<string, unknown>) : rec;
+        // Rows are normalized to {name,value}; expose that schema for validation.
+        available = ["name", "value"];
         rows = Object.entries(values as Record<string, unknown>).map(([k, v]) => ({ name: k, value: v }));
         if (!yColumns.length) {
           // bar chart of metric values
@@ -1603,15 +1615,14 @@ function curatedExecutor(
         const mean = rec.mean as unknown[];
         const ts = Array.isArray(rec.timestamps) ? (rec.timestamps as unknown[]) : mean.map((_,i)=>i);
         available = ["time", "mean", "fitted", "actual", "lower", "upper"];
-        rows = mean.map((v, i) => ({ time: ts[i], mean: v, fitted: Array.isArray(rec.fitted) ? rec.fitted[i] : null, actual: Array.isArray(rec.actual) ? rec.actual[i] : null }));
-      } else if (rec && Array.isArray((rec as any).values) && Array.isArray((rec as any).actual) && Array.isArray((rec as any).predicted)) {
-        // Residuals-like payload
-        const rvals = (rec as any).values as unknown[];
-        const avals = (rec as any).actual as unknown[];
-        const pvals = (rec as any).predicted as unknown[];
-        available = ["index", "residual", "actual", "predicted"];
-        const n = Math.max(rvals.length, avals.length, pvals.length);
-        rows = Array.from({ length: n }, (_, i) => ({ index: i, residual: rvals[i], actual: avals[i], predicted: pvals[i] }));
+        rows = mean.map((v, i) => ({
+          time: ts[i],
+          mean: v,
+          fitted: Array.isArray(rec.fitted) ? rec.fitted[i] : null,
+          actual: Array.isArray(rec.actual) ? rec.actual[i] : null,
+          lower: Array.isArray((rec as any).lower) ? (rec as any).lower[i] : null,
+          upper: Array.isArray((rec as any).upper) ? (rec as any).upper[i] : null,
+        }));
       } else {
         // generic JSON
         if (Array.isArray(data)) {

@@ -5544,7 +5544,11 @@ function anomalyNode(context) {
   if (!Number.isFinite(threshold) || threshold <= 0) {
     throw nodeFailCode(context, ERROR_ANOMALY_THRESHOLD_INVALID, 'threshold must be > 0', { threshold: params.threshold });
   }
-  const window = params.window == null ? null : Number(params.window);
+  const windowRaw = params.window;
+  const window = windowRaw === null || windowRaw === undefined || windowRaw === '' ? null : Number(windowRaw);
+  if (window !== null && (!Number.isFinite(window) || !Number.isInteger(window) || window <= 0)) {
+    throw nodeFailCode(context, ERROR_ANOMALY_THRESHOLD_INVALID, 'window must be a positive integer when provided', { window: params.window });
+  }
   const out = cloneSeriesSet(input);
   for (const s of (out.series || [])) {
     const colName = s?.metadata?.source_column || 'value';
@@ -5584,7 +5588,7 @@ function anomalyNode(context) {
         flag[i] = v < lower || v > upper;
       }
     } else if (method === 'rolling') {
-      const w = window && window > 0 ? window : 5;
+      const w = window ?? 5;
       for (let i = 0; i < n; i++) {
         const start = Math.max(0, i - w + 1);
         const windowVals = [];
@@ -5667,7 +5671,8 @@ function chartNode(context) {
   } else if (rec && (rec.kind === 'Metrics' || (rec.values && typeof rec.values === 'object' && !Array.isArray(rec.values)))) {
     // Metrics-like payload
     const values = (rec.values && typeof rec.values === 'object' && !Array.isArray(rec.values)) ? rec.values : rec;
-    available = Object.keys(values);
+    // Rows are normalized to {name,value}; expose that schema for validation.
+    available = ['name', 'value'];
     rows = Object.entries(values).map(([k, v]) => ({ name: k, value: v }));
     if (yColumns.length === 0) {
       const spec = { kind: 'Chart', chartType, xColumn: 'name', yColumns: ['value'], lowerColumn, upperColumn, yScale, legend, rows, data: input, sourceKind: rec.kind ?? 'Metrics' };
