@@ -350,6 +350,9 @@ function seriesToArrays(seriesPayload, name) {
 
 function toI64Array(values, name) {
   return BigInt64Array.from((Array.from(values ?? [])).map((v, i) => {
+    if (v === null || v === undefined) {
+      throw new Error(`raw WASM argument "${name}"[${i}] is missing; integer arrays do not support null/undefined`);
+    }
     if (typeof v === 'bigint') return v;
     const n = Number(v);
     if (!Number.isFinite(n) || !Number.isInteger(n)) throw new Error(`raw WASM argument "${name}"[${i}] must be an integer timestamp`);
@@ -358,6 +361,7 @@ function toI64Array(values, name) {
 }
 function toF64Array(values, name) {
   return Float64Array.from((Array.from(values ?? [])).map((v, i) => {
+    if (v === null || v === undefined) return Number.NaN;
     const n = typeof v === 'bigint' ? Number(v) : Number(v);
     if (!Number.isFinite(n)) throw new Error(`raw WASM argument "${name}"[${i}] must be a finite number`);
     return n;
@@ -365,6 +369,9 @@ function toF64Array(values, name) {
 }
 function toU32Array(values, name) {
   return Uint32Array.from((Array.from(values ?? [])).map((v, i) => {
+    if (v === null || v === undefined) {
+      throw new Error(`raw WASM argument "${name}"[${i}] is missing; unsigned integer arrays do not support null/undefined`);
+    }
     const n = Number(v);
     if (!Number.isFinite(n) || n < 0) throw new Error(`raw WASM argument "${name}"[${i}] must be an unsigned integer`);
     return n;
@@ -623,22 +630,30 @@ function jsonSafe(value) {
 export function rawOutput(portType, returnType, result) {
   if (returnType === null || returnType === undefined || String(returnType).trim() === '' || String(returnType).trim() === '()') return {};
   if (result instanceof Float64Array || result instanceof BigInt64Array) {
-    const values = Array.from(result, (v) => jsonSafe(v));
+    const numbers = Array.from(result, (v) => jsonSafe(v));
     if (portType === 'TimeSeriesSet') {
-      const timestamps = result instanceof BigInt64Array ? values.slice() : Array.from(result, (_v, i) => i);
+      // A BigInt64Array return is a timestamp vector (e.g. business_day_grid_series);
+      // a Float64Array return is a value vector with no intrinsic timestamps.
+      // Never duplicate the same i64 payload as both timestamps and values.
+      const timestamps = result instanceof BigInt64Array
+        ? numbers.slice()
+        : Array.from(result, (_v, i) => i);
+      const values = result instanceof BigInt64Array
+        ? Array.from(result, (_v, i) => i)
+        : numbers;
       return { output: { kind: 'TimeSeriesSet', series: [{ timestamps_ms: timestamps, values }] } };
     }
     if (portType === 'Table') {
       return {
         output: {
           kind: 'Table',
-          row_count: values.length,
-          columns: [{ name: 'value', type: result instanceof BigInt64Array ? 'Int64' : 'Float64', values }],
+          row_count: numbers.length,
+          columns: [{ name: 'value', type: result instanceof BigInt64Array ? 'Int64' : 'Float64', values: numbers }],
           metadata: {},
         },
       };
     }
-    return { output: values };
+    return { output: numbers };
   }
   if (Array.isArray(result)) {
     const values = result.map((v) => jsonSafe(v));

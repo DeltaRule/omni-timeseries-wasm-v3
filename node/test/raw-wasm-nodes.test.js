@@ -11,6 +11,7 @@ import {
   executeRawWasmNode,
   buildRawWasmRegistry,
   rawOutput,
+  rawArgument,
 } from '../src/nodes/raw-wasm.js';
 import { getNodeManifest, getRegistry, listNodes, setRawWasmModule } from '../src/registry.js';
 import { createEngine } from '../src/engine/engine.js';
@@ -172,10 +173,26 @@ for (const manifest of manifests) {
       if (isArrayRustType(rawParam.rustType)) {
         const arr = sampleArray(rawParam.rustType);
         directArgs.push(arr);
-        // Provide as TimeSeriesSet payload (common shape) with selector.
-        if (String(rawParam.rustType).replace(/\s+/g,'') === '&[i64]' || String(rawParam.rustType).replace(/\s+/g,'') === 'Vec<i64>') {
-          inputs[rawParam.name] = { kind: 'TimeSeriesSet', series: [{ timestamps_ms: Array.from(arr), values: [1,2,3,4,5] }] };
-          node.params[`${rawParam.name}Column`] = rawParam.name === 'timestamps_ms' ? 'time' : 'time';
+        // Provide as TimeSeriesSet/Table payload with an explicit column selector.
+        const compact = String(rawParam.rustType).replace(/\s+/g,'');
+        const isI64 = compact === '&[i64]' || compact === 'Vec<i64]';
+        const timeLike = /^(timestamps?_ms|time|timestamp|ts|date)$/i.test(rawParam.name) || /time|timestamp|date/i.test(rawParam.name);
+        if (isI64) {
+          if (timeLike) {
+            inputs[rawParam.name] = { kind: 'TimeSeriesSet', series: [{ timestamps_ms: Array.from(arr), values: [1,2,3,4,5] }] };
+            node.params[`${rawParam.name}Column`] = 'time';
+          } else {
+            inputs[rawParam.name] = {
+              kind: 'Table',
+              row_count: 5,
+              columns: [
+                { name: rawParam.name, type: 'Int64', values: Array.from(arr) },
+                { name: 'time', type: 'Int64', values: [0,1000,2000,3000,4000] },
+              ],
+              metadata: {},
+            };
+            node.params[`${rawParam.name}Column`] = rawParam.name;
+          }
         } else {
           inputs[rawParam.name] = { kind: 'TimeSeriesSet', series: [{ timestamps_ms: [0n,1000n,2000n,3000n,4000n], values: Array.from(arr) }] };
           node.params[`${rawParam.name}Column`] = 'value';
@@ -319,4 +336,41 @@ test('raw WASM node executes through engine with configured wasm module (golden 
     // leave module set for other tests? better reset to wasm (real) is harmless
     setRawWasmModule(wasm);
   }
+});
+
+
+test('rawArgument preserves missingness for numeric arrays (no null/undefined -> 0/0n)', () => {
+  const f = rawArgument('&[f64]', [1, null, undefined, 2], 'values', false, 'value', true);
+  assert.ok(f instanceof Float64Array);
+  assert.equal(f.length, 4);
+  assert.equal(f[0], 1);
+  assert.ok(Number.isNaN(f[1]), 'null should become NaN for f64');
+  assert.ok(Number.isNaN(f[2]), 'undefined should become NaN for f64');
+  assert.equal(f[3], 2);
+
+  assert.throws(
+    () => rawArgument('&[i64]', [1n, null, 2n], 'timestamps_ms', false, 'time', true),
+    /missing/i,
+    'null must not be coerced to 0n for i64 arrays',
+  );
+  assert.throws(
+    () => rawArgument('&[i64]', [1n, undefined, 2n], 'timestamps_ms', false, 'time', true),
+    /missing/i,
+    'undefined must not be coerced to 0n for i64 arrays',
+  );
+  assert.throws(
+    () => rawArgument('&[u32]', [1, null, 2], 'ids', false, 'value', true),
+    /missing/i,
+    'null must not be coerced to 0 for u32 arrays',
+  );
+});
+
+test('rawOutput maps BigInt64Array TimeSeriesSet without duplicating timestamps/values', () => {
+  const out = rawOutput('TimeSeriesSet', 'Vec<i64>', BigInt64Array.from([1000n, 2000n, 3000n]));
+  assert.deepEqual(out, {
+    output: {
+      kind: 'TimeSeriesSet',
+      series: [{ timestamps_ms: [1000, 2000, 3000], values: [0, 1, 2] }],
+    },
+  });
 });

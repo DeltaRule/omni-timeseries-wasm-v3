@@ -85,6 +85,23 @@ test('analyze.stats groupBySeries=true keeps per-series rows', () => {
   assert.equal(out.analysis.perSeries.length, 2);
 });
 
+test('analyze.stats trend slope uses original index basis (missing values do not compress indices)', () => {
+  const exec = getExecutor('analyze.stats', 1);
+  const input = seriesSet([
+    mkSeries('a', [0, 1, 2], [1, null, 3]),
+  ]);
+  const out = exec({
+    node: { id: 's1', kind: 'analyze.stats' },
+    inputs: { data: input },
+    params: { stats: ['mean'], groupBySeries: true, perSeries: true },
+  });
+  assert.equal(out.analysis.perSeries.length, 1);
+  const slope = out.analysis.perSeries[0].trend.slope;
+  // Original-index basis: points (0,1) and (2,3) => slope 1.0.
+  // Compressed-index would incorrectly yield 2.0.
+  assert.equal(slope, 1);
+});
+
 test('evaluate.backtest returns null MAPE/sMAPE with warnings when actual contains zero', () => {
   const exec = getExecutor('evaluate.backtest', 1);
   assert.equal(typeof exec, 'function');

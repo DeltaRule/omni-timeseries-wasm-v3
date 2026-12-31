@@ -508,11 +508,11 @@ function extractU32(value: unknown): Uint32Array {
     return value;
   }
   if (Array.isArray(value)) {
-    return Uint32Array.from(value.map((entry) => Math.trunc(numberValue(entry))));
+    return Uint32Array.from(value.map((entry) => coerceU32Value(entry)));
   }
   if (value && typeof value === "object") {
     return Uint32Array.from(
-      tableValues(value).map((entry) => Math.trunc(numberValue(entry))),
+      tableValues(value).map((entry) => coerceU32Value(entry)),
     );
   }
   throw new Error("expected a Table payload of u32 values");
@@ -538,6 +538,9 @@ function coerceF64Value(v: unknown): number {
 }
 
 function coerceI64Value(v: unknown): bigint {
+  if (v === null || v === undefined) {
+    throw new Error(`expected an integer value, got ${String(v)}`);
+  }
   if (typeof v === "bigint") return v;
   if (typeof v === "number" && Number.isFinite(v)) return BigInt(Math.trunc(v));
   if (typeof v === "string" && /^-?\d+$/.test(v.trim())) return BigInt(v.trim());
@@ -545,6 +548,18 @@ function coerceI64Value(v: unknown): bigint {
   const n = Number(v);
   if (Number.isFinite(n)) return BigInt(Math.trunc(n));
   throw new Error(`expected an integer value, got ${String(v)}`);
+}
+
+function coerceU32Value(v: unknown): number {
+  if (v === null || v === undefined) {
+    throw new Error(`expected an unsigned integer value, got ${String(v)}`);
+  }
+  const n = numberValue(v);
+  const t = Math.trunc(n);
+  if (!Number.isFinite(t) || t < 0) {
+    throw new Error(`expected an unsigned integer value, got ${String(v)}`);
+  }
+  return t;
 }
 
 function selectArrayColumn(value: unknown, column: string, rustTypeCompact: string, explicit = false): unknown {
@@ -575,7 +590,7 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
       // Preserve element positions (no dropping) to avoid alignment loss.
       if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(col.values.map((v) => coerceI64Value(v)));
       if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(col.values.map((v) => coerceF64Value(v)));
-      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(col.values.map((v) => Math.trunc(numberValue(v))));
+      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(col.values.map((v) => coerceU32Value(v)));
       if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool>") return col.values.map((v) => Boolean(v));
       return col.values;
     }
@@ -586,7 +601,7 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
     if (vals.some((v) => v !== undefined)) {
       if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(vals.map((v) => coerceI64Value(v)));
       if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(vals.map((v) => coerceF64Value(v)));
-      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(vals.map((v) => Math.trunc(numberValue(v))));
+      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(vals.map((v) => coerceU32Value(v)));
       if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return vals.map((v) => Boolean(v));
       return vals;
     }
@@ -598,7 +613,7 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
       if (vals2.some((v) => v !== undefined)) {
         if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(vals2.map((v) => coerceI64Value(v)));
         if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(vals2.map((v) => coerceF64Value(v)));
-        if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(vals2.map((v) => Math.trunc(numberValue(v))));
+        if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(vals2.map((v) => coerceU32Value(v)));
         if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return vals2.map((v) => Boolean(v));
         return vals2;
       }
@@ -651,7 +666,7 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
         const arr = df[column] as unknown[];
         if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(arr.map((v) => coerceF64Value(v)));
         if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(arr.map((v) => coerceI64Value(v)));
-        if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(arr.map((v) => Math.trunc(numberValue(v))));
+        if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(arr.map((v) => coerceU32Value(v)));
         if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return arr.map((v) => Boolean(v));
         return arr;
       }
@@ -661,7 +676,7 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
           const arr = df[dfKey] as unknown[];
           if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(arr.map((v) => coerceF64Value(v)));
           if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(arr.map((v) => coerceI64Value(v)));
-          if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(arr.map((v) => Math.trunc(numberValue(v))));
+          if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(arr.map((v) => coerceU32Value(v)));
           if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return arr.map((v) => Boolean(v));
           return arr;
         }
@@ -669,7 +684,7 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
       // default: use values (not timestamps) for non-time selectors to avoid misrouting i64 exports.
       if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(finiteValues(target));
       if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from((target.values ?? []).map((v) => coerceI64Value(v)));
-      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from((target.values ?? []).map((v) => Math.trunc(numberValue(v))));
+      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from((target.values ?? []).map((v) => coerceU32Value(v)));
       if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return (target.values ?? []).map((v) => Boolean(v));
     }
   }
@@ -768,14 +783,19 @@ export function rawOutput(
       // the timestamp vector; a value-only Vec<f64> return has no times of
       // its own, so synthesize an index per sample instead of emitting a
       // mismatched (empty timestamps, N values) series.
+      // Never duplicate the same i64 payload as both timestamps and values.
       const timestamps =
         result instanceof BigInt64Array
           ? numbers.slice()
           : Array.from({ length: result.length }, (_value, index) => index);
+      const values =
+        result instanceof BigInt64Array
+          ? Array.from({ length: result.length }, (_value, index) => index)
+          : numbers;
       return {
         output: {
           kind: "TimeSeriesSet",
-          series: [{ timestamps_ms: timestamps, values: numbers }],
+          series: [{ timestamps_ms: timestamps, values }],
         },
       };
     }
@@ -873,6 +893,7 @@ function computeStat(values: number[], stat: string, quantiles: number[]): { sta
   }
 }
 
+// Linear trend slope over original index basis; missing/non-finite values are skipped but positions preserved.
 function linearTrendSlope(values: number[]): number | null {
   const pts: { x: number; y: number }[] = [];
   values.forEach((y, x) => { if (Number.isFinite(y)) pts.push({ x, y }); });
@@ -1723,7 +1744,7 @@ function curatedExecutor(
         throw nodeError(NODE_ERROR.ANOMALY_THRESHOLD_INVALID, `Anomaly rolling window must be a positive integer when provided (got ${String(windowRaw)})`);
       }
       if (method !== "zscore" && method !== "iqr" && method !== "rolling") {
-        throw nodeError(NODE_ERROR.ANOMALY_THRESHOLD_INVALID, `Unsupported anomaly method: ${method}`);
+        throw nodeError(NODE_ERROR.ANOMALY_METHOD_INVALID, `Unsupported anomaly method: ${method}`);
       }
       const out = input.map((entry) => {
         const e: any = { ...entry, timestamps_ms: [...entry.timestamps_ms], values: [...(entry.values as unknown[])] };

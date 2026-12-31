@@ -628,6 +628,7 @@ const ERROR_STATS_UNSUPPORTED = 'STATS_UNSUPPORTED';
 const ERROR_BACKTEST_MISMATCH = 'BACKTEST_MISMATCH';
 const ERROR_DECOMPOSE_INVALID_PERIOD = 'DECOMPOSE_INVALID_PERIOD';
 const ERROR_ANOMALY_THRESHOLD_INVALID = 'ANOMALY_THRESHOLD_INVALID';
+const ERROR_ANOMALY_METHOD_INVALID = 'ANOMALY_METHOD_INVALID';
 const ERROR_CHART_COLUMN_MISSING = 'CHART_COLUMN_MISSING';
 const ERROR_DOWNLOAD_FORMAT_INVALID = 'DOWNLOAD_FORMAT_INVALID';
 const ERROR_ASSERTION_FAILED = 'ASSERTION_FAILED';
@@ -5301,15 +5302,23 @@ function analyzeStatsNode(context) {
         const v = sampleNumber(arr[i]);
         if (v !== null && Number.isFinite(v)) { lastValue = v; break; }
       }
-      // simple linear trend slope
+      // simple linear trend slope over original index basis (missing values skipped, positions preserved)
       let trendSlope = null;
-      if (vals.length >= 2) {
-        const n = vals.length;
-        const meanX = (n - 1) / 2;
-        const meanY = mean;
-        let num = 0, den = 0;
-        for (let i = 0; i < n; i++) { num += (i - meanX) * (vals[i] - meanY); den += (i - meanX) ** 2; }
-        trendSlope = den === 0 ? 0 : num / den;
+      {
+        const pts = [];
+        for (let i = 0; i < arr.length; i++) {
+          const v = sampleNumber(arr[i]);
+          if (v !== null && Number.isFinite(v)) pts.push({ x: i, y: v });
+        }
+        if (pts.length >= 2) {
+          const n = pts.length;
+          const meanX = pts.reduce((a, p) => a + p.x, 0) / n;
+          const meanY = pts.reduce((a, p) => a + p.y, 0) / n;
+          let num = 0;
+          let den = 0;
+          for (const p of pts) { num += (p.x - meanX) * (p.y - meanY); den += (p.x - meanX) * (p.x - meanX); }
+          trendSlope = den === 0 ? 0 : num / den;
+        }
       }
       perSeries.push({
         seriesKey: key,
@@ -5753,7 +5762,7 @@ function anomalyNode(context) {
         flag[i] = Math.abs(z) > threshold;
       }
     } else {
-      throw nodeFailCode(context, ERROR_ANOMALY_THRESHOLD_INVALID, `unsupported anomaly method "${method}"`, { method });
+      throw nodeFailCode(context, ERROR_ANOMALY_METHOD_INVALID, `unsupported anomaly method "${method}"`, { method });
     }
     if (!s.date_features) s.date_features = {};
     s.date_features[`${targetColumn}_anomaly`] = flag.map((b) => (b ? 1 : 0));
