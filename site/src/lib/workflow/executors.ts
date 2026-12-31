@@ -701,6 +701,28 @@ function formatRawValue(value: unknown): unknown {
   return value;
 }
 
+function isNumericArrayLike(value: unknown): value is ArrayLike<unknown> {
+  return (
+    value instanceof BigInt64Array ||
+    value instanceof Float64Array ||
+    value instanceof Uint32Array ||
+    value instanceof Int32Array ||
+    value instanceof Uint8Array ||
+    (Array.isArray(value) && !value.some((v) => v !== null && typeof v === "object" && !Array.isArray(v)))
+  );
+}
+
+function extractI64Values(value: unknown): BigInt64Array {
+  if (value instanceof BigInt64Array) return value;
+  if (Array.isArray(value)) return BigInt64Array.from(value.map((entry) => coerceI64Value(entry)));
+  if (value && typeof value === "object" && Array.isArray((value as { series?: unknown }).series)) {
+    const entries = seriesEntries(value);
+    const vals = entries[0]?.values ?? [];
+    return BigInt64Array.from(vals.map((entry) => coerceI64Value(entry)));
+  }
+  throw nodeError("NODE_FAILED", "expected an i64 array or time-series payload");
+}
+
 export function rawArgument(
   rustType: string,
   value: unknown,
@@ -713,18 +735,31 @@ export function rawArgument(
     }
     throw nodeError("NODE_FAILED", `missing required raw WASM argument "${portName}"`);
   }
+  const isTimeName = /^(time|timestamp|timestamps_ms|timestamp_ms|ts|date)$/i.test(String(portName ?? ""));
   switch (compactType(rustType)) {
     case "&[i64]":
     case "Vec<i64>":
-      return extractTimestamps(value);
+      // If selection already produced an array/typed array, coerce elements directly.
+      // Avoid re-interpreting as "timestamps" (non-time i64 args exist).
+      if (value instanceof BigInt64Array) return value;
+      if (isNumericArrayLike(value)) return BigInt64Array.from(Array.from(value as ArrayLike<unknown>).map((entry) => coerceI64Value(entry)));
+      if (isTimeName) return extractTimestamps(value);
+      // Non-time i64 with unselected TimeSeriesSet payload: prefer values.
+      return extractI64Values(value);
     case "&[f64]":
     case "Vec<f64>":
+      if (value instanceof Float64Array) return value;
+      if (isNumericArrayLike(value)) return Float64Array.from(Array.from(value as ArrayLike<unknown>).map((entry) => coerceF64Value(entry)));
       return extractValues(value);
     case "&[u32]":
     case "Vec<u32>":
+      if (value instanceof Uint32Array) return value;
+      if (isNumericArrayLike(value)) return Uint32Array.from(Array.from(value as ArrayLike<unknown>).map((entry) => coerceU32Value(entry)));
       return extractU32(value);
     case "&[bool]":
     case "Vec<bool>":
+      if (Array.isArray(value)) return value.map((entry) => Boolean(entry));
+      if (isNumericArrayLike(value)) return Array.from(value as ArrayLike<unknown>).map((entry) => Boolean(entry));
       return extractBooleans(value);
     case "&str":
     case "String":
