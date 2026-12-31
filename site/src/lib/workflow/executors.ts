@@ -2119,6 +2119,17 @@ function curatedExecutor(
         if (rec && Array.isArray(rec.rows)) rows = (rec.rows as Record<string, unknown>[]).map(stripMeta);
         else if (rec && Array.isArray(rec.columns) && ((rec as any).kind === "Table" || !Array.isArray((rec as any).series))) {
           rows = (tableRows(data) as Record<string, unknown>[]).map(stripMeta);
+        } else if (isPlainObject(rec) && (rec as any).kind === "Metrics" && Array.isArray((rec as any).series)) {
+          // Predict-style Metrics: one row per series.
+          rows = ((rec as any).series as any[]).map((m: any) => {
+            if (!m || typeof m !== "object" || Array.isArray(m)) return { value: m } as Record<string, unknown>;
+            const r: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(m as Record<string, unknown>)) {
+              if (!includeMetadata && (k === "metadata" || k === "meta")) continue;
+              r[k] = (v && typeof v === "object" && !Array.isArray(v) && !(v instanceof Date)) ? JSON.stringify(jsonSafe(v)) : (Array.isArray(v) ? JSON.stringify(jsonSafe(v)) : v);
+            }
+            return r;
+          });
         } else if (rec && Array.isArray(rec.series)) {
           rows = flattenSeriesList(rec.series as any[]);
         } else if (isPlainObject(rec) && Array.isArray((rec as any).mean)) {

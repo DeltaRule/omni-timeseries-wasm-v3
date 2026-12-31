@@ -6011,6 +6011,17 @@ function downloadNode(context) {
       const cols = data.columns;
       const len = cols.reduce((m,c)=>Math.max(m,(Array.isArray(c?.values)?c.values.length:0)),0);
       for (let i=0;i<len;i++){ const row={}; for(const c of cols){ row[c.name]=c.values?.[i]; } rows.push(row); }
+    } else if (isPlainObject(data) && data.kind === 'Metrics' && Array.isArray(data.series)) {
+      // Predict-style Metrics: one row per series (top-level scalars are per-series in series[]).
+      rows = data.series.map((m) => {
+        if (!m || typeof m !== 'object' || Array.isArray(m)) return { value: m };
+        const r = {};
+        for (const [k, v] of Object.entries(m)) {
+          if (!includeMetadata && (k === 'metadata' || k === 'meta')) continue;
+          r[k] = (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date)) ? JSON.stringify(jsonSafe(v)) : (Array.isArray(v) ? JSON.stringify(jsonSafe(v)) : v);
+        }
+        return r;
+      });
     } else if (isPlainObject(data) && Array.isArray(data.series)) {
       rows = flattenSeriesList(data.series);
     } else if (isPlainObject(data) && Array.isArray(data.mean)) {

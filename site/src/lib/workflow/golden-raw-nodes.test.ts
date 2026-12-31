@@ -96,25 +96,6 @@ function sampleArray(rustType: string): unknown {
   }
 }
 
-function samplePortInput(portType: string, name: string): unknown {
-  switch (portType) {
-    case "TimeSeriesSet":
-      return { kind: "TimeSeriesSet", series: [{ name: "s", timestamps_ms: [0n, 1000n, 2000n, 3000n, 4000n], values: [1, 2, 3, 4, 5] }] };
-    case "Table":
-      return { kind: "Table", columns: [{ name: "value", type: "number", values: [1, 2, 3, 4, 5] }] };
-    case "Number":
-      return sampleScalar(name, "f64");
-    case "String":
-      return "mean";
-    case "Boolean":
-      return true;
-    case "JSON":
-      return { ok: true };
-    default:
-      return { ok: true };
-  }
-}
-
 function buildDirectArgs(manifest: NodeManifest): unknown[] {
   const raw = manifest.raw!;
   return raw.params.map((p) => (isArrayRustType(p.rustType) ? sampleArray(p.rustType) : sampleScalar(p.name, p.rustType)));
@@ -123,21 +104,50 @@ function buildDirectArgs(manifest: NodeManifest): unknown[] {
 function buildNodeInputsAndParams(manifest: NodeManifest): { inputs: Record<string, unknown>; params: Record<string, unknown> } {
   const inputs: Record<string, unknown> = {};
   const params: Record<string, unknown> = {};
-  // wire inputs for array ports
-  for (const inp of manifest.inputs) {
-    inputs[inp.name] = samplePortInput(inp.type, inp.name);
+  const raw = manifest.raw!;
+  // wire inputs for array ports using raw type info (important for i64 non-timestamp arrays)
+  for (const p of raw.params) {
+    if (!isArrayRustType(p.rustType)) continue;
+    const compact = p.rustType.replace(/\s+/g, "");
+    const isI64 = compact === "&[i64]" || compact === "Vec<i64>";
+    const timeLike = /^(timestamps?_ms|time|timestamp|ts|date)$/i.test(p.name) || /time|timestamp|date/i.test(p.name);
+    if (isI64) {
+      if (timeLike) {
+        inputs[p.name] = { kind: "TimeSeriesSet", series: [{ name: "s", timestamps_ms: [0n, 1000n, 2000n, 3000n, 4000n], values: [1, 2, 3, 4, 5] }] };
+        params[`${p.name}Column`] = "time";
+      } else {
+        // Non-timestamp i64 array: provide as Table Int64 column and select it explicitly.
+        inputs[p.name] = {
+          kind: "Table",
+          row_count: 5,
+          columns: [
+            { name: p.name, type: "Int64", values: [0, 1000, 2000, 3000, 4000] },
+            { name: "time", type: "Int64", values: [0, 1000, 2000, 3000, 4000] },
+          ],
+          metadata: {},
+        };
+        params[`${p.name}Column`] = p.name;
+      }
+    } else {
+      // f64/u32/bool arrays: TimeSeriesSet/Table with numeric/bool values.
+      const inp = manifest.inputs.find((i) => i.name === p.name);
+      if (inp?.type === "Table") {
+        inputs[p.name] = { kind: "Table", row_count: 5, columns: [{ name: "value", type: "number", values: [1, 2, 3, 4, 5] }], metadata: {} };
+      } else {
+        inputs[p.name] = { kind: "TimeSeriesSet", series: [{ name: "s", timestamps_ms: [0n, 1000n, 2000n, 3000n, 4000n], values: [1, 2, 3, 4, 5] }] };
+      }
+      params[`${p.name}Column`] = "value";
+    }
   }
   // fill scalar params
-  const raw = manifest.raw!;
   for (const p of raw.params) {
     if (isScalarRustType(p.rustType)) {
       params[p.name] = sampleScalar(p.name, p.rustType);
     }
   }
-  // column selector params get defaults from manifest
+  // column selector params get defaults from manifest (do not override explicit choices above)
   for (const p of manifest.params) {
     if (params[p.name] === undefined && p.default !== undefined) params[p.name] = p.default;
-    // ensure required string column selectors have a value
     if (params[p.name] === undefined && p.type === "String") params[p.name] = p.name.includes("timestamp") ? "time" : "value";
   }
   return { inputs, params };

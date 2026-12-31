@@ -183,6 +183,63 @@ test('output.download CSV respects includeMetadata=false for TimeSeriesSet', () 
   assert.match(content, /1000,10/);
 });
 
+test('output.download CSV shapes predict-style Metrics (series rows) as per-series metric rows', () => {
+  const exec = getExecutor('output.download', 1) ?? getExecutor('download', 1);
+  assert.equal(typeof exec, 'function');
+  const metrics = {
+    kind: 'Metrics',
+    mae: 0.5,
+    rmse: 0.7,
+    mape: null,
+    smape: null,
+    bias: 0.1,
+    r2: 0.9,
+    aic: null,
+    bic: null,
+    nTrain: 10,
+    nTest: 2,
+    nHorizon: 3,
+    series: [
+      { key: 'series=a', mae: 0.5, rmse: 0.7, mape: null, smape: null, bias: 0.1, r2: 0.9, aic: null, bic: null, nTrain: 10, nTest: 2, nHorizon: 3 },
+    ],
+    warnings: [],
+  };
+  const out = exec({
+    node: { id: 'dm', kind: 'output.download' },
+    inputs: { data: metrics },
+    params: { format: 'csv', fileName: 'metrics' },
+  });
+  const content = out.download.content;
+  const header = content.split('\n')[0];
+  assert.match(header, /key/);
+  assert.match(header, /mae/);
+  assert.match(content, /series=a/);
+  // Should not be mis-shaped as timestamp/value timeseries rows.
+  assert.doesNotMatch(header, /timestamp,series_id,value/);
+});
+
+test('output.download CSV shapes Forecast payload series (lower/upper) as rows', () => {
+  const exec = getExecutor('output.download', 1) ?? getExecutor('download', 1);
+  const forecast = {
+    kind: 'Forecast',
+    horizon: 2,
+    series: [{ key: 's', timestamps_ms: [1000, 2000], values: [1.1, 1.2], lower: [0.9, 1.0], upper: [1.3, 1.4] }],
+  };
+  const out = exec({
+    node: { id: 'df', kind: 'output.download' },
+    inputs: { data: forecast },
+    params: { format: 'csv', fileName: 'fc' },
+  });
+  const content = out.download.content;
+  const header = content.split('\n')[0];
+  assert.match(header, /timestamp/);
+  assert.match(header, /value/);
+  assert.match(header, /lower/);
+  assert.match(header, /upper/);
+  assert.match(content, /1000/);
+});
+
+
 test('transform.decompose adds trend/seasonal/residual columns (classical additive)', () => {
   const exec = getExecutor('transform.decompose', 1);
   assert.equal(typeof exec, 'function');
