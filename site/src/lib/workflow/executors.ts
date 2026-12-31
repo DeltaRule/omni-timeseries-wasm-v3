@@ -1779,7 +1779,7 @@ function curatedExecutor(
         throw nodeError(NODE_ERROR.ANOMALY_THRESHOLD_INVALID, `Anomaly rolling window must be a positive integer when provided (got ${String(windowRaw)})`);
       }
       if (method !== "zscore" && method !== "iqr" && method !== "rolling") {
-        throw nodeError(NODE_ERROR.ANOMALY_METHOD_INVALID, `Unsupported anomaly method: ${method}`);
+        throw nodeError("PARAMS_INVALID", `Unsupported anomaly method: ${method}`);
       }
       const out = input.map((entry) => {
         const e: any = { ...entry, timestamps_ms: [...entry.timestamps_ms], values: [...(entry.values as unknown[])] };

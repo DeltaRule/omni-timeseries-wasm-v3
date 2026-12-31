@@ -628,7 +628,6 @@ const ERROR_STATS_UNSUPPORTED = 'STATS_UNSUPPORTED';
 const ERROR_BACKTEST_MISMATCH = 'BACKTEST_MISMATCH';
 const ERROR_DECOMPOSE_INVALID_PERIOD = 'DECOMPOSE_INVALID_PERIOD';
 const ERROR_ANOMALY_THRESHOLD_INVALID = 'ANOMALY_THRESHOLD_INVALID';
-const ERROR_ANOMALY_METHOD_INVALID = 'ANOMALY_METHOD_INVALID';
 const ERROR_CHART_COLUMN_MISSING = 'CHART_COLUMN_MISSING';
 const ERROR_DOWNLOAD_FORMAT_INVALID = 'DOWNLOAD_FORMAT_INVALID';
 const ERROR_ASSERTION_FAILED = 'ASSERTION_FAILED';
@@ -5761,7 +5760,7 @@ function anomalyNode(context) {
         flag[i] = Math.abs(z) > threshold;
       }
     } else {
-      throw nodeFailCode(context, ERROR_ANOMALY_METHOD_INVALID, `unsupported anomaly method "${method}"`, { method });
+      throw nodeFailCode(context, ERROR_PARAMS_INVALID, `unsupported anomaly method "${method}"`, { method });
     }
     if (!s.date_features) s.date_features = {};
     s.date_features[`${targetColumn}_anomaly`] = flag.map((b) => (b ? 1 : 0));

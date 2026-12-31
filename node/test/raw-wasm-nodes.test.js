@@ -60,6 +60,204 @@ function sampleScalar(name, rustType) {
   }
 }
 
+function sampleScalarFor(name, rustType, manifestName) {
+  const n = name.toLowerCase();
+  const c = String(rustType).replace(/\s+/g, '');
+  const mn = String(manifestName);
+  // Export-specific overrides for valid execution parity.
+  if (mn === 'iso_timestamp_to_epoch_ms' && n === 'text') return '2024-01-01T00:00:00Z';
+  if (mn === 'zoned_timestamp_to_epoch_ms' && n === 'text') return '2024-01-01 00:00:00';
+  if (mn === 'zoned_timestamp_to_epoch_ms' && n === 'zone') return 'UTC';
+  if (mn === 'epoch_ms_to_iso_timestamp' && n === 'timestamp_ms') return 0n;
+  if (mn === 'epoch_ms_to_iso_timestamp' && n === 'zone') return 'UTC';
+  if (mn === 'business_day_grid_series' && n === 'start_ms') return 0n;
+  if (mn === 'business_day_grid_series' && n === 'end_ms') return 86400000n * 5n;
+  if (mn === 'business_day_grid_series' && n === 'zone') return 'UTC';
+  if ((mn === 'calendar_sine_series' || mn === 'calendar_features_series') && n === 'zone') return 'UTC';
+  if (mn === 'calendar_sine_series' && n === 'period') return 'day_of_week';
+  if (mn === 'calendar_features_series' && n === 'features') return 'dow,hour';
+  if (mn === 'infer_frequency_series' && n === 'zone') return 'UTC';
+  if (mn === 'has_regular_grid_series' && n === 'zone') return 'UTC';
+  if (mn === 'align_series_onto_inferred_grid' && n === 'zone') return 'UTC';
+  if (mn === 'resample_onto_inferred_grid_series' && n === 'zone') return 'UTC';
+  if (mn === 'resample_onto_inferred_grid_series' && n === 'mode') return 'nearest';
+  if (mn === 'resample_onto_inferred_grid_series' && n === 'aggregation') return 'mean';
+  if (mn === 'resample_onto_inferred_grid_series' && n === 'max_gap_ms') return 10_000n;
+  if (mn === 'sort_series' && n === 'direction') return 'asc';
+  if (mn === 'deduplicate_series' && n === 'policy') return 'keep_first';
+  if (mn === 'merge_series' && n === 'join_mode') return 'inner';
+  if (mn === 'merge_series' && n === 'missing_policy') return 'nan';
+  if (mn === 'align_series' && n === 'missing_policy') return 'nan';
+  if (mn === 'align_series_onto_inferred_grid' && n === 'missing_policy') return 'nan';
+  if (n === 'kind' && mn.includes('rolling_') && mn.includes('_window_')) return 'count';
+  if (n === 'window' && c === '&str') return 'hann';
+  if (n === 'mode' && mn.startsWith('ewma')) return 'span';
+  if (n === 'parameter' && mn.startsWith('ewma')) return 2.0;
+  if (n === 'adjust') return false;
+  if (n === 'scaling') return 'density';
+  if (n === 'fs') return 1.0;
+  if (n === 'nperseg') return 4;
+  if (n === 'noverlap') return 2;
+  if (n === 'frequency_start') return 0.1;
+  if (n === 'frequency_end') return 2.0;
+  if (n === 'frequency_step') return 0.1;
+  if (n === 'normalised') return false;
+  if (n === 'include_peak') return true;
+  if (n === 'method' && mn === 'feature_selection_series') return 'f_test';
+  if (n === 'method' && mn === 'multi_series_feature_selection_series') return 'correlation';
+  if (n === 'method' && mn === 'scale_matrix_series') return 'zscore';
+  if (n === 'method' && mn === 'forecast_backtest_series') return 'seasonal_naive';
+  if (n === 'method' && mn === 'holt_winters_forecast_series') return 'additive';
+  if (n === 'method' && mn === 'holt_winters_forecast_options_series') return 'additive';
+  if (n === 'model' && mn === 'forecast_backtest_series') return 'seasonal_naive';
+  if (n === 'model' && mn === 'unobserved_components_forecast_series') return 'local_level';
+  if (n === 'model' && mn === 'holt_winters_forecast_series') return 'additive';
+  if (n === 'criterion') return 'aic';
+  if (n === 'transform') return 'none';
+  if (n === 'scale') return 'none';
+  if (n === 'detrend') return false;
+  if (n === 'deseasonalise' || n === 'deseasonalize') return false;
+  if (n === 'damped_trend') return false;
+  if (n === 'mode' && mn === 'forecast_backtest_series') return 'expanding';
+  if (n === 'threshold_mode') return 'greater';
+  if (n === 'mutual_info_mode') return 'uniform';
+  if (n === 'max_lag') return 2;
+  if (n === 'model_df') return 0;
+  if (n === 'boxcox_lambda') return 1.0;
+  if (n === 'alpha') return 0.05;
+  if (n === 'deterministic') return 'c';
+  if (n === 'trend' && (c === '&str' || c === 'String')) return 'c';
+  if (mn === 'stl_decompose_series' || mn === 'mstl_decompose_series') {
+    if (n === 'period') return 2;
+    if (n === 'seasonal' && c !== '&[u32]' && c !== 'Vec<u32>') return 5;
+    if (n === 'trend' && c !== '&str' && c !== 'String') return 5;
+    if (n === 'low_pass') return 5;
+    if (n === 'inner_iter') return 1;
+    if (n === 'outer_iter') return 0;
+    if (n === 'iterate') return 1;
+  }
+  if (n === 'max_order' || n === 'maxlags') return 2;
+  if (n === 'p' || n === 'q' || n === 'd' || n === 'big_p' || n === 'big_d' || n === 'big_q') return 0;
+  if (n === 'ar_order' || n === 'ma_order') return 1;
+  if (n === 'k_ar_diff') return 1;
+  if (n === 'coint_rank') return 1;
+  if (n === 'n_series') return 2;
+  if (n === 'n_exog') return 0;
+  if (n === 'n_features') return 2;
+  if (n === 'steps' || n === 'horizon') return 2;
+  if (n === 'k') return 1;
+  if (n === 'target_index') return 0;
+  if (n === 'seasonal_period') return 2;
+  if (n === 'initial_train') return 4;
+  if (n === 'step') return 1;
+  if (n === 'det_order') return 0;
+  if (n === 'periods') return 2;
+  if (n === 'threshold') return 0.0;
+  if (n === 'period' && (c === 'u32' || c === 'usize' || c === 'i32' || c === 'i64')) return 2;
+  if (n === 'order' && (c === 'u32' || c === 'usize' || c === 'i32' || c === 'i64')) return 1;
+  if (n === 'window' && (c === 'u32' || c === 'usize' || c === 'i32' || c === 'i64')) return 2;
+  if (n === 'min_periods') return 1;
+  if (n === 'horizon' && (c === 'u32' || c === 'usize' || c === 'i32' || c === 'i64')) return 2;
+  if (n === 'lag' || n === 'lags') return 1;
+  return sampleScalar(name, rustType);
+}
+
+function sampleArrayFor(name, rustType, manifestName) {
+  const c = String(rustType).replace(/\s+/g, '');
+  const n = name.toLowerCase();
+  const mn = String(manifestName);
+  // Matrix/structured inputs for specific exports.
+  if (mn === 'feature_selection_series') {
+    if (n === 'features') return Float64Array.from([1,2,3,4,5,6, 6,5,4,3,2,1]); // 6 rows * 2 features
+    if (n === 'target') return Float64Array.from([1,2,3,4,5,6]);
+  }
+  if (mn === 'scale_matrix_series') {
+    if (n === 'fit_features') return Float64Array.from([1,2,3,4,5,6, 6,5,4,3,2,1]);
+    if (n === 'features') return Float64Array.from([1,2,3,4,5,6, 6,5,4,3,2,1]);
+  }
+  if (mn === 'one_hot_encode_series') {
+    if (n === 'fit_values') return Float64Array.from([0,1,0,1,0,1]);
+    if (n === 'values') return Float64Array.from([0,1,0,1,0,1]);
+  }
+  if (mn === 'multi_series_feature_selection_series') {
+    if (n === 'values') return Float64Array.from([1,2,3,4,5, 2,3,4,5,6]); // 2 series * 5
+  }
+  if (mn === 'rfe_series') {
+    if (n === 'features') return Float64Array.from([1,2,3,4,5,6, 6,5,4,3,2,1]);
+    if (n === 'target') return Float64Array.from([1,2,3,4,5,6]);
+  }
+  if (mn === 'concat_series' || mn === 'merge_series' || mn === 'align_series') {
+    if (n === 'timestamps_ms') return BigInt64Array.from([0n,1000n,2000n, 0n,1000n,2000n]);
+    if (n === 'values') return Float64Array.from([1,2,3,4,5,6]);
+    if (n === 'series_lengths') return Uint32Array.from([3,3]);
+    if (n === 'grid_timestamps_ms') return BigInt64Array.from([0n,1000n,2000n]);
+  }
+  if (mn === 'align_series_onto_inferred_grid') {
+    if (n === 'timestamps_ms') return BigInt64Array.from([0n,1000n,2000n, 0n,1000n,2000n]);
+    if (n === 'values') return Float64Array.from([1,2,3,4,5,6]);
+    if (n === 'series_lengths') return Uint32Array.from([3,3]);
+  }
+  if (mn === 'var_fit_series' || mn === 'var_select_order_series') {
+    if (n === 'endog') return Float64Array.from([1,2,3,4,5,6, 6,5,4,3,2,1]); // 6 obs * 2 series? depends; 2 series x 6
+    if (n === 'exog') return Float64Array.from([]);
+  }
+  if (mn === 'var_forecast_series') {
+    if (n === 'endog') return Float64Array.from([1,2,3,4,5,6, 6,5,4,3,2,1]);
+    if (n === 'exog') return Float64Array.from([]);
+    if (n === 'exog_future') return Float64Array.from([]);
+  }
+  if (mn === 'var_irf_fevd_series') {
+    if (n === 'endog') return Float64Array.from([1,2,3,4,5,6, 6,5,4,3,2,1]);
+    if (n === 'exog') return Float64Array.from([]);
+  }
+  if (mn === 'johansen_cointegration_series') {
+    if (n === 'endog') return Float64Array.from([1,2,3,4,5,6, 2,3,4,5,6,7]); // 2 series * 6
+  }
+  if (mn === 'vecm_fit_series') {
+    if (n === 'endog') return Float64Array.from([1,2,3,4,5,6, 2,3,4,5,6,7]);
+    if (n === 'exog') return Float64Array.from([]);
+  }
+  if (mn === 'vecm_forecast_series') {
+    if (n === 'endog') return Float64Array.from([1,2,3,4,5,6, 2,3,4,5,6,7]);
+    if (n === 'exog') return Float64Array.from([]);
+    if (n === 'exog_future') return Float64Array.from([]);
+  }
+  if (mn === 'varmax_fit_series') {
+    if (n === 'endog') return Float64Array.from([1,2,3,4,5,6, 2,3,4,5,6,7]);
+    if (n === 'exog') return Float64Array.from([]);
+  }
+  if (mn === 'varmax_forecast_series') {
+    if (n === 'endog') return Float64Array.from([1,2,3,4,5,6, 2,3,4,5,6,7]);
+    if (n === 'exog') return Float64Array.from([]);
+    if (n === 'exog_future') return Float64Array.from([]);
+  }
+  if (mn === 'arima_forecast_series') {
+    if (n === 'exog') return Float64Array.from([]);
+    if (n === 'future_exog') return Float64Array.from([]);
+  }
+  if (mn === 'ar_exog_forecast_series' || mn === 'ar_direct_forecast_series') {
+    if (n === 'exog') return Float64Array.from([]);
+    if (n === 'future_exog') return Float64Array.from([]);
+  }
+  if (mn === 'seasonal_naive_forecast_options_series' || mn === 'holt_winters_forecast_options_series') {
+    if (n === 'period_candidates') return Uint32Array.from([2]);
+  }
+  if (mn === 'mstl_decompose_series') {
+    if (n === 'periods') return Uint32Array.from([2]);
+    if (n === 'seasonal') return Uint32Array.from([5]);
+  }
+  if (mn === 'lomb_scargle_series' && n === 'frequencies') return Float64Array.from([0.1, 0.2, 0.5, 1.0]);
+  if (n === 'timestamps_ms') return BigInt64Array.from([0n, 1000n, 2000n, 3000n, 4000n, 5000n]);
+  if (n === 'timestamps' || n === 'time' || n === 'ts') return BigInt64Array.from([0n, 1000n, 2000n, 3000n, 4000n, 5000n]);
+  if (n === 'values' || n === 'series' || n === 'residuals' || n === 'target') return Float64Array.from([1, 2, 3, 4, 5, 6]);
+  if (c === '&[i64]' || c === 'Vec<i64]') return BigInt64Array.from([0n, 1000n, 2000n, 3000n, 4000n, 5000n]);
+  if (c === '&[f64]' || c === 'Vec<f64]') return Float64Array.from([1, 2, 3, 4, 5, 6]);
+  if (c === '&[u32]' || c === 'Vec<u32]') return Uint32Array.from([1, 2, 3, 4, 5, 6]);
+  if (c === '&[bool]' || c === 'Vec<bool]') return [true, false, true, false, true, false];
+  return sampleArray(rustType);
+}
+
+
 function sampleArray(rustType) {
   const c = String(rustType).replace(/\s+/g, '');
   switch (c) {
@@ -159,17 +357,77 @@ for (const manifest of manifests) {
   });
 }
 
-const wasmRequired = !!process.env.TS_WASM_NODE_PKG || process.env.TS_WASM_REQUIRE === '1';
+const wasmOptOut = process.env.TS_WASM_SKIP === '1';
 const wasmSkipReason = wasm
   ? false
-  : (wasmRequired
-      ? false
-      : `WASM build not available (${wasmLoadError?.message ?? 'missing'}). Build with: wasm-pack build --target nodejs --out-dir /tmp/tswasm-node --dev or set TS_WASM_NODE_PKG.`);
+  : (wasmOptOut
+      ? `WASM build not available (${wasmLoadError?.message ?? 'missing'}). Skipped because TS_WASM_SKIP=1.`
+      : false);
 
 test('real WASM module is available for golden comparison', { skip: wasmSkipReason }, () => {
   assert.equal(wasmLoadError, null, `WASM load failed: ${wasmLoadError?.message ?? wasmLoadError}`);
-  assert.ok(wasm, 'WASM module must be loaded for golden tests. Build with: wasm-pack build --target nodejs --out-dir /tmp/tswasm-node --dev');
+  assert.ok(wasm, `WASM module must be loaded for golden tests. Build with: wasm-pack build --target nodejs --out-dir /tmp/tswasm-node --dev or set TS_WASM_NODE_PKG. (${wasmLoadError?.message ?? 'missing'})`);
 });
+
+function buildGoldenCase(manifest) {
+  const node = { id: 'n1', kind: manifest.name, params: {}, position: { x: 0, y: 0 } };
+  const inputs = {};
+  const directArgs = [];
+  for (const rawParam of manifest.raw.params) {
+    if (isArrayRustType(rawParam.rustType)) {
+      const arr = sampleArrayFor(rawParam.name, rawParam.rustType, manifest.name);
+      directArgs.push(arr);
+      const compact = String(rawParam.rustType).replace(/\s+/g, '');
+      const isI64 = compact === '&[i64]' || compact === 'Vec<i64]';
+      const isU32 = compact === '&[u32]' || compact === 'Vec<u32]';
+      const isBool = compact === '&[bool]' || compact === 'Vec<bool]';
+      const timeLike = /^(timestamps?_ms|time|timestamp|ts|date)$/i.test(rawParam.name) || /time|timestamp|date/i.test(rawParam.name);
+      if (isI64) {
+        if (timeLike) {
+          inputs[rawParam.name] = { kind: 'TimeSeriesSet', series: [{ timestamps_ms: Array.from(arr), values: Array.from({ length: arr.length }, (_, i) => i + 1) }] };
+          node.params[`${rawParam.name}Column`] = 'time';
+        } else {
+          inputs[rawParam.name] = {
+            kind: 'Table',
+            row_count: arr.length,
+            columns: [
+              { name: rawParam.name, type: 'Int64', values: Array.from(arr) },
+              { name: 'time', type: 'Int64', values: Array.from({ length: arr.length }, (_, i) => i * 1000) },
+            ],
+            metadata: {},
+          };
+          node.params[`${rawParam.name}Column`] = rawParam.name;
+        }
+      } else if (isU32) {
+        inputs[rawParam.name] = {
+          kind: 'Table',
+          row_count: arr.length,
+          columns: [{ name: rawParam.name, type: 'UInt32', values: Array.from(arr) }],
+          metadata: {},
+        };
+        node.params[`${rawParam.name}Column`] = rawParam.name;
+      } else if (isBool) {
+        const vals = Array.from(arr);
+        inputs[rawParam.name] = {
+          kind: 'Table',
+          row_count: vals.length,
+          columns: [{ name: rawParam.name, type: 'Boolean', values: vals }],
+          metadata: {},
+        };
+        node.params[`${rawParam.name}Column`] = rawParam.name;
+      } else {
+        const vals = Array.from(arr);
+        inputs[rawParam.name] = { kind: 'TimeSeriesSet', series: [{ timestamps_ms: Array.from({ length: vals.length }, (_, i) => i * 1000), values: vals }] };
+        node.params[`${rawParam.name}Column`] = 'value';
+      }
+    } else {
+      const v = sampleScalarFor(rawParam.name, rawParam.rustType, manifest.name);
+      directArgs.push(v);
+      node.params[rawParam.name] = v;
+    }
+  }
+  return { node, inputs, directArgs };
+}
 
 for (const manifest of manifests) {
   test(`raw node golden (direct WASM) execution: ${manifest.name}`, { skip: wasmSkipReason }, () => {
@@ -177,43 +435,7 @@ for (const manifest of manifests) {
     const directFn = wasm[manifest.name];
     assert.equal(typeof directFn, 'function', `missing wasm export ${manifest.name}`);
 
-    const node = { id: 'n1', kind: manifest.name, params: {}, position: { x: 0, y: 0 } };
-    const inputs = {};
-    const directArgs = [];
-    for (const rawParam of manifest.raw.params) {
-      if (isArrayRustType(rawParam.rustType)) {
-        const arr = sampleArray(rawParam.rustType);
-        directArgs.push(arr);
-        // Provide as TimeSeriesSet/Table payload with an explicit column selector.
-        const compact = String(rawParam.rustType).replace(/\s+/g,'');
-        const isI64 = compact === '&[i64]' || compact === 'Vec<i64]';
-        const timeLike = /^(timestamps?_ms|time|timestamp|ts|date)$/i.test(rawParam.name) || /time|timestamp|date/i.test(rawParam.name);
-        if (isI64) {
-          if (timeLike) {
-            inputs[rawParam.name] = { kind: 'TimeSeriesSet', series: [{ timestamps_ms: Array.from(arr), values: [1,2,3,4,5] }] };
-            node.params[`${rawParam.name}Column`] = 'time';
-          } else {
-            inputs[rawParam.name] = {
-              kind: 'Table',
-              row_count: 5,
-              columns: [
-                { name: rawParam.name, type: 'Int64', values: Array.from(arr) },
-                { name: 'time', type: 'Int64', values: [0,1000,2000,3000,4000] },
-              ],
-              metadata: {},
-            };
-            node.params[`${rawParam.name}Column`] = rawParam.name;
-          }
-        } else {
-          inputs[rawParam.name] = { kind: 'TimeSeriesSet', series: [{ timestamps_ms: [0n,1000n,2000n,3000n,4000n], values: Array.from(arr) }] };
-          node.params[`${rawParam.name}Column`] = 'value';
-        }
-      } else {
-        const v = sampleScalar(rawParam.name, rawParam.rustType);
-        directArgs.push(v);
-        node.params[rawParam.name] = v;
-      }
-    }
+    const { node, inputs, directArgs } = buildGoldenCase(manifest);
 
     let directResult;
     let directError;
@@ -232,9 +454,14 @@ for (const manifest of manifests) {
     }
 
     if (directError) {
-      // Explicit error-path case: direct WASM domain error must propagate as a node error (same error contract).
-      assert.ok(nodeError, `node should propagate direct WASM error for ${manifest.name}: ${String(directError)}`);
-      assert.equal(typeof nodeError.code, 'string', 'propagated error must be coded');
+      // Error-path parity: direct WASM domain error must propagate as a coded node error preserving message.
+      const directMsg = String((directError && (directError.message ?? directError)) || directError);
+      assert.ok(nodeError, `node should propagate direct WASM error for ${manifest.name}: ${directMsg}`);
+      assert.equal(typeof nodeError.code, 'string', `propagated error must be coded for ${manifest.name}`);
+      assert.ok(String(nodeError.message || '').includes(directMsg) || String(nodeError.message || '').includes(manifest.name),
+        `propagated error message should preserve direct error context for ${manifest.name}: ${String(nodeError.message)}`);
+      // Also verify the error is JSON-safe/structured enough for preview surfaces.
+      assert.equal(typeof nodeError.code, 'string');
       return;
     }
 
@@ -243,40 +470,49 @@ for (const manifest of manifests) {
     const expected = rawOutput(outType, manifest.raw.returnType, directResult);
     assert.deepEqual(jsonSafe(nodeResult), jsonSafe(expected));
 
-    // JSON-safe preview/download
+    // JSON-safe preview/download contract for every successful export result.
     const json = JSON.stringify(nodeResult);
     assert.equal(typeof json, 'string');
     assert.equal(/-?Infinity|NaN/.test(json), false);
   });
 }
 
-test('raw node execution reports WASM_EXPORT_NOT_FOUND', () => {
-  const manifest = manifests[0];
-  assert.ok(manifest);
-  assert.throws(
-    () => executeRawWasmNode(manifest, { id: 'n1', kind: manifest.name, params: {} }, {}, {}),
-    (err) => err && err.code === 'WASM_EXPORT_NOT_FOUND',
-  );
-});
+for (const manifest of manifests) {
+  test(`raw node execution reports WASM_EXPORT_NOT_FOUND: ${manifest.name}`, () => {
+    assert.throws(
+      () => executeRawWasmNode(manifest, { id: 'n1', kind: manifest.name, params: {} }, {}, {}),
+      (err) => err && err.code === 'WASM_EXPORT_NOT_FOUND' && String(err.message).includes(manifest.name),
+    );
+  });
+}
 
-test('raw node execution propagates wasm errors', () => {
-  const manifest = manifests[0];
-  const mock = { [manifest.name]: () => { throw new Error('boom'); } };
-  const node = { id: 'n1', kind: manifest.name, params: {} };
-  const inputs = {};
-  for (const rawParam of manifest.raw.params) {
-    if (isArrayRustType(rawParam.rustType)) {
-      inputs[rawParam.name] = { kind: 'TimeSeriesSet', series: [{ timestamps_ms: [0n, 1000n], values: [1, 2] }] };
-      node.params[`${rawParam.name}Column`] = rawParam.name === 'timestamps_ms' ? 'time' : 'value';
-    } else {
-      node.params[rawParam.name] = sampleScalar(rawParam.name, rawParam.rustType);
+for (const manifest of manifests) {
+  test(`raw node execution propagates wasm errors: ${manifest.name}`, () => {
+    const mock = { [manifest.name]: () => { throw new Error('boom'); } };
+    const node = { id: 'n1', kind: manifest.name, params: {} };
+    const inputs = {};
+    for (const rawParam of manifest.raw.params) {
+      if (isArrayRustType(rawParam.rustType)) {
+        const c = String(rawParam.rustType).replace(/\s+/g,'');
+        const isI64 = c === '&[i64]' || c === 'Vec[i64]';
+        const timeLike = /^(timestamps?_ms|time|timestamp|ts|date)$/i.test(rawParam.name) || /time|timestamp|date/i.test(rawParam.name);
+        if (isI64 && !timeLike) {
+          inputs[rawParam.name] = { kind: 'Table', row_count: 2, columns: [{ name: rawParam.name, type: 'Int64', values: [0,1000] }, { name: 'time', type: 'Int64', values: [0,1000] }], metadata: {} };
+          node.params[`${rawParam.name}Column`] = rawParam.name;
+        } else {
+          inputs[rawParam.name] = { kind: 'TimeSeriesSet', series: [{ timestamps_ms: [0n, 1000n], values: [1, 2] }] };
+          node.params[`${rawParam.name}Column`] = (isI64 && timeLike) ? 'time' : 'value';
+        }
+      } else {
+        node.params[rawParam.name] = sampleScalarFor(rawParam.name, rawParam.rustType, manifest.name);
+      }
     }
-  }
-  assert.throws(
-    () => executeRawWasmNode(manifest, node, inputs, mock),
-    (err) => err && err.code === 'NODE_FAILED' && /boom/.test(err.message),
-  );
-});
+    assert.throws(
+      () => executeRawWasmNode(manifest, node, inputs, mock),
+      (err) => err && err.code === 'NODE_FAILED' && /boom/.test(err.message) && String(err.message).includes(manifest.name),
+    );
+  });
+}
 
 test('raw node registry lookup works', () => {
   const first = manifests[0];
@@ -310,45 +546,57 @@ test('raw WASM manifests are registered in the Node registry (every export)', ()
   }
 });
 
-test('raw WASM node executes through engine with configured wasm module (golden sample)', { skip: wasmSkipReason }, async () => {
-  assert.ok(wasm, `WASM module required: ${wasmLoadError?.message ?? 'missing'}. Build with: wasm-pack build --target nodejs --out-dir /tmp/tswasm-node --dev`);
-  const name = manifests.find((m) => m.name === 'mean')?.name ?? manifests[0].name;
-  const manifest = getNodeManifest(name);
-  assert.ok(manifest);
-  const node = { id: 'n1', kind: name, params: {}, position: { x: 0, y: 0 } };
-  const inputs = {};
-  const directArgs = [];
-  for (const rawParam of manifest.raw.params) {
-    if (isArrayRustType(rawParam.rustType)) {
-      const arr = sampleArray(rawParam.rustType);
-      directArgs.push(arr);
-      inputs[rawParam.name] = { kind: 'TimeSeriesSet', series: [{ timestamps_ms: [0n, 1000n, 2000n, 3000n, 4000n], values: Array.from(arr) }] };
-      node.params[`${rawParam.name}Column`] = 'value';
-    } else {
-      const v = sampleScalar(rawParam.name, rawParam.rustType);
-      directArgs.push(v);
-      node.params[rawParam.name] = v;
-    }
-  }
-  const directFn = wasm[name];
-  assert.equal(typeof directFn, 'function');
-  const directResult = directFn.apply(wasm, directArgs);
-  const outType = manifest.outputs?.[0]?.type ?? 'JSON';
-  const expected = rawOutput(outType, manifest.raw.returnType, directResult);
+for (const manifest of manifests) {
+  test(`raw WASM node engine/registry integration golden: ${manifest.name}`, { skip: wasmSkipReason }, async () => {
+    assert.ok(wasm, `WASM module required: ${wasmLoadError?.message ?? 'missing'}. Build with: wasm-pack build --target nodejs --out-dir /tmp/tswasm-node --dev`);
+    const regManifest = getNodeManifest(manifest.name);
+    assert.ok(regManifest, `registry manifest missing for ${manifest.name}`);
+    assert.equal(regManifest.source?.kind, 'RawWasm');
 
-  setRawWasmModule(wasm);
-  try {
-    const engine = createEngine({ backend: 'inline' });
-    // Execute through the raw node helper path (registry is wired via setRawWasmModule) as an integration smoke.
-    const result = executeRawWasmNode(manifest, node, inputs, wasm);
-    assert.deepEqual(jsonSafe(result), jsonSafe(expected));
-    // also ensure engine can be created (no side effects)
-    assert.ok(engine);
-  } finally {
-    // leave module set for other tests? better reset to wasm (real) is harmless
+    const directFn = wasm[manifest.name];
+    assert.equal(typeof directFn, 'function', `missing wasm export ${manifest.name}`);
+
+    const { node, inputs, directArgs } = buildGoldenCase(regManifest);
+
+    let directResult;
+    let directError;
+    try {
+      directResult = directFn.apply(wasm, directArgs);
+    } catch (e) {
+      directError = e;
+    }
+
     setRawWasmModule(wasm);
-  }
-});
+    try {
+      const engine = createEngine({ backend: 'inline' });
+      assert.ok(engine);
+      let nodeResult;
+      let nodeError;
+      try {
+        nodeResult = executeRawWasmNode(regManifest, node, inputs, wasm);
+      } catch (e) {
+        nodeError = e;
+      }
+
+      if (directError) {
+        const directMsg = String((directError && (directError.message ?? directError)) || directError);
+        assert.ok(nodeError, `engine/registry execution should propagate direct WASM error for ${manifest.name}: ${directMsg}`);
+        assert.equal(typeof nodeError.code, 'string');
+        assert.ok(String(nodeError.message || '').includes(directMsg) || String(nodeError.message || '').includes(manifest.name));
+        return;
+      }
+
+      assert.ifError(nodeError);
+      const outType = regManifest.outputs?.[0]?.type ?? 'JSON';
+      const expected = rawOutput(outType, regManifest.raw.returnType, directResult);
+      assert.deepEqual(jsonSafe(nodeResult), jsonSafe(expected));
+      const json = JSON.stringify(nodeResult);
+      assert.equal(typeof json, 'string');
+    } finally {
+      setRawWasmModule(wasm);
+    }
+  });
+}
 
 
 test('rawArgument preserves missingness for numeric arrays (no null/undefined -> 0/0n)', () => {

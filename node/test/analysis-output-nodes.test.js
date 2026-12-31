@@ -124,6 +124,15 @@ test('evaluate.backtest returns null MAPE/sMAPE with warnings when actual contai
   assert.equal(metrics.evaluation, 'holdout');
   // Contract: metrics are in values (no top-level spread duplication).
   assert.equal(Object.prototype.hasOwnProperty.call(metrics, 'mape'), false);
+
+  // Residuals payload contract + content.
+  const residuals = out.residuals;
+  assert.equal(residuals.kind, 'Residuals');
+  assert.deepEqual(residuals.actual, [0, 2, 4]);
+  assert.deepEqual(residuals.predicted, [1, 2, 5]);
+  assert.deepEqual(residuals.values, [-1, 0, -1]); // actual - predicted
+  assert.equal(residuals.values.length, residuals.actual.length);
+  assert.equal(residuals.values.length, residuals.predicted.length);
 });
 
 test('evaluate.backtest returns null sMAPE with warning when |actual|+|predicted| is zero', () => {
@@ -143,6 +152,12 @@ test('evaluate.backtest returns null sMAPE with warning when |actual|+|predicted
   assert.equal(metrics.values.smape, null);
   assert.ok(metrics.warnings.some((w) => /MAPE/i.test(String(w))));
   assert.ok(metrics.warnings.some((w) => /sMAPE/i.test(String(w))));
+
+  const residuals = out.residuals;
+  assert.equal(residuals.kind, 'Residuals');
+  assert.deepEqual(residuals.actual, [0, 1]);
+  assert.deepEqual(residuals.predicted, [0, 2]);
+  assert.deepEqual(residuals.values, [0, -1]);
 });
 
 test('evaluate.backtest rejects when same series/column is passed to both inputs', () => {

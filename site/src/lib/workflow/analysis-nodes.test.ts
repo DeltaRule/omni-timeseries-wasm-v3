@@ -56,13 +56,21 @@ describe("analysis/output node executors", () => {
     const out: any = await exec(node("evaluate.backtest", { actualColumn: "actual", predictedColumn: "predicted", metrics: ["mae","rmse","mape","smape","bias","r2"] }), { actual, predicted: pred }, ctx("evaluate.backtest"));
     expect(out.metrics.kind).toBe("Metrics");
     expect(out.metrics.values.mae).toBeCloseTo(0.5);
+    // Residuals: shape + content (actual - predicted)
     expect(out.residuals.kind).toBe("Residuals");
     expect(out.residuals.values).toHaveLength(4);
+    expect(out.residuals.values).toEqual([0, 0, 1, -1]);
+    expect(out.residuals.actual).toEqual([1, 2, 3, 4]);
+    expect(out.residuals.predicted).toEqual([1, 2, 2, 5]);
 
     // single-dataset case (two series, one input)
     const combined = { kind: "TimeSeriesSet", series: [actual.series[0], pred.series[0]] };
     const out2: any = await exec(node("evaluate.backtest", { actualColumn: "actual", predictedColumn: "predicted" }), { actual: combined }, ctx("evaluate.backtest"));
     expect(out2.metrics.values.mae).toBeCloseTo(0.5);
+    expect(out2.residuals.kind).toBe("Residuals");
+    expect(out2.residuals.values).toEqual([0, 0, 1, -1]);
+    expect(out2.residuals.actual).toEqual([1, 2, 3, 4]);
+    expect(out2.residuals.predicted).toEqual([1, 2, 2, 5]);
   });
 
   it("Evaluate/Backtest raises BACKTEST_MISMATCH on length mismatch / missing selection", async () => {
@@ -110,6 +118,11 @@ describe("analysis/output node executors", () => {
     expect(out.metrics.values.mape).toBeNull();
     expect(Array.isArray(out.metrics.warnings)).toBe(true);
     expect(out.metrics.warnings.length).toBeGreaterThan(0);
+    // Residuals shape/content still produced.
+    expect(out.residuals.kind).toBe("Residuals");
+    expect(out.residuals.actual).toEqual([0, 2]);
+    expect(out.residuals.predicted).toEqual([1, 2]);
+    expect(out.residuals.values).toEqual([-1, 0]);
   });
 
   it("Decompose adds trend/seasonal/residual columns and validates period", async () => {
