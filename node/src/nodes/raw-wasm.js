@@ -32,6 +32,11 @@ function computeDefaultFfiPath() {
 
 const DEFAULT_FFI_PATH = computeDefaultFfiPath();
 
+export class RawWasmNodeError extends Error {
+  constructor(code, message) { super(`[${code}] ${message}`); this.name = 'RawWasmNodeError'; this.code = code; }
+}
+
+
 function compactType(t) { return String(t).replace(/\s+/g, ''); }
 
 export function mapPortType(rustType) {
@@ -684,9 +689,6 @@ export function rawOutput(portType, returnType, result) {
   return { output: jsonSafe(result) };
 }
 
-export class RawWasmNodeError extends Error {
-  constructor(code, message) { super(`[${code}] ${message}`); this.name = 'RawWasmNodeError'; this.code = code; }
-}
 
 let _rawWasmModule = undefined;
 export function setRawWasmModule(module) { _rawWasmModule = module; }

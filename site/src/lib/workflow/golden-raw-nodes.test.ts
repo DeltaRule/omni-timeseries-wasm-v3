@@ -442,10 +442,12 @@ describeGolden("golden raw WASM node execution vs direct WASM (per export)", () 
         const directMsg = String((directError as any)?.message ?? directError);
         expect(nodeError, `node should error when direct WASM errors for ${m.name}: ${directMsg}`).toBeTruthy();
         const ne: any = nodeError;
+        expect(ne?.name).toBe("NodeExecutionError");
+        expect(typeof ne?.code).toBe("string");
+        expect(String(ne.code).length).toBeGreaterThan(0);
         const nodeMsg = String(ne?.message ?? ne);
-        expect(typeof ne?.code === "string" || nodeMsg.length > 0).toBe(true);
-        expect(nodeMsg.includes(directMsg) || nodeMsg.includes(m.name) || typeof ne?.code === "string").toBe(true);
-        expect(() => JSON.stringify({ code: ne?.code ?? null, message: nodeMsg })).not.toThrow();
+        expect(nodeMsg.includes(directMsg) || nodeMsg.includes(m.name)).toBe(true);
+        expect(() => JSON.stringify({ name: ne.name, code: ne.code, message: nodeMsg })).not.toThrow();
         return;
       }
 
@@ -478,15 +480,20 @@ describe("raw WASM node error propagation (per export)", () => {
     }
   });
 
-  it("surfaces missing WASM module as an error (not crash) for every export", async () => {
+  it("surfaces missing WASM module as a coded error (not crash) for every export", async () => {
     const exec = createLocalExecutor({ wasm: null });
     for (const m of manifests) {
       const node: GraphNode = { id: "n1", kind: m.name, params: {}, position: { x: 0, y: 0 } };
       const { inputs, params } = buildNodeInputsAndParams(m);
       node.params = params as any;
-      await expect(
-        exec(node, inputs, { manifest: m, signal: new AbortController().signal, log: () => {} })
-      ).rejects.toThrow();
+      const err = await exec(node, inputs, { manifest: m, signal: new AbortController().signal, log: () => {} }).then(
+        () => null,
+        (e) => e,
+      );
+      expect(err, `${m.name} should fail when wasm module is missing`).toBeTruthy();
+      expect((err as any).name).toBe("NodeExecutionError");
+      expect((err as any).code).toBe("WASM_EXPORT_NOT_FOUND");
+      expect(String((err as any).message)).toContain("WASM module is not loaded");
     }
   });
 });
