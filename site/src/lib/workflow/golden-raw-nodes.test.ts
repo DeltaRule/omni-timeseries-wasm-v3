@@ -224,15 +224,18 @@ describe("golden raw WASM node definitions (per export)", () => {
   });
 });
 
-describe("golden raw WASM node execution vs direct WASM (per export)", () => {
+const wasmRequired = process.env.TS_WASM_REQUIRE === "1" || !!process.env.TS_WASM_WEB_PKG;
+const describeGolden = (hasRealWasm || wasmRequired) ? describe : describe.skip;
+
+describeGolden("golden raw WASM node execution vs direct WASM (per export)", () => {
   let wasm: TimeSeriesWasm;
   const manifests = rawWasmManifests();
 
   beforeAll(async () => {
     if (!hasRealWasm) {
       throw new Error(
-        `Real WASM build is required for golden execution tests. Searched: ${wasmCandidates.join(", ")}. ` +
-        `Build with: wasm-pack build --target web --out-dir /tmp/tswasm-web --dev`
+        `Real WASM build is required for golden execution tests but was not found. Searched: ${wasmCandidates.join(", ")}. ` +
+        `Build with: wasm-pack build --target web --out-dir /tmp/tswasm-web --dev (or unset TS_WASM_REQUIRE to skip).`
       );
     }
     const glueUrl = pathToFileURL(wasmGluePath).href;

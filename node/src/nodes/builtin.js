@@ -5522,7 +5522,6 @@ function evaluateBacktestNode(context) {
   const metricsPayload = {
     kind: 'Metrics',
     values,
-    ...values,
     warnings,
     evaluation,
     actualColumn,
@@ -5839,8 +5838,19 @@ function chartNode(context) {
     // Forecast-like flat payload
     const mean = rec.mean;
     const ts = Array.isArray(rec.timestamps) ? rec.timestamps : mean.map((_,i)=>i);
-    available = ['time','mean','fitted','actual','lower','upper'];
-    rows = mean.map((v, i) => ({ time: ts[i], mean: v, fitted: Array.isArray(rec.fitted) ? rec.fitted[i] : null, actual: Array.isArray(rec.actual) ? rec.actual[i] : null, lower: Array.isArray(rec.lower) ? rec.lower[i] : null, upper: Array.isArray(rec.upper) ? rec.upper[i] : null }));
+    available = ['time', 'mean'];
+    if (Array.isArray(rec.fitted)) available.push('fitted');
+    if (Array.isArray(rec.actual)) available.push('actual');
+    if (Array.isArray(rec.lower)) available.push('lower');
+    if (Array.isArray(rec.upper)) available.push('upper');
+    rows = mean.map((v, i) => {
+      const row = { time: ts[i], mean: v };
+      if (Array.isArray(rec.fitted)) row.fitted = rec.fitted[i];
+      if (Array.isArray(rec.actual)) row.actual = rec.actual[i];
+      if (Array.isArray(rec.lower)) row.lower = rec.lower[i];
+      if (Array.isArray(rec.upper)) row.upper = rec.upper[i];
+      return row;
+    });
   } else if (rec && Array.isArray(rec.values) && Array.isArray(rec.actual) && Array.isArray(rec.predicted)) {
     // Residuals-like payload
     available = ['index','residual','actual','predicted'];
@@ -5936,7 +5946,12 @@ function downloadNode(context) {
     if (includeMetadata) {
       payload = data;
     } else if (data && typeof data === 'object' && Array.isArray(data.rows)) {
-      payload = data.rows;
+      payload = data.rows.map((r) => {
+        if (!r || typeof r !== 'object' || Array.isArray(r)) return r;
+        const out = {};
+        for (const [k, v] of Object.entries(r)) { if (k !== 'metadata' && k !== 'meta') out[k] = v; }
+        return out;
+      });
     } else {
       payload = stripMetadataDeep(data);
     }
@@ -5944,35 +5959,30 @@ function downloadNode(context) {
     mime = 'application/json';
   } else {
     const delim = format === 'tsv' ? '\t' : ',';
-    let rows = [];
-    if (data && Array.isArray(data.rows)) {
-      rows = data.rows.map((r) => {
-        if (includeMetadata) return r;
-        const out = {};
-        for (const [k, v] of Object.entries(r || {})) {
-          if (k === 'metadata' || k === 'meta') continue;
-          out[k] = v;
-        }
-        return out;
-      });
-    } else if (data && Array.isArray(data.series)) {
-      // flatten series, preserving date_features columns
-      const seriesList = data.series || [];
+    const stripRowMeta = (r) => {
+      if (includeMetadata || !r || typeof r !== 'object' || Array.isArray(r)) return r;
+      const out = {};
+      for (const [k, v] of Object.entries(r)) { if (k !== 'metadata' && k !== 'meta') out[k] = v; }
+      return out;
+    };
+    const isPlainObject = (v) => v && typeof v === 'object' && !Array.isArray(v);
+    const flattenSeriesList = (seriesList) => {
+      const outRows = [];
       const dateFeatureKeys = [];
       const seen = new Set();
+      const pointKeys = ['value', 'mean', 'lower', 'upper', 'fitted', 'actual', 'residual', 'forecast'];
       for (const s of seriesList) {
-        const df = s?.date_features && typeof s.date_features === 'object' ? s.date_features : null;
+        const df = s?.date_features && typeof s.date_features === 'object' && !Array.isArray(s.date_features) ? s.date_features : null;
         if (!df) continue;
-        for (const k of Object.keys(df)) {
-          if (!seen.has(k)) { seen.add(k); dateFeatureKeys.push(k); }
-        }
+        for (const k of Object.keys(df)) { if (!seen.has(k)) { seen.add(k); dateFeatureKeys.push(k); } }
       }
       for (let si = 0; si < seriesList.length; si++) {
-        const s = seriesList[si];
-        const ts = s.timestamps_ms || [];
-        const vals = s.values || [];
-        const df = s?.date_features && typeof s.date_features === 'object' ? s.date_features : null;
-        const n = Math.max(ts.length, vals.length, ...dateFeatureKeys.map((k) => Array.isArray(df?.[k]) ? df[k].length : 0));
+        const s = seriesList[si] || {};
+        const ts = Array.isArray(s.timestamps_ms) ? s.timestamps_ms : (Array.isArray(s.timestamps) ? s.timestamps : []);
+        const df = s?.date_features && typeof s.date_features === 'object' && !Array.isArray(s.date_features) ? s.date_features : null;
+        let n = ts.length;
+        for (const k of pointKeys) if (Array.isArray(s[k])) n = Math.max(n, s[k].length);
+        for (const k of dateFeatureKeys) if (Array.isArray(df?.[k])) n = Math.max(n, df[k].length);
         const sid = seriesKeyOf(s)
           || (typeof s?.name === 'string' && s.name)
           || (typeof s?.metadata?.series_key === 'string' && s.metadata.series_key)
@@ -5982,39 +5992,92 @@ function downloadNode(context) {
         for (let i = 0; i < n; i++) {
           const row = { timestamp: ts[i] };
           if (includeMetadata) row.series_id = sid;
-          row.value = vals[i];
+          for (const k of pointKeys) {
+            if (Array.isArray(s[k])) row[k] = s[k][i];
+          }
+          if (!('value' in row) && Array.isArray(s.values)) row.value = s.values[i];
           for (const k of dateFeatureKeys) {
             row[k] = Array.isArray(df?.[k]) ? df[k][i] : undefined;
           }
-          rows.push(row);
+          outRows.push(row);
         }
       }
-    } else if (data && Array.isArray(data.columns)) {
+      return outRows;
+    };
+    let rows = [];
+    if (isPlainObject(data) && Array.isArray(data.rows)) {
+      rows = data.rows.map(stripRowMeta);
+    } else if (isPlainObject(data) && Array.isArray(data.columns) && (data.kind === 'Table' || !data.series)) {
       const cols = data.columns;
-      const len = cols.reduce((m,c)=>Math.max(m,(c.values||[]).length),0);
+      const len = cols.reduce((m,c)=>Math.max(m,(Array.isArray(c?.values)?c.values.length:0)),0);
       for (let i=0;i<len;i++){ const row={}; for(const c of cols){ row[c.name]=c.values?.[i]; } rows.push(row); }
-    } else if (Array.isArray(data)) {
-      rows = data.map((r) => {
-        if (includeMetadata || !r || typeof r !== 'object' || Array.isArray(r)) return r;
-        const out = {};
-        for (const [k, v] of Object.entries(r)) { if (k !== 'metadata' && k !== 'meta') out[k] = v; }
-        return out;
-      });
-    } else if (data && typeof data === 'object') {
-      if (includeMetadata) {
-        rows = [data];
-      } else {
-        const out = {};
-        for (const [k, v] of Object.entries(data)) { if (k !== 'metadata' && k !== 'meta') out[k] = v; }
-        rows = [out];
+    } else if (isPlainObject(data) && Array.isArray(data.series)) {
+      rows = flattenSeriesList(data.series);
+    } else if (isPlainObject(data) && Array.isArray(data.mean)) {
+      const mean = data.mean;
+      const ts = Array.isArray(data.timestamps) ? data.timestamps : mean.map((_,i)=>i);
+      const n = Math.max(mean.length, ts.length,
+        Array.isArray(data.lower) ? data.lower.length : 0,
+        Array.isArray(data.upper) ? data.upper.length : 0,
+        Array.isArray(data.fitted) ? data.fitted.length : 0,
+        Array.isArray(data.actual) ? data.actual.length : 0);
+      for (let i = 0; i < n; i++) {
+        const row = { time: ts[i], mean: mean[i] };
+        if (Array.isArray(data.lower)) row.lower = data.lower[i];
+        if (Array.isArray(data.upper)) row.upper = data.upper[i];
+        if (Array.isArray(data.fitted)) row.fitted = data.fitted[i];
+        if (Array.isArray(data.actual)) row.actual = data.actual[i];
+        rows.push(row);
       }
+    } else if (isPlainObject(data) && Array.isArray(data.values) && Array.isArray(data.actual) && Array.isArray(data.predicted)) {
+      const n = Math.max(data.values.length, data.actual.length, data.predicted.length);
+      for (let i = 0; i < n; i++) rows.push({ index: i, actual: data.actual[i], predicted: data.predicted[i], residual: data.values[i] });
+    } else if (isPlainObject(data) && (data.kind === 'Metrics' || (isPlainObject(data.values) && !Array.isArray(data.series) && !Array.isArray(data.rows) && !Array.isArray(data.mean) && !Array.isArray(data.columns)))) {
+      const values = isPlainObject(data.values) ? data.values : Object.fromEntries(Object.entries(data).filter(([k]) => k !== 'kind'));
+      for (const [name, value] of Object.entries(values)) rows.push({ name, value });
+      if (rows.length === 0 && isPlainObject(data.values)) for (const [name, value] of Object.entries(data.values)) rows.push({ name, value });
+    } else if (isPlainObject(data) && data.kind === 'Analysis') {
+      const per = Array.isArray(data.perSeries) ? data.perSeries : [];
+      for (const item of per) {
+        if (!isPlainObject(item)) continue;
+        const base = { seriesKey: item.seriesKey ?? null };
+        const stats = isPlainObject(item.stats) ? item.stats : null;
+        if (stats) {
+          for (const [k, v] of Object.entries(stats)) rows.push({ ...base, field: k, value: (v && typeof v === 'object') ? JSON.stringify(jsonSafe(v)) : v });
+        } else {
+          rows.push({ ...base, ...stripRowMeta(item) });
+        }
+      }
+      if (rows.length === 0) rows.push({ kind: 'Analysis', groupBySeries: data.groupBySeries ?? null, seriesCount: per.length });
+    } else if (isPlainObject(data) && data.kind === 'Chart' && Array.isArray(data.rows)) {
+      rows = data.rows.map(stripRowMeta);
+    } else if (Array.isArray(data)) {
+      rows = data.map(stripRowMeta);
+    } else if (isPlainObject(data) && Array.isArray(data.columns)) {
+      const cols = data.columns;
+      const len = cols.reduce((m,c)=>Math.max(m,(Array.isArray(c?.values)?c.values.length:0)),0);
+      for (let i=0;i<len;i++){ const row={}; for(const c of cols){ row[c.name]=c.values?.[i]; } rows.push(row); }
+    } else if (isPlainObject(data)) {
+      const entries = Object.entries(includeMetadata ? data : stripRowMeta(data));
+      const scalarOnly = entries.every(([,v]) => v === null || v === undefined || (typeof v !== 'object'));
+      if (scalarOnly) {
+        rows = [Object.fromEntries(entries)];
+      } else {
+        rows = entries.map(([key, value]) => ({ key, value: (value && typeof value === 'object') ? JSON.stringify(jsonSafe(value)) : value }));
+      }
+    } else {
+      rows = [{ value: data }];
     }
-    const headers = rows.length ? Array.from(rows.reduce((set, r) => { for (const k of Object.keys(r || {})) set.add(k); return set; }, new Set())) : [];
+    const headers = rows.length ? Array.from(rows.reduce((set, r) => { if (r && typeof r === 'object' && !Array.isArray(r)) for (const k of Object.keys(r)) set.add(k); return set; }, new Set())) : [];
     const escape = (v) => {
+      if (v && typeof v === 'object' && !(v instanceof Date)) {
+        const str = JSON.stringify(jsonSafe(v));
+        return (str.includes(delim) || str.includes('"') || str.includes('\n')) ? `"${str.replace(/"/g,'""')}"` : str;
+      }
       const str = v === null || v === undefined ? '' : String(v);
       return (str.includes(delim) || str.includes('"') || str.includes('\n')) ? `"${str.replace(/"/g,'""')}"` : str;
     };
-    content = [headers.join(delim), ...rows.map((r)=>headers.map((h)=>escape(r[h])).join(delim))].join('\n');
+    content = [headers.join(delim), ...rows.map((r)=>headers.map((h)=>escape((r || {})[h])).join(delim))].join('\\n');
     mime = format === 'tsv' ? 'text/tab-separated-values' : 'text/csv';
   }
 

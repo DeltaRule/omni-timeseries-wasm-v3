@@ -114,14 +114,16 @@ test('evaluate.backtest returns null MAPE/sMAPE with warnings when actual contai
     params: { metrics: ['mae', 'mape', 'smape', 'rmse'], evaluation: 'holdout' },
   });
   const metrics = out.metrics;
+  assert.equal(metrics.kind, 'Metrics');
   assert.equal(metrics.values.mape, null);
-  assert.equal(metrics.mape, null);
   assert.ok(Array.isArray(metrics.warnings));
   assert.ok(metrics.warnings.some((w) => /MAPE/i.test(String(w)) && /zero/i.test(String(w))));
   // sMAPE: |0|+|1| != 0 so sMAPE should be defined here
   assert.equal(typeof metrics.values.smape, 'number');
   assert.ok(metrics.warnings.length >= 1);
   assert.equal(metrics.evaluation, 'holdout');
+  // Contract: metrics are in values (no top-level spread duplication).
+  assert.equal(Object.prototype.hasOwnProperty.call(metrics, 'mape'), false);
 });
 
 test('evaluate.backtest returns null sMAPE with warning when |actual|+|predicted| is zero', () => {

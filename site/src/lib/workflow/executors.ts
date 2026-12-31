@@ -2047,7 +2047,15 @@ function curatedExecutor(
         if (includeMetadata) {
           payload = data;
         } else if (data && typeof data === "object" && "rows" in (data as any) && Array.isArray((data as any).rows)) {
-          payload = (data as any).rows;
+          payload = ((data as any).rows as any[]).map((r) => {
+            if (!r || typeof r !== "object" || Array.isArray(r)) return r;
+            const out: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(r as Record<string, unknown>)) {
+              if (k === "metadata" || k === "meta") continue;
+              out[k] = v;
+            }
+            return out;
+          });
         } else {
           payload = stripMetadataDeep(data);
         }
@@ -2067,25 +2075,24 @@ function curatedExecutor(
           }
           return out;
         };
-        if (rec && Array.isArray(rec.rows)) rows = (rec.rows as Record<string, unknown>[]).map(stripMeta);
-        else if (rec && Array.isArray(rec.series)) {
-          const seriesList = rec.series as any[];
+        const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+        const flattenSeriesList = (seriesList: any[]) => {
+          const outRows: Record<string, unknown>[] = [];
           const dateFeatureKeys: string[] = [];
           const seen = new Set<string>();
+          const pointKeys = ["value", "mean", "lower", "upper", "fitted", "actual", "residual", "forecast"];
           for (const s of seriesList) {
-            const df = s?.date_features && typeof s.date_features === "object" ? (s.date_features as Record<string, unknown>) : null;
+            const df = s?.date_features && typeof s.date_features === "object" && !Array.isArray(s.date_features) ? (s.date_features as Record<string, unknown>) : null;
             if (!df) continue;
-            for (const k of Object.keys(df)) {
-              if (!seen.has(k)) { seen.add(k); dateFeatureKeys.push(k); }
-            }
+            for (const k of Object.keys(df)) { if (!seen.has(k)) { seen.add(k); dateFeatureKeys.push(k); } }
           }
-          rows = [];
           for (let si = 0; si < seriesList.length; si++) {
-            const s = seriesList[si] as any;
-            const ts = Array.isArray(s?.timestamps_ms) ? s.timestamps_ms : [];
-            const vals = Array.isArray(s?.values) ? s.values : [];
-            const df = s?.date_features && typeof s.date_features === "object" ? (s.date_features as Record<string, unknown>) : null;
-            const n = Math.max(ts.length, vals.length, ...dateFeatureKeys.map((k) => Array.isArray(df?.[k]) ? (df![k] as unknown[]).length : 0));
+            const s = (seriesList[si] ?? {}) as any;
+            const ts = Array.isArray(s?.timestamps_ms) ? s.timestamps_ms : (Array.isArray(s?.timestamps) ? s.timestamps : []);
+            const df = s?.date_features && typeof s.date_features === "object" && !Array.isArray(s.date_features) ? (s.date_features as Record<string, unknown>) : null;
+            let n = Array.isArray(ts) ? ts.length : 0;
+            for (const k of pointKeys) if (Array.isArray(s[k])) n = Math.max(n, s[k].length);
+            for (const k of dateFeatureKeys) if (Array.isArray(df?.[k])) n = Math.max(n, (df![k] as unknown[]).length);
             const keyPairs = Array.isArray(s?.metadata?.key) ? (s.metadata.key as unknown[]) : null;
             const canonicalKey = keyPairs && keyPairs.length > 0
               ? keyPairs.map((p: any) => Array.isArray(p) ? `${String(p[0] ?? "")}=${String(p[1] ?? "")}` : String(p)).join("|")
@@ -2100,24 +2107,83 @@ function curatedExecutor(
             for (let i = 0; i < n; i++) {
               const row: Record<string, unknown> = { timestamp: ts[i] };
               if (includeMetadata) row.series_id = seriesKey;
-              row.value = vals[i];
-              for (const k of dateFeatureKeys) {
-                row[k] = Array.isArray(df?.[k]) ? (df![k] as unknown[])[i] : undefined;
-              }
-              rows.push(row);
+              for (const k of pointKeys) if (Array.isArray(s[k])) row[k] = s[k][i];
+              if (!("value" in row) && Array.isArray(s.values)) row.value = s.values[i];
+              for (const k of dateFeatureKeys) row[k] = Array.isArray(df?.[k]) ? (df![k] as unknown[])[i] : undefined;
+              outRows.push(row);
             }
           }
+          return outRows;
+        };
+
+        if (rec && Array.isArray(rec.rows)) rows = (rec.rows as Record<string, unknown>[]).map(stripMeta);
+        else if (rec && Array.isArray(rec.columns) && ((rec as any).kind === "Table" || !Array.isArray((rec as any).series))) {
+          rows = (tableRows(data) as Record<string, unknown>[]).map(stripMeta);
+        } else if (rec && Array.isArray(rec.series)) {
+          rows = flattenSeriesList(rec.series as any[]);
+        } else if (isPlainObject(rec) && Array.isArray((rec as any).mean)) {
+          const mean = (rec as any).mean as unknown[];
+          const ts = Array.isArray((rec as any).timestamps) ? ((rec as any).timestamps as unknown[]) : mean.map((_, i) => i);
+          const n = Math.max(mean.length, ts.length,
+            Array.isArray((rec as any).lower) ? (rec as any).lower.length : 0,
+            Array.isArray((rec as any).upper) ? (rec as any).upper.length : 0,
+            Array.isArray((rec as any).fitted) ? (rec as any).fitted.length : 0,
+            Array.isArray((rec as any).actual) ? (rec as any).actual.length : 0);
+          for (let i = 0; i < n; i++) {
+            const row: Record<string, unknown> = { time: ts[i], mean: mean[i] };
+            if (Array.isArray((rec as any).lower)) row.lower = (rec as any).lower[i];
+            if (Array.isArray((rec as any).upper)) row.upper = (rec as any).upper[i];
+            if (Array.isArray((rec as any).fitted)) row.fitted = (rec as any).fitted[i];
+            if (Array.isArray((rec as any).actual)) row.actual = (rec as any).actual[i];
+            rows.push(row);
+          }
+        } else if (isPlainObject(rec) && Array.isArray((rec as any).values) && Array.isArray((rec as any).actual) && Array.isArray((rec as any).predicted)) {
+          const vals = (rec as any).values as unknown[];
+          const actual = (rec as any).actual as unknown[];
+          const predicted = (rec as any).predicted as unknown[];
+          const n = Math.max(vals.length, actual.length, predicted.length);
+          for (let i = 0; i < n; i++) rows.push({ index: i, actual: actual[i], predicted: predicted[i], residual: vals[i] });
+        } else if (isPlainObject(rec) && ((rec as any).kind === "Metrics" || (isPlainObject((rec as any).values) && !Array.isArray((rec as any).series) && !Array.isArray((rec as any).rows) && !Array.isArray((rec as any).mean) && !Array.isArray((rec as any).columns)))) {
+          const values = isPlainObject((rec as any).values) ? ((rec as any).values as Record<string, unknown>) : Object.fromEntries(Object.entries(rec).filter(([k]) => k !== "kind"));
+          for (const [name, value] of Object.entries(values)) rows.push({ name, value });
+        } else if (isPlainObject(rec) && (rec as any).kind === "Analysis") {
+          const per = Array.isArray((rec as any).perSeries) ? ((rec as any).perSeries as any[]) : [];
+          for (const item of per) {
+            if (!isPlainObject(item)) continue;
+            const base: Record<string, unknown> = { seriesKey: (item as any).seriesKey ?? null };
+            const stats = isPlainObject((item as any).stats) ? ((item as any).stats as Record<string, unknown>) : null;
+            if (stats) {
+              for (const [k, v] of Object.entries(stats)) rows.push({ ...base, field: k, value: (v && typeof v === "object") ? JSON.stringify(jsonSafe(v)) : v });
+            } else {
+              rows.push({ ...base, ...stripMeta(item as Record<string, unknown>) });
+            }
+          }
+          if (rows.length === 0) rows.push({ kind: "Analysis", groupBySeries: (rec as any).groupBySeries ?? null, seriesCount: per.length });
+        } else if (isPlainObject(rec) && (rec as any).kind === "Chart" && Array.isArray((rec as any).rows)) {
+          rows = ((rec as any).rows as Record<string, unknown>[]).map(stripMeta);
+        } else if (Array.isArray(data)) {
+          rows = (data as Record<string, unknown>[]).map((r) => (r && typeof r === "object" && !Array.isArray(r) ? stripMeta(r as Record<string, unknown>) : ({ value: r } as any)));
         } else if (rec && Array.isArray(rec.columns)) {
           rows = (tableRows(data) as Record<string, unknown>[]).map(stripMeta);
-        } else if (Array.isArray(data)) {
-          rows = (data as Record<string, unknown>[]).map((r) => (r && typeof r === "object" && !Array.isArray(r) ? stripMeta(r as Record<string, unknown>) : (r as any)));
         } else if (rec) {
-          rows = [stripMeta(rec)];
+          const entries = Object.entries(includeMetadata ? rec : stripMeta(rec));
+          const scalarOnly = entries.every(([, v]) => v === null || v === undefined || (typeof v !== "object"));
+          if (scalarOnly) {
+            rows = [Object.fromEntries(entries)];
+          } else {
+            rows = entries.map(([key, value]) => ({ key, value: (value && typeof value === "object") ? JSON.stringify(jsonSafe(value)) : value }));
+          }
+        } else {
+          rows = [{ value: data as unknown }];
         }
-        const headers = rows.length ? Array.from(rows.reduce((set, r) => { for (const k of Object.keys(r || {})) (set as Set<string>).add(k); return set; }, new Set<string>())) : [];
+        const headers = rows.length ? Array.from(rows.reduce((set, r) => { if (r && typeof r === "object" && !Array.isArray(r)) for (const k of Object.keys(r as object)) (set as Set<string>).add(k); return set; }, new Set<string>())) : [];
         const escape = (v: unknown) => {
+          if (v && typeof v === "object" && !(v instanceof Date)) {
+            const s = JSON.stringify(jsonSafe(v));
+            return (s.includes(delim) || s.includes('"') || s.includes("\n")) ? `"${s.replace(/"/g, '""')}"` : s;
+          }
           const s = v === null || v === undefined ? "" : String(v);
-          return (s.includes(delim) || s.includes('"') || s.includes('\n')) ? `"${s.replace(/"/g, '""')}"` : s;
+          return (s.includes(delim) || s.includes('"') || s.includes("\n")) ? `"${s.replace(/"/g, '""')}"` : s;
         };
         const lines = [headers.join(delim), ...rows.map((r) => headers.map((h) => escape((r as any)[h])).join(delim))];
         content = lines.join("\n");

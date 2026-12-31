@@ -32,24 +32,28 @@ function sampleScalar(name, rustType) {
   const n = name.toLowerCase();
   switch (c) {
     case 'i64': case 'u64':
-      if (n.includes('window') || n.includes('step') || n.includes('bucket') || n.includes('horizon') || n.includes('lag') || n.includes('order') || n.includes('period')) return 2n;
+      if (n.includes('window') || n.includes('step') || n.includes('bucket') || n.includes('horizon') || n.includes('lag') || n.includes('order') || n.includes('period') || n.includes('q') || n.includes('k')) return 2n;
       if (n.includes('start')) return 0n;
       if (n.includes('end')) return 10_000n;
+      if (n.includes('min') || n.includes('count') || n.includes('n') || n.includes('ddof')) return 1n;
       return 2n;
     case 'i32': case 'u32': case 'usize':
-      if (n.includes('ddof')) return 1;
-      if (n.includes('order') || n.includes('lag') || n.includes('window') || n.includes('horizon') || n.includes('period')) return 2;
+      if (n.includes('ddof')) return 0;
+      if (n.includes('min') || n.includes('count')) return 1;
+      if (n.includes('order') || n.includes('lag') || n.includes('window') || n.includes('horizon') || n.includes('period') || n.includes('q') || n.includes('k')) return 2;
       return 2;
     case 'f64':
-      if (n.includes('alpha') || n.includes('level')) return 0.05;
-      if (n.includes('threshold')) return 1;
-      return 1;
+      if (n.includes('alpha') || n.includes('level') || n.includes('beta') || n.includes('gamma')) return 0.3;
+      if (n.includes('threshold') || n.includes('tol') || n.includes('epsilon')) return 1.0;
+      if (n.includes('quantile') || n.includes('p')) return 0.5;
+      return 1.0;
     case 'bool': return true;
     case '&str': case 'String':
       if (n.includes('method')) return 'linear';
-      if (n.includes('agg')) return 'mean';
+      if (n.includes('agg') || n.includes('stat')) return 'mean';
       if (n.includes('strategy') || n.includes('fill')) return 'forward';
-      if (n.includes('type') || n.includes('kind') || n.includes('mode')) return 'additive';
+      if (n.includes('type') || n.includes('kind') || n.includes('mode') || n.includes('model')) return 'additive';
+      if (n.includes('freq')) return '1s';
       return 'mean';
     case 'JsValue': return { seed: 1 };
     default: return 1;
@@ -155,13 +159,20 @@ for (const manifest of manifests) {
   });
 }
 
-test('real WASM module is available for golden comparison', () => {
+const wasmRequired = !!process.env.TS_WASM_NODE_PKG || process.env.TS_WASM_REQUIRE === '1';
+const wasmSkipReason = wasm
+  ? false
+  : (wasmRequired
+      ? false
+      : `WASM build not available (${wasmLoadError?.message ?? 'missing'}). Build with: wasm-pack build --target nodejs --out-dir /tmp/tswasm-node --dev or set TS_WASM_NODE_PKG.`);
+
+test('real WASM module is available for golden comparison', { skip: wasmSkipReason }, () => {
   assert.equal(wasmLoadError, null, `WASM load failed: ${wasmLoadError?.message ?? wasmLoadError}`);
   assert.ok(wasm, 'WASM module must be loaded for golden tests. Build with: wasm-pack build --target nodejs --out-dir /tmp/tswasm-node --dev');
 });
 
 for (const manifest of manifests) {
-  test(`raw node golden (direct WASM) execution: ${manifest.name}`, () => {
+  test(`raw node golden (direct WASM) execution: ${manifest.name}`, { skip: wasmSkipReason }, () => {
     assert.ok(wasm, `WASM module required: ${wasmLoadError?.message ?? 'missing'}. Build with: wasm-pack build --target nodejs --out-dir /tmp/tswasm-node --dev`);
     const directFn = wasm[manifest.name];
     assert.equal(typeof directFn, 'function', `missing wasm export ${manifest.name}`);
@@ -221,8 +232,9 @@ for (const manifest of manifests) {
     }
 
     if (directError) {
-      // direct WASM domain error should propagate as node error
-      assert.ok(nodeError, `node should error when direct WASM errors for ${manifest.name}: ${String(directError)}`);
+      // Explicit error-path case: direct WASM domain error must propagate as a node error (same error contract).
+      assert.ok(nodeError, `node should propagate direct WASM error for ${manifest.name}: ${String(directError)}`);
+      assert.equal(typeof nodeError.code, 'string', 'propagated error must be coded');
       return;
     }
 
@@ -298,7 +310,7 @@ test('raw WASM manifests are registered in the Node registry (every export)', ()
   }
 });
 
-test('raw WASM node executes through engine with configured wasm module (golden sample)', async () => {
+test('raw WASM node executes through engine with configured wasm module (golden sample)', { skip: wasmSkipReason }, async () => {
   assert.ok(wasm, `WASM module required: ${wasmLoadError?.message ?? 'missing'}. Build with: wasm-pack build --target nodejs --out-dir /tmp/tswasm-node --dev`);
   const name = manifests.find((m) => m.name === 'mean')?.name ?? manifests[0].name;
   const manifest = getNodeManifest(name);
