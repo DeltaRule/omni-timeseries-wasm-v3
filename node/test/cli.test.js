@@ -819,9 +819,11 @@ test('output sink values are written to <out>/<nodeId>/value.json', async () => 
   const result = await spawnCli(['run', '--workflow', workflow, '--out', out, '--json']);
   assert.equal(result.status, 0, result.stderr);
   // Download node writes a download envelope (format/json, includes content).
-  const files = readdirSync(path.join(out, 'o0'));
-  assert.ok(files.length > 0, 'sink file was not written');
-  const file = path.join(out, 'o0', files[0]);
+  const files = readdirSync(path.join(out, 'o0')).sort();
+  // Must not double-write the same download as both a named sink file and a
+  // generic port output (e.g. download.json).
+  assert.deepEqual(files, ['out.json']);
+  const file = path.join(out, 'o0', 'out.json');
   const written = JSON.parse(readFileSync(file, 'utf8'));
   // Either legacy raw value or download envelope with the content.
   if (written && written.kind === 'Download') {

@@ -5882,7 +5882,13 @@ function downloadNode(context) {
   if (!['csv','tsv','json'].includes(format)) {
     throw nodeFailCode(context, ERROR_DOWNLOAD_FORMAT_INVALID, `unsupported download format "${format}"`, { format });
   }
-  const fileName = String(params.fileName || params.filename || 'download');
+  const explicitLegacyName = (typeof params.filename === 'string' && params.filename.trim() !== '') ? params.filename : null;
+  const canonicalName = (typeof params.fileName === 'string' && params.fileName.trim() !== '') ? params.fileName : null;
+  // Prefer canonical fileName when explicitly set to a non-default value; otherwise honor legacy filename.
+  const fileName = String(
+    (canonicalName && canonicalName !== 'download') ? canonicalName
+      : (explicitLegacyName || canonicalName || 'download')
+  );
   const includeMetadata = params.includeMetadata !== false;
   const data = context.inputs.data ?? context.inputs.series ?? context.inputs.table ?? context.inputs.json ?? context.inputs.input;
 

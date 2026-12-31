@@ -289,12 +289,47 @@ function validateFormat(flags) {
   return requested;
 }
 
+function isDownloadPayload(value) {
+  return !!(value && typeof value === 'object' && !Array.isArray(value) && value.kind === 'Download' && typeof value.content === 'string');
+}
+
+function writeDownloadPayload(outDir, sink, written) {
+  const v = sink.value;
+  const format = ['csv', 'tsv', 'json'].includes(String(v.format).toLowerCase()) ? String(v.format).toLowerCase() : 'json';
+  const baseName = typeof v.fileName === 'string' && v.fileName.trim() ? v.fileName.trim() : (typeof v.filename === 'string' && v.filename.trim() ? v.filename.trim() : 'download');
+  const ext = formatExtension(format);
+  const lower = baseName.toLowerCase();
+  const fileName = lower.endsWith(`.${ext}`) ? baseName : `${baseName}.${ext}`;
+  const file = outputPath(outDir, sink.nodeId, fileName);
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, v.content, 'utf8');
+  } catch (error) {
+    throw new WorkflowError(ERROR_CODES.OUTPUT_WRITE_ERROR, `cannot write ${file}: ${error.message}`, {
+      path: file,
+    });
+  }
+  written.push({ nodeId: sink.nodeId, port: 'download', format, file });
+}
+
 function writeOutputs(result, flags) {
   const outDir = path.resolve(flags.out ?? 'omni-out');
   const selector = flags.port;
   const requested = validateFormat(flags);
   const written = [];
+  const sinkDownloadNodeIds = new Set();
+  if (!selector) {
+    for (const sink of result.sinks) {
+      if (isDownloadPayload(sink.value)) sinkDownloadNodeIds.add(sink.nodeId);
+    }
+  }
   for (const item of selectPorts(result, selector)) {
+    // A Download node may emit via sink (CLI auto-write with fileName/format)
+    // and also expose the same payload as an output port. When the sink was
+    // written, skip the generic port file to avoid double-writing.
+    if (!selector && sinkDownloadNodeIds.has(item.nodeId) && isDownloadPayload(item.value)) {
+      continue;
+    }
     const formats =
       requested === 'all'
         ? ['csv', 'tsv', 'json']
@@ -322,24 +357,8 @@ function writeOutputs(result, flags) {
   }
   if (!selector) {
     for (const sink of result.sinks) {
-      const v = sink.value;
-      const isDownload = v && typeof v === 'object' && !Array.isArray(v) && v.kind === 'Download' && typeof v.content === 'string';
-      if (isDownload) {
-        const format = ['csv', 'tsv', 'json'].includes(String(v.format).toLowerCase()) ? String(v.format).toLowerCase() : 'json';
-        const baseName = typeof v.fileName === 'string' && v.fileName.trim() ? v.fileName.trim() : (typeof v.filename === 'string' && v.filename.trim() ? v.filename.trim() : 'download');
-        const ext = formatExtension(format);
-        const lower = baseName.toLowerCase();
-        const fileName = lower.endsWith(`.${ext}`) ? baseName : `${baseName}.${ext}`;
-        const file = outputPath(outDir, sink.nodeId, fileName);
-        try {
-          mkdirSync(path.dirname(file), { recursive: true });
-          writeFileSync(file, v.content, 'utf8');
-        } catch (error) {
-          throw new WorkflowError(ERROR_CODES.OUTPUT_WRITE_ERROR, `cannot write ${file}: ${error.message}`, {
-            path: file,
-          });
-        }
-        written.push({ nodeId: sink.nodeId, port: 'download', format, file });
+      if (isDownloadPayload(sink.value)) {
+        writeDownloadPayload(outDir, sink, written);
       } else {
         const file = outputPath(outDir, sink.nodeId, 'value.json');
         try {

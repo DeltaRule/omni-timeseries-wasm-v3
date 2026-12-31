@@ -935,6 +935,26 @@ function parseAssertions(value: unknown): { column: string; operator: string; va
   });
 }
 
+function percentEncodeSeriesKeyText(text: string): string {
+  let output = '';
+  for (const byte of new TextEncoder().encode(String(text))) {
+    const char = String.fromCharCode(byte);
+    if (/[A-Za-z0-9_.~-]/.test(char)) output += char;
+    else output += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+  return output;
+}
+
+function canonicalSeriesKeyOf(s: any): string {
+  const pairs = s?.metadata?.key;
+  if (!Array.isArray(pairs)) return '';
+  return pairs
+    .map((p: any) => Array.isArray(p)
+      ? `${percentEncodeSeriesKeyText(String(p[0]))}=${percentEncodeSeriesKeyText(String(p[1]))}`
+      : String(p))
+    .join('|');
+}
+
 function seriesKeyOfEntry(s: any): string | null {
   if (!s || typeof s !== "object") return null;
   const meta = s.metadata && typeof s.metadata === "object" ? (s.metadata as Record<string, unknown>) : undefined;
@@ -1261,8 +1281,8 @@ function curatedExecutor(
       };
 
       if (groupBySeries) {
-        entries.forEach((entry, idx) => {
-          const seriesKey = entry.name ?? `series-${idx}`;
+        entries.forEach((entry) => {
+          const seriesKey = canonicalSeriesKeyOf(entry);
           const { colsToAnalyze, getColumnValues } = resolveColumnsForSeries(entry);
           for (const col of colsToAnalyze) {
             pushStatsRows(seriesKey, col, getColumnValues(col));
@@ -1283,8 +1303,8 @@ function curatedExecutor(
         }
       }
 
-      entries.forEach((entry, idx) => {
-        const seriesKey = entry.name ?? `series-${idx}`;
+      entries.forEach((entry) => {
+        const seriesKey = canonicalSeriesKeyOf(entry);
         const meta = (entry as any).metadata as Record<string, unknown> | undefined;
         const colName = (typeof meta?.source_column === "string" && meta.source_column) ? meta.source_column : "value";
         if (perSeries) {
@@ -1848,7 +1868,13 @@ function curatedExecutor(
       if (!["csv", "tsv", "json"].includes(format)) {
         throw nodeError(NODE_ERROR.DOWNLOAD_FORMAT_INVALID, `Unsupported download format: ${format}`);
       }
-      const fileName = String(paramsRec.fileName ?? paramsRec.filename ?? "download");
+      const explicitLegacyName = (typeof paramsRec.filename === 'string' && paramsRec.filename.trim() !== '') ? paramsRec.filename : null;
+      const canonicalName = (typeof paramsRec.fileName === 'string' && paramsRec.fileName.trim() !== '') ? (paramsRec.fileName as string) : null;
+      // Prefer canonical fileName when explicitly set to a non-default value; otherwise honor legacy filename.
+      const fileName = String(
+        (canonicalName && canonicalName !== 'download') ? canonicalName
+          : (explicitLegacyName || canonicalName || 'download')
+      );
       const includeMetadata = paramsRec.includeMetadata !== false;
       // Build a downloadable payload representation (no automatic download here; graph/CLI layer handles it).
       let content: string;

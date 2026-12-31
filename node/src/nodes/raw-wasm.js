@@ -302,7 +302,19 @@ export function rawWasmManifests(source) {
         err.code = 'RAW_WASM_FFI_UNAVAILABLE';
         throw err;
       }
-      src = fs.readFileSync(DEFAULT_FFI_PATH, 'utf8');
+      try {
+        src = fs.readFileSync(DEFAULT_FFI_PATH, 'utf8');
+      } catch (readError) {
+        // Packaged installs may not ship src/ffi.rs; a missing default source is
+        // not a generation failure. Explicit source strings still surface errors.
+        if (readError && readError.code === 'ENOENT') {
+          const err = new Error(`raw WASM FFI source not found: ${DEFAULT_FFI_PATH}`);
+          err.code = 'RAW_WASM_FFI_UNAVAILABLE';
+          err.cause = readError;
+          throw err;
+        }
+        throw readError;
+      }
     }
     return parseFfiNodes(src).map(rawManifestFromFfi);
   } catch (error) {
