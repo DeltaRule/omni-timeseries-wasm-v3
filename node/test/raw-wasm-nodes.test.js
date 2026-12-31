@@ -329,6 +329,7 @@ for (const manifest of manifests) {
     assert.deepEqual(manifest.source, { kind: 'RawWasm', export: manifest.name });
     assert.equal(manifest.version, 1);
     assert.ok(manifest.work_budget && typeof manifest.work_budget === 'object');
+    assert.equal(typeof manifest.work_budget.kind, 'string');
     assert.ok(manifest.cancellation && typeof manifest.cancellation === 'object');
     assert.equal(typeof manifest.cancellation.kind, 'string');
     assert.ok(manifest.description.includes('Signature:'), 'description includes signature');

@@ -882,6 +882,50 @@ export function validateManifest(manifest) {
       throw failManifest(name, 'RawWasm source needs an export name');
     }
   }
+  if (manifest.source?.kind === 'RawWasm') {
+    if (manifest.category !== 'Advanced') {
+      throw failManifest(name, 'RawWasm node must be in Advanced category');
+    }
+    if (!manifest.raw || typeof manifest.raw !== 'object' || Array.isArray(manifest.raw)) {
+      throw failManifest(name, 'RawWasm node must include raw signature metadata');
+    }
+    if (!Array.isArray(manifest.raw.params)) {
+      throw failManifest(name, 'RawWasm raw.params must be an array');
+    }
+    const isArrayRustTypeLocal = (rustType) => {
+      const c = String(rustType ?? '').replace(/\s+/g, '');
+      return ['&[i64]', 'Vec<i64>', '&[f64]', 'Vec<f64>', '&[u32]', 'Vec<u32>', '&[bool]', 'Vec<bool>'].includes(c);
+    };
+    for (const rp of manifest.raw.params) {
+      if (!rp || typeof rp !== 'object' || Array.isArray(rp)) {
+        throw failManifest(name, 'RawWasm raw.params entries must be objects');
+      }
+      if (typeof rp.name !== 'string' || rp.name.trim() === '') {
+        throw failManifest(name, 'RawWasm raw param name must be a non-empty string');
+      }
+      if (typeof rp.rustType !== 'string' || rp.rustType.trim() === '') {
+        throw failManifest(name, `RawWasm raw param ${rp.name} rustType must be a non-empty string`);
+      }
+      if (typeof rp.optional !== 'boolean') {
+        throw failManifest(name, `RawWasm raw param ${rp.name} optional must be a boolean`);
+      }
+      if (isArrayRustTypeLocal(rp.rustType)) {
+        const selector = (manifest.params ?? []).find((p) => p && p.name === `${rp.name}Column`);
+        if (!selector) throw failManifest(name, `RawWasm array arg ${rp.name} missing ${rp.name}Column selector param`);
+        if (selector.type !== 'String') {
+          throw failManifest(name, `RawWasm array arg ${rp.name} selector param must be String`);
+        }
+        const input = (manifest.inputs ?? []).find((p) => p && p.name === rp.name);
+        if (!input) throw failManifest(name, `RawWasm array arg ${rp.name} missing input port`);
+      } else {
+        const param = (manifest.params ?? []).find((p) => p && p.name === rp.name);
+        if (!param) throw failManifest(name, `RawWasm scalar arg ${rp.name} missing node param`);
+      }
+    }
+    if (manifest.raw.returnType !== undefined && manifest.raw.returnType !== null && typeof manifest.raw.returnType !== 'string') {
+      throw failManifest(name, 'RawWasm raw.returnType must be a string, null, or undefined');
+    }
+  }
   return manifest;
 }
 
@@ -944,6 +988,14 @@ function registerRawWasmNodes() {
     throw error;
   }
   for (const manifest of raws) {
+    try {
+      validateManifest(manifest);
+    } catch (error) {
+      const message = error && error.message ? error.message : String(error);
+      throw new WorkflowError('RAW_NODE_GENERATION_FAILED', `failed to validate raw WASM node manifest ${manifest?.name ?? '?'}: ${message}`, {
+        name: manifest?.name,
+      });
+    }
     const version = manifest.version ?? 1;
     if (!manifests.has(manifest.name)) manifests.set(manifest.name, new Map());
     const versions = manifests.get(manifest.name);
