@@ -78,6 +78,13 @@ describe("analysis/output node executors", () => {
     ).rejects.toMatchObject({ code: "BACKTEST_MISMATCH" });
   });
 
+  it("Evaluate/Backtest rejects same-ref when identical series is wired to both inputs", async () => {
+    const same = { kind: "TimeSeriesSet", series: [{ name: "actual", timestamps_ms: [1,2,3], values: [1,2,3] }] };
+    await expect(
+      exec(node("evaluate.backtest", {}), { actual: same, predicted: same }, ctx("evaluate.backtest"))
+    ).rejects.toMatchObject({ code: "BACKTEST_MISMATCH" });
+  });
+
   it("Evaluate/Backtest rejects misspelled/missing column names on single-series inputs", async () => {
     const actual = { kind: "TimeSeriesSet", series: [{ name: "actual", timestamps_ms: [1,2,3,4], values: [1,2,3,4] }] };
     const pred = { kind: "TimeSeriesSet", series: [{ name: "predicted", timestamps_ms: [1,2,3,4], values: [1,2,2,5] }] };
@@ -141,6 +148,13 @@ describe("analysis/output node executors", () => {
 
     await expect(
       exec(node("output.chart", { yColumns: ["nope"] }), { data }, ctx("output.chart"))
+    ).rejects.toMatchObject({ code: "CHART_COLUMN_MISSING" });
+  });
+
+  it("Chart rejects lower/upper columns that are not present on a forecast payload", async () => {
+    const forecast = { kind: "Forecast", timestamps: [1,2,3], mean: [10,20,30] };
+    await expect(
+      exec(node("output.chart", { chartType: "area-band", yColumns: ["mean"], lowerColumn: "lower", upperColumn: "upper" }), { data: forecast }, ctx("output.chart"))
     ).rejects.toMatchObject({ code: "CHART_COLUMN_MISSING" });
   });
 

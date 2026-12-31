@@ -1369,10 +1369,20 @@ function curatedExecutor(
         if (col) {
           const m = entries.find((e) => e.name === col || ((e as any).metadata?.source_column === col));
           if (m) return { values: asNumberArray(m.values as unknown[]), ref: { series: m, column: (((m as any).metadata?.source_column) as string) || m.name || "value" } };
-          if (col === "value" && entries.length === 1) return { values: asNumberArray(entries[0].values as unknown[]), ref: { series: entries[0], column: "value" } };
-          if (entries.length === 1) {
-            const df = (entries[0] as any).date_features;
-            if (df && Object.prototype.hasOwnProperty.call(df, col)) return { values: asNumberArray((df[col] as unknown[]) ?? []), ref: { series: entries[0], column: col, kind: "date_feature" } };
+          if (col === "value") {
+            if (entries.length === 1) return { values: asNumberArray(entries[0].values as unknown[]), ref: { series: entries[0], column: "value" } };
+            const namedValue = entries.find((e) => e.name === "value" || ((e as any).metadata?.source_column === "value"));
+            if (namedValue) return { values: asNumberArray(namedValue.values as unknown[]), ref: { series: namedValue, column: "value" } };
+          }
+          // Date-feature columns: support when unambiguous (single series or unique match).
+          const dfMatches = entries.filter((e) => {
+            const df = (e as any).date_features;
+            return df && typeof df === "object" && !Array.isArray(df) && Object.prototype.hasOwnProperty.call(df, col);
+          });
+          if (dfMatches.length === 1) {
+            const e = dfMatches[0];
+            const df = (e as any).date_features as Record<string, unknown>;
+            return { values: asNumberArray((df[col] as unknown[]) ?? []), ref: { series: e, column: col, kind: "date_feature" } };
           }
           throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, `Column "${col}" not found`);
         }
@@ -1382,7 +1392,16 @@ function curatedExecutor(
         }
         return null;
       };
-      const sameRef = (a: any, b: any) => !!a && !!b && a.series === b.series && String(a.column) === String(b.column) && (a.kind ?? "series") === (b.kind ?? "series");
+      const sameRef = (a: any, b: any) => {
+        if (!a || !b) return false;
+        if (String(a.column) !== String(b.column)) return false;
+        if ((a.kind ?? "series") !== (b.kind ?? "series")) return false;
+        if (a.series === b.series) return true;
+        // seriesEntries() wraps series into new objects; detect same underlying source.
+        const as = a.series as any;
+        const bs = b.series as any;
+        return !!as && !!bs && as.timestamps_ms === bs.timestamps_ms && as.values === bs.values;
+      };
 
       if (predictedInput !== undefined && predictedInput !== null) {
         // Two-input case
@@ -1391,7 +1410,7 @@ function curatedExecutor(
         const a = resolveRef(actualEntries, actualCol, ["actual","y","target","truth"]) ?? (actualEntries[0] ? { values: asNumberArray(actualEntries[0].values as unknown[]), ref: { series: actualEntries[0], column: (((actualEntries[0] as any).metadata?.source_column) as string) || actualEntries[0].name || "value" } } : null);
         const p = resolveRef(predictedEntries, predictedCol, ["predicted","forecast","yhat","pred"]) ?? (predictedEntries[0] ? { values: asNumberArray(predictedEntries[0].values as unknown[]), ref: { series: predictedEntries[0], column: (((predictedEntries[0] as any).metadata?.source_column) as string) || predictedEntries[0].name || "value" } } : null);
         if (!a || !p) throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Backtest requires actual and predicted series");
-        // same-ref check only meaningful when comparing within same object identity (rare across two inputs) - skip
+        if (sameRef(a.ref, p.ref)) throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Actual and predicted columns must resolve to different series/columns");
         actualValues = a.values;
         predictedValues = p.values;
       } else {
@@ -1417,13 +1436,16 @@ function curatedExecutor(
             const actEntry = entries.find((e) => e !== pr.ref.series) ?? entries[0];
             actualValues = asNumberArray(actEntry.values as unknown[]);
           } else {
-            actualValues = actualCol ? pickColumnFromSeriesEntries(entries, actualCol) : asNumberArray(entries[0].values as unknown[]);
-            predictedValues = predictedCol ? pickColumnFromSeriesEntries(entries, predictedCol) : asNumberArray(entries[1].values as unknown[]);
             if (actualCol && predictedCol) {
-              // different names but could resolve to same series; pickColumnFromSeriesEntries doesn't expose ref, so compare by resolved name identity
               const ar = resolveRef(entries, actualCol, []);
               const pr = resolveRef(entries, predictedCol, []);
-              if (ar && pr && sameRef(ar.ref, pr.ref)) throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Actual and predicted columns must resolve to different series/columns");
+              if (!ar || !pr) throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Backtest requires actual and predicted columns that exist in the dataset");
+              if (sameRef(ar.ref, pr.ref)) throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Actual and predicted columns must resolve to different series/columns");
+              actualValues = ar.values;
+              predictedValues = pr.values;
+            } else {
+              actualValues = actualCol ? pickColumnFromSeriesEntries(entries, actualCol) : asNumberArray(entries[0].values as unknown[]);
+              predictedValues = predictedCol ? pickColumnFromSeriesEntries(entries, predictedCol) : asNumberArray(entries[1].values as unknown[]);
             }
           }
         } else if (entries.length === 1 && actualCol && predictedCol) {
@@ -1798,14 +1820,18 @@ function curatedExecutor(
         // Forecast-like
         const mean = rec.mean as unknown[];
         const ts = Array.isArray(rec.timestamps) ? (rec.timestamps as unknown[]) : mean.map((_,i)=>i);
-        available = ["time", "mean", "fitted", "actual", "lower", "upper"];
+        available = ["time", "mean"];
+        if (Array.isArray(rec.fitted)) available.push("fitted");
+        if (Array.isArray(rec.actual)) available.push("actual");
+        if (Array.isArray((rec as any).lower)) available.push("lower");
+        if (Array.isArray((rec as any).upper)) available.push("upper");
         rows = mean.map((v, i) => ({
           time: ts[i],
           mean: v,
-          fitted: Array.isArray(rec.fitted) ? rec.fitted[i] : null,
-          actual: Array.isArray(rec.actual) ? rec.actual[i] : null,
-          lower: Array.isArray((rec as any).lower) ? (rec as any).lower[i] : null,
-          upper: Array.isArray((rec as any).upper) ? (rec as any).upper[i] : null,
+          ...(Array.isArray(rec.fitted) ? { fitted: rec.fitted[i] } : {}),
+          ...(Array.isArray(rec.actual) ? { actual: rec.actual[i] } : {}),
+          ...(Array.isArray((rec as any).lower) ? { lower: (rec as any).lower[i] } : {}),
+          ...(Array.isArray((rec as any).upper) ? { upper: (rec as any).upper[i] } : {}),
         }));
       } else {
         // generic JSON

@@ -126,6 +126,16 @@ test('evaluate.backtest returns null sMAPE with warning when |actual|+|predicted
   assert.ok(metrics.warnings.some((w) => /sMAPE/i.test(String(w))));
 });
 
+test('evaluate.backtest rejects when same series/column is passed to both inputs', () => {
+  const exec = getExecutor('evaluate.backtest', 1);
+  const same = seriesSet([mkSeries('actual', [1, 2, 3], [1, 2, 3])]);
+  assert.throws(() => exec({
+    node: { id: 'b_same', kind: 'evaluate.backtest' },
+    inputs: { actual: same, predicted: same },
+    params: {},
+  }), (err) => err && err.code === 'BACKTEST_MISMATCH');
+});
+
 test('output.download CSV uses series_id column for TimeSeriesSet', () => {
   const exec = getExecutor('output.download', 1) ?? getExecutor('download', 1);
   assert.equal(typeof exec, 'function');
