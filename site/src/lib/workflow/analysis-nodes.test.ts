@@ -117,12 +117,28 @@ describe("analysis/output node executors", () => {
     const out: any = await exec(node("evaluate.backtest", { actualColumn: "actual", predictedColumn: "predicted", metrics: ["mape","smape"] }), { actual, predicted: pred }, ctx("evaluate.backtest"));
     expect(out.metrics.values.mape).toBeNull();
     expect(Array.isArray(out.metrics.warnings)).toBe(true);
-    expect(out.metrics.warnings.length).toBeGreaterThan(0);
+    expect(out.metrics.warnings.some((w: string) => /MAPE/i.test(String(w)) && /zero/i.test(String(w)))).toBe(true);
+    // sMAPE is defined here because |0|+|1| != 0
+    expect(typeof out.metrics.values.smape).toBe("number");
     // Residuals shape/content still produced.
     expect(out.residuals.kind).toBe("Residuals");
     expect(out.residuals.actual).toEqual([0, 2]);
     expect(out.residuals.predicted).toEqual([1, 2]);
     expect(out.residuals.values).toEqual([-1, 0]);
+  });
+
+  it("Evaluate/Backtest returns null sMAPE with warning when |actual|+|predicted| is zero", async () => {
+    const actual = { kind: "TimeSeriesSet", series: [{ name: "actual", timestamps_ms: [1,2], values: [0, 1] }] };
+    const pred = { kind: "TimeSeriesSet", series: [{ name: "predicted", timestamps_ms: [1,2], values: [0, 2] }] };
+    const out: any = await exec(node("evaluate.backtest", { actualColumn: "actual", predictedColumn: "predicted", metrics: ["mape","smape"] }), { actual, predicted: pred }, ctx("evaluate.backtest"));
+    expect(out.metrics.values.mape).toBeNull();
+    expect(out.metrics.values.smape).toBeNull();
+    expect(out.metrics.warnings.some((w: string) => /MAPE/i.test(String(w)))).toBe(true);
+    expect(out.metrics.warnings.some((w: string) => /sMAPE/i.test(String(w)))).toBe(true);
+    expect(out.residuals.kind).toBe("Residuals");
+    expect(out.residuals.actual).toEqual([0, 1]);
+    expect(out.residuals.predicted).toEqual([0, 2]);
+    expect(out.residuals.values).toEqual([0, -1]);
   });
 
   it("Decompose adds trend/seasonal/residual columns and validates period", async () => {

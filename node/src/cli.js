@@ -182,6 +182,18 @@ function readSettings(file) {
   return value;
 }
 
+const PRESERVED_NODE_CODES = new Set([
+  'STATS_UNSUPPORTED',
+  'BACKTEST_MISMATCH',
+  'DECOMPOSE_INVALID_PERIOD',
+  'ANOMALY_THRESHOLD_INVALID',
+  'CHART_COLUMN_MISSING',
+  'DOWNLOAD_FORMAT_INVALID',
+  'ASSERTION_FAILED',
+  'RAW_NODE_GENERATION_FAILED',
+  'WASM_EXPORT_NOT_FOUND',
+]);
+
 function cliCodeFor(code) {
   if (code === 'WORKER_FAILED' || code === 'WORKER_CRASHED' || code === 'WORKER_CANCELLED') return ERROR_CODES.WORKER_FAILED;
   if (code === 'NODE_FAILED' || code === 'NODE_EXECUTION_FAILED') return ERROR_CODES.NODE_EXECUTION_FAILED;
@@ -196,6 +208,8 @@ function cliCodeFor(code) {
   ) {
     return code;
   }
+  // Preserve ticket-specified node error codes so CLI surfaces exact failures.
+  if (PRESERVED_NODE_CODES.has(code)) return code;
   return ERROR_CODES.WORKFLOW_INVALID;
 }
 

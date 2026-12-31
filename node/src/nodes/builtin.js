@@ -5825,13 +5825,40 @@ function chartNode(context) {
     rows = Array.from({length:len}, (_,i)=>{ const r={}; for(const c of cols){ r[c.name]=c.values?.[i]; } return r; });
   } else if (rec && (rec.kind === 'Metrics' || (rec.values && typeof rec.values === 'object' && !Array.isArray(rec.values)))) {
     // Metrics-like payload
-    const values = (rec.values && typeof rec.values === 'object' && !Array.isArray(rec.values)) ? rec.values : rec;
-    // Rows are normalized to {name,value}; expose that schema for validation.
-    available = ['name', 'value'];
-    rows = Object.entries(values).map(([k, v]) => ({ name: k, value: v }));
-    if (yColumns.length === 0) {
-      const spec = { kind: 'Chart', chartType, xColumn: 'name', yColumns: ['value'], lowerColumn, upperColumn, yScale, legend, rows, data: input, sourceKind: rec.kind ?? 'Metrics' };
-      return { chart: spec };
+    const valuesObj = (rec.values && typeof rec.values === 'object' && !Array.isArray(rec.values)) ? rec.values : null;
+    if (valuesObj) {
+      // Rows are normalized to {name,value}; expose that schema for validation.
+      available = ['name', 'value'];
+      rows = Object.entries(valuesObj).map(([k, v]) => ({ name: k, value: v }));
+      if (yColumns.length === 0) {
+        const spec = { kind: 'Chart', chartType, xColumn: 'name', yColumns: ['value'], lowerColumn, upperColumn, yScale, legend, rows, data: input, sourceKind: rec.kind ?? 'Metrics' };
+        return { chart: spec };
+      }
+    } else if (Array.isArray(rec.series)) {
+      // Predict-style Metrics (per-series rows, no values map)
+      rows = rec.series.map((m) => {
+        if (!m || typeof m !== 'object' || Array.isArray(m)) return { value: m };
+        const r = {};
+        for (const [k, v] of Object.entries(m)) r[k] = (v && typeof v === 'object' && !Array.isArray(v)) ? JSON.stringify(v) : v;
+        return r;
+      });
+      available = rows.length ? Object.keys(rows[0]) : [];
+      if (yColumns.length === 0) {
+        const preferred = ['mae','rmse','mape','smape','bias','r2'].filter((k) => available.includes(k));
+        const y = preferred.length ? [preferred[0]] : available.filter((k) => k !== 'key' && k !== 'name').slice(0, 1);
+        const x = available.includes('key') ? 'key' : (available.includes('name') ? 'name' : (xColumn || 'name'));
+        const spec = { kind: 'Chart', chartType: chartType || 'bar', xColumn: x, yColumns: y.length ? y : ['value'], lowerColumn, upperColumn, yScale, legend, rows, data: input, sourceKind: rec.kind ?? 'Metrics' };
+        return { chart: spec };
+      }
+    } else {
+      // Fallback: scalar fields only
+      const scalarEntries = Object.entries(rec).filter(([k, v]) => k !== 'kind' && k !== 'series' && k !== 'warnings' && (v === null || v === undefined || typeof v !== 'object'));
+      available = ['name', 'value'];
+      rows = scalarEntries.map(([k, v]) => ({ name: k, value: v }));
+      if (yColumns.length === 0) {
+        const spec = { kind: 'Chart', chartType, xColumn: 'name', yColumns: ['value'], lowerColumn, upperColumn, yScale, legend, rows, data: input, sourceKind: rec.kind ?? 'Metrics' };
+        return { chart: spec };
+      }
     }
   } else if (rec && Array.isArray(rec.mean)) {
     // Forecast-like flat payload
@@ -5918,16 +5945,25 @@ function downloadNode(context) {
 
   let content;
   let mime;
-  const jsonSafe = (value) => JSON.parse(JSON.stringify(value, (_k, v) => {
-    if (typeof v === 'bigint') {
-      const n = Number(v);
-      return Number.isSafeInteger(n) ? n : v.toString();
-    }
-    if (v instanceof BigInt64Array) return Array.from(v, (x) => { const n = Number(x); return Number.isSafeInteger(n) ? n : x.toString(); });
-    if (v instanceof Float64Array || v instanceof Uint32Array || v instanceof Int32Array) return Array.from(v);
-    if (typeof v === 'number' && !Number.isFinite(v)) return null;
-    return v;
-  }));
+  const jsonSafe = (value) => {
+    const ancestors = [];
+    return JSON.parse(JSON.stringify(value, function (_k, v) {
+      if (typeof v === 'bigint') {
+        const n = Number(v);
+        return Number.isSafeInteger(n) ? n : v.toString();
+      }
+      if (v && typeof v === 'object') {
+        if (v instanceof BigInt64Array) return Array.from(v, (x) => { const n = Number(x); return Number.isSafeInteger(n) ? n : x.toString(); });
+        if (v instanceof Float64Array || v instanceof Uint32Array || v instanceof Int32Array || v instanceof Uint8Array) return Array.from(v);
+        // Cycle-safe: detect true circular references without breaking shared refs.
+        while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) ancestors.pop();
+        if (ancestors.includes(v)) return '[Circular]';
+        ancestors.push(v);
+      }
+      if (typeof v === 'number' && !Number.isFinite(v)) return null;
+      return v;
+    }));
+  };
   const stripMetadataDeep = (value) => {
     if (Array.isArray(value)) return value.map(stripMetadataDeep);
     if (!value || typeof value !== 'object') return value;
@@ -6087,7 +6123,7 @@ function downloadNode(context) {
       const str = v === null || v === undefined ? '' : String(v);
       return (str.includes(delim) || str.includes('"') || str.includes('\n')) ? `"${str.replace(/"/g,'""')}"` : str;
     };
-    content = [headers.join(delim), ...rows.map((r)=>headers.map((h)=>escape((r || {})[h])).join(delim))].join('\\n');
+    content = [headers.join(delim), ...rows.map((r)=>headers.map((h)=>escape((r || {})[h])).join(delim))].join('\n');
     mime = format === 'tsv' ? 'text/tab-separated-values' : 'text/csv';
   }
 

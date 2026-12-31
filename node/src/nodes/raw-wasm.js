@@ -363,6 +363,7 @@ function toF64Array(values, name) {
   return Float64Array.from((Array.from(values ?? [])).map((v, i) => {
     if (v === null || v === undefined) return Number.NaN;
     const n = typeof v === 'bigint' ? Number(v) : Number(v);
+    if (Number.isNaN(n)) return Number.NaN;
     if (!Number.isFinite(n)) throw new Error(`raw WASM argument "${name}"[${i}] must be a finite number`);
     return n;
   }));
@@ -373,7 +374,9 @@ function toU32Array(values, name) {
       throw new Error(`raw WASM argument "${name}"[${i}] is missing; unsigned integer arrays do not support null/undefined`);
     }
     const n = Number(v);
-    if (!Number.isFinite(n) || n < 0) throw new Error(`raw WASM argument "${name}"[${i}] must be an unsigned integer`);
+    if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > 0xffffffff) {
+      throw new Error(`raw WASM argument "${name}"[${i}] must be an unsigned 32-bit integer`);
+    }
     return n;
   }));
 }
@@ -580,7 +583,7 @@ function selectArrayColumn(payload, columnName, compact, explicit = false) {
 export function rawArgument(rustType, value, name, optional, columnSelector, explicitSelector = false) {
   if (value === undefined || value === null) {
     if (optional) return undefined;
-    throw new RawWasmNodeError('INPUT_NOT_FOUND', `raw WASM argument "${name}" is required`);
+    throw new RawWasmNodeError('NODE_FAILED', `raw WASM argument "${name}" is required`);
   }
   const c = compactType(rustType);
   const selector = columnSelector ?? (name === 'timestamps_ms' ? 'time' : (name === 'values' ? 'value' : name));
@@ -717,16 +720,19 @@ export function executeRawWasmNode(manifest, node, inputs, wasmModule) {
     } catch (e) {
       if (e instanceof RawWasmNodeError) throw e;
       const msg = e && e.message ? e.message : String(e);
-      throw new RawWasmNodeError('NODE_FAILED', `raw WASM ${manifest.name} argument ${spec.name}: ${msg}`);
+      const code = (e && typeof e.code === 'string' && e.code) ? e.code : 'NODE_FAILED';
+      throw new RawWasmNodeError(code, `raw WASM ${manifest.name} argument ${spec.name}: ${msg}`);
     }
   });
   let result;
   try {
     result = fn.apply(wasmModule, args);
   } catch (e) {
-    // error propagation
+    // Preserve structured/original error codes when available.
+    if (e instanceof RawWasmNodeError) throw e;
     const msg = e && e.message ? e.message : String(e);
-    throw new RawWasmNodeError('NODE_FAILED', `raw WASM ${manifest.name} failed: ${msg}`);
+    const code = (e && typeof e.code === 'string' && e.code) ? e.code : 'NODE_FAILED';
+    throw new RawWasmNodeError(code, `raw WASM ${manifest.name} failed: ${msg}`);
   }
   const outputType = manifest.outputs?.[0]?.type ?? 'JSON';
   return rawOutput(outputType, raw.returnType, result);

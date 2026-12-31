@@ -782,24 +782,33 @@ export function rawArgument(
   }
 }
 
-function jsonSafe(value: unknown): unknown {
+function jsonSafe(value: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
   if (typeof value === "bigint") {
     const n = Number(value);
     return Number.isSafeInteger(n) ? n : value.toString();
   }
-  if (value instanceof BigInt64Array) return Array.from(value, (v) => jsonSafe(v));
-  if (value instanceof Float64Array) return Array.from(value, (v) => jsonSafe(v));
+  if (value instanceof BigInt64Array) {
+    return Array.from(value, (v) => {
+      const n = Number(v);
+      return Number.isSafeInteger(n) ? n : v.toString();
+    });
+  }
+  if (value instanceof Float64Array) return Array.from(value, (v) => (Number.isFinite(v) ? v : null));
   if (value instanceof Uint32Array) return Array.from(value);
   if (value instanceof Int32Array) return Array.from(value);
   if (value instanceof Uint8Array) return Array.from(value);
-  if (Array.isArray(value)) return value.map(jsonSafe);
-  if (value && typeof value === "object") {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value as object)) return "[Circular]";
+  seen.add(value as object);
+  try {
+    if (Array.isArray(value)) return value.map((entry) => jsonSafe(entry, seen));
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = jsonSafe(v);
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = jsonSafe(v, seen);
     return out;
+  } finally {
+    seen.delete(value as object);
   }
-  if (typeof value === "number" && !Number.isFinite(value)) return null;
-  return value;
 }
 
 /** Wrap a raw WASM return value into the declared output port payload. */
@@ -1935,11 +1944,29 @@ function curatedExecutor(
         const n = Math.max(rvals.length, avals.length, pvals.length);
         rows = Array.from({ length: n }, (_, i) => ({ index: i, residual: rvals[i], actual: avals[i], predicted: pvals[i] }));
       } else if (rec && (rec.kind === "Metrics" || (rec.values && typeof rec.values === "object" && !Array.isArray(rec.values)))) {
-        const values = (rec.values && typeof rec.values === "object" && !Array.isArray(rec.values)) ? (rec.values as Record<string, unknown>) : rec;
-        // Rows are normalized to {name,value}; expose that schema for validation.
-        available = ["name", "value"];
-        rows = Object.entries(values as Record<string, unknown>).map(([k, v]) => ({ name: k, value: v }));
-        // metrics source; xColumn/yColumns resolved by common path below
+        const valuesObj = (rec.values && typeof rec.values === "object" && !Array.isArray(rec.values)) ? (rec.values as Record<string, unknown>) : null;
+        if (valuesObj) {
+          // Rows are normalized to {name,value}; expose that schema for validation.
+          available = ["name", "value"];
+          rows = Object.entries(valuesObj).map(([k, v]) => ({ name: k, value: v }));
+          // metrics source; xColumn/yColumns resolved by common path below
+        } else if (Array.isArray((rec as any).series)) {
+          // Predict-style Metrics (per-series rows, no values map)
+          rows = ((rec as any).series as any[]).map((m: any) => {
+            if (!m || typeof m !== "object" || Array.isArray(m)) return { value: m } as Record<string, unknown>;
+            const r: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(m as Record<string, unknown>)) {
+              r[k] = (v && typeof v === "object" && !Array.isArray(v)) ? JSON.stringify(jsonSafe(v)) : v;
+            }
+            return r;
+          });
+          available = rows.length ? Object.keys(rows[0] as object) : [];
+        } else {
+          // Fallback: scalar fields only
+          const scalarEntries = Object.entries(rec as Record<string, unknown>).filter(([k, v]) => k !== "kind" && k !== "series" && k !== "warnings" && (v === null || v === undefined || typeof v !== "object"));
+          available = ["name", "value"];
+          rows = scalarEntries.map(([k, v]) => ({ name: k, value: v }));
+        }
 
       } else if (rec && Array.isArray(rec.mean)) {
         // Forecast-like
@@ -1986,6 +2013,9 @@ function curatedExecutor(
         } else if ((resolvedXColumn === "time" || resolvedXColumn === "timestamp") && available.includes("name") && available.includes("value")) {
           // Metrics rows are normalized to {name,value}; default x is not present.
           resolvedXColumn = "name";
+        } else if ((resolvedXColumn === "time" || resolvedXColumn === "timestamp") && available.includes("key")) {
+          // Predict-style metrics rows keyed by series key.
+          resolvedXColumn = "key";
         } else {
           throw nodeError(NODE_ERROR.CHART_COLUMN_MISSING, `Chart x column not found: ${xColumn}`);
         }

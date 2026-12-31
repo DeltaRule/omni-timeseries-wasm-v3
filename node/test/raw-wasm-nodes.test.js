@@ -13,7 +13,7 @@ import {
   rawOutput,
   rawArgument,
 } from '../src/nodes/raw-wasm.js';
-import { getNodeManifest, getRegistry, listNodes, setRawWasmModule } from '../src/registry.js';
+import { getNodeManifest, getRegistry, listNodes, setRawWasmModule, getExecutor } from '../src/registry.js';
 import { createEngine } from '../src/engine/engine.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -568,12 +568,12 @@ for (const manifest of manifests) {
 
     setRawWasmModule(wasm);
     try {
-      const engine = createEngine({ backend: 'inline' });
-      assert.ok(engine);
+      const executor = getExecutor(manifest.name, 1);
+      assert.equal(typeof executor, 'function', `registry executor missing for ${manifest.name}`);
       let nodeResult;
       let nodeError;
       try {
-        nodeResult = executeRawWasmNode(regManifest, node, inputs, wasm);
+        nodeResult = executor({ node, inputs, params: node.params || {}, context: {} });
       } catch (e) {
         nodeError = e;
       }
