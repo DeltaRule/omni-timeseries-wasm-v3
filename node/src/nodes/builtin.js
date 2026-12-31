@@ -5302,6 +5302,9 @@ function evaluateBacktestNode(context) {
   const predictedInput = context.inputs.predicted ?? null;
   const actualColumn = params.actualColumn || null;
   const predictedColumn = params.predictedColumn || null;
+  if (actualColumn && predictedColumn && String(actualColumn) === String(predictedColumn)) {
+    throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, 'Actual and predicted columns must be different', { actualColumn, predictedColumn });
+  }
   const metricsSel = Array.isArray(params.metrics) ? params.metrics.map((m) => String(m).toLowerCase()) : ['mae','rmse','mape','smape','bias','r2'];
   const evaluation = String(params.evaluation ?? 'in_sample');
 
@@ -5309,64 +5312,109 @@ function evaluateBacktestNode(context) {
     const list = (set?.series || []);
     if (column) {
       const m = list.find((s) => seriesKeyOf(s) === column || (s?.metadata?.source_column === column));
-      if (m) return (m.values || []).map(sampleNumber).map((v) => (v === null ? NaN : v));
+      if (m) {
+        return {
+          values: (m.values || []).map(sampleNumber).map((v) => (v === null ? NaN : v)),
+          ref: { kind: 'series', series: m, column: (m?.metadata?.source_column || seriesKeyOf(m) || 'value') },
+        };
+      }
       // allow selecting by "value" when single series
-      if (column === 'value' && list.length === 1) return (list[0].values || []).map(sampleNumber).map((v) => (v === null ? NaN : v));
+      if (column === 'value' && list.length === 1) {
+        return {
+          values: (list[0].values || []).map(sampleNumber).map((v) => (v === null ? NaN : v)),
+          ref: { kind: 'series', series: list[0], column: 'value' },
+        };
+      }
+      // allow selecting a date_feature column on a single series
+      if (list.length === 1) {
+        const s = list[0];
+        const df = s?.date_features && typeof s.date_features === 'object' ? s.date_features : null;
+        if (df && Object.prototype.hasOwnProperty.call(df, column)) {
+          return {
+            values: (df[column] || []).map(sampleNumber).map((v) => (v === null ? NaN : v)),
+            ref: { kind: 'date_feature', series: s, column },
+          };
+        }
+      }
       throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, `Column "${column}" not found`, { column });
     }
     for (const name of fallbackNames) {
       const m = list.find((s) => seriesKeyOf(s) === name);
-      if (m) return (m.values || []).map(sampleNumber).map((v) => (v === null ? NaN : v));
+      if (m) {
+        return {
+          values: (m.values || []).map(sampleNumber).map((v) => (v === null ? NaN : v)),
+          ref: { kind: 'series', series: m, column: (m?.metadata?.source_column || seriesKeyOf(m) || 'value') },
+        };
+      }
     }
     return null;
   };
 
-  let actualValues;
-  let predictedValues;
+  const sameRef = (a, b) => {
+    if (!a || !b) return false;
+    if (a.kind !== b.kind) return false;
+    if (a.series !== b.series) return false;
+    return String(a.column) === String(b.column);
+  };
+
+  let actualResolved = null;
+  let predictedResolved = null;
 
   if (predictedInput !== null && predictedInput !== undefined) {
     const actualSet = ensureSeriesSet(actualInput, context);
     const predictedSet = ensureSeriesSet(predictedInput, context);
-    actualValues = resolveSeriesValues(actualSet, actualColumn, ['actual','y','target','truth']);
-    predictedValues = resolveSeriesValues(predictedSet, predictedColumn, ['predicted','forecast','yhat','pred']);
-    if (!actualValues) actualValues = ((actualSet.series?.[0]?.values) || []).map(sampleNumber).map((v)=>v===null?NaN:v);
-    if (!predictedValues) predictedValues = ((predictedSet.series?.[0]?.values) || []).map(sampleNumber).map((v)=>v===null?NaN:v);
+    actualResolved = resolveSeriesValues(actualSet, actualColumn, ['actual','y','target','truth']);
+    predictedResolved = resolveSeriesValues(predictedSet, predictedColumn, ['predicted','forecast','yhat','pred']);
+    if (!actualResolved) {
+      const s = actualSet.series?.[0];
+      actualResolved = s ? { values: (s.values || []).map(sampleNumber).map((v)=>v===null?NaN:v), ref: { kind:'series', series:s, column:(s?.metadata?.source_column||'value') } } : null;
+    }
+    if (!predictedResolved) {
+      const s = predictedSet.series?.[0];
+      predictedResolved = s ? { values: (s.values || []).map(sampleNumber).map((v)=>v===null?NaN:v), ref: { kind:'series', series:s, column:(s?.metadata?.source_column||'value') } } : null;
+    }
   } else {
     const set = ensureSeriesSet(actualInput, context);
     const list = set.series || [];
     const a = resolveSeriesValues(set, actualColumn, ['actual','y','target','truth']);
     const p = resolveSeriesValues(set, predictedColumn, ['predicted','forecast','yhat','pred']);
     if (a && p) {
-      actualValues = a; predictedValues = p;
+      actualResolved = a; predictedResolved = p;
     } else if (list.length === 2) {
-      const s0 = (list[0].values || []).map(sampleNumber).map((v)=>v===null?NaN:v);
-      const s1 = (list[1].values || []).map(sampleNumber).map((v)=>v===null?NaN:v);
+      const s0 = list[0];
+      const s1 = list[1];
+      const s0Resolved = { values: (s0.values || []).map(sampleNumber).map((v)=>v===null?NaN:v), ref: { kind:'series', series:s0, column:(s0?.metadata?.source_column||seriesKeyOf(s0)||'value') } };
+      const s1Resolved = { values: (s1.values || []).map(sampleNumber).map((v)=>v===null?NaN:v), ref: { kind:'series', series:s1, column:(s1?.metadata?.source_column||seriesKeyOf(s1)||'value') } };
       if (actualColumn && !predictedColumn) {
-        actualValues = resolveSeriesValues(set, actualColumn, []);
-        // pick the series that is NOT the actual column
-        const actualKey = seriesKeyOf(list.find((s) => seriesKeyOf(s) === actualColumn || (s?.metadata?.source_column === actualColumn)) || list[0]);
-        const predSeries = list.find((s) => seriesKeyOf(s) !== actualKey) || list[1];
-        predictedValues = (predSeries.values || []).map(sampleNumber).map((v)=>v===null?NaN:v);
+        actualResolved = resolveSeriesValues(set, actualColumn, []);
+        const actualSeries = actualResolved?.ref?.series;
+        const predSeries = list.find((s) => s !== actualSeries) || s1;
+        predictedResolved = { values: (predSeries.values || []).map(sampleNumber).map((v)=>v===null?NaN:v), ref: { kind:'series', series:predSeries, column:(predSeries?.metadata?.source_column||seriesKeyOf(predSeries)||'value') } };
       } else if (!actualColumn && predictedColumn) {
-        predictedValues = resolveSeriesValues(set, predictedColumn, []);
-        const predKey = seriesKeyOf(list.find((s) => seriesKeyOf(s) === predictedColumn || (s?.metadata?.source_column === predictedColumn)) || list[1]);
-        const actSeries = list.find((s) => seriesKeyOf(s) !== predKey) || list[0];
-        actualValues = (actSeries.values || []).map(sampleNumber).map((v)=>v===null?NaN:v);
+        predictedResolved = resolveSeriesValues(set, predictedColumn, []);
+        const predSeries = predictedResolved?.ref?.series;
+        const actSeries = list.find((s) => s !== predSeries) || s0;
+        actualResolved = { values: (actSeries.values || []).map(sampleNumber).map((v)=>v===null?NaN:v), ref: { kind:'series', series:actSeries, column:(actSeries?.metadata?.source_column||seriesKeyOf(actSeries)||'value') } };
       } else {
-        actualValues = actualColumn ? resolveSeriesValues(set, actualColumn, []) : s0;
-        predictedValues = predictedColumn ? resolveSeriesValues(set, predictedColumn, []) : s1;
+        actualResolved = actualColumn ? resolveSeriesValues(set, actualColumn, []) : s0Resolved;
+        predictedResolved = predictedColumn ? resolveSeriesValues(set, predictedColumn, []) : s1Resolved;
       }
     } else if (list.length === 1 && actualColumn && predictedColumn) {
-      actualValues = resolveSeriesValues(set, actualColumn, []);
-      predictedValues = resolveSeriesValues(set, predictedColumn, []);
+      actualResolved = resolveSeriesValues(set, actualColumn, []);
+      predictedResolved = resolveSeriesValues(set, predictedColumn, []);
     } else {
       throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, 'Backtest requires predicted input or a dataset containing both actual and predicted columns/series', {});
     }
   }
 
-  if (!actualValues || !predictedValues) {
+  if (!actualResolved || !predictedResolved) {
     throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, 'Backtest requires actual and predicted series', {});
   }
+  if (sameRef(actualResolved.ref, predictedResolved.ref)) {
+    throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, 'Actual and predicted columns must resolve to different series/columns', { actualColumn, predictedColumn });
+  }
+  const actualValues = actualResolved.values;
+  const predictedValues = predictedResolved.values;
   if (actualValues.length !== predictedValues.length) {
     throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, `Actual/predicted length mismatch (${actualValues.length} vs ${predictedValues.length})`, { actual: actualValues.length, predicted: predictedValues.length });
   }
@@ -5520,11 +5568,12 @@ function decomposeNode(context) {
       seasonal[i] = seasonAvg[i % period];
       const t = trend[i];
       const se = seasonal[i];
-      if (t === null || se === null) { residual[i] = null; continue; }
+      const v = vals[i];
+      if (t === null || se === null || v === null || !Number.isFinite(v)) { residual[i] = null; continue; }
       if (method === 'multiplicative') {
-        residual[i] = (t*se !== 0) ? vals[i]/(t*se) : null;
+        residual[i] = (t * se !== 0) ? v / (t * se) : null;
       } else {
-        residual[i] = vals[i] - t - se;
+        residual[i] = v - t - se;
       }
     }
     if (!s.date_features) s.date_features = {};
@@ -5765,11 +5814,29 @@ function downloadNode(context) {
     let rows = [];
     if (data && Array.isArray(data.rows)) rows = data.rows;
     else if (data && Array.isArray(data.series)) {
-      // flatten series
-      for (const s of data.series) {
+      // flatten series, preserving date_features columns
+      const seriesList = data.series || [];
+      const dateFeatureKeys = [];
+      const seen = new Set();
+      for (const s of seriesList) {
+        const df = s?.date_features && typeof s.date_features === 'object' ? s.date_features : null;
+        if (!df) continue;
+        for (const k of Object.keys(df)) {
+          if (!seen.has(k)) { seen.add(k); dateFeatureKeys.push(k); }
+        }
+      }
+      for (const s of seriesList) {
         const ts = s.timestamps_ms || [];
         const vals = s.values || [];
-        for (let i = 0; i < Math.max(ts.length, vals.length); i++) rows.push({ timestamp: ts[i], series: seriesKeyOf(s), value: vals[i] });
+        const df = s?.date_features && typeof s.date_features === 'object' ? s.date_features : null;
+        const n = Math.max(ts.length, vals.length, ...dateFeatureKeys.map((k) => Array.isArray(df?.[k]) ? df[k].length : 0));
+        for (let i = 0; i < n; i++) {
+          const row = { timestamp: ts[i], series: seriesKeyOf(s), value: vals[i] };
+          for (const k of dateFeatureKeys) {
+            row[k] = Array.isArray(df?.[k]) ? df[k][i] : undefined;
+          }
+          rows.push(row);
+        }
       }
     } else if (data && Array.isArray(data.columns)) {
       const cols = data.columns;
@@ -5777,7 +5844,7 @@ function downloadNode(context) {
       for (let i=0;i<len;i++){ const row={}; for(const c of cols){ row[c.name]=c.values?.[i]; } rows.push(row); }
     } else if (Array.isArray(data)) rows = data;
     else if (data && typeof data === 'object') rows = [data];
-    const headers = rows.length ? Object.keys(rows[0]) : [];
+    const headers = rows.length ? Array.from(rows.reduce((set, r) => { for (const k of Object.keys(r || {})) set.add(k); return set; }, new Set())) : [];
     const escape = (v) => {
       const str = v === null || v === undefined ? '' : String(v);
       return (str.includes(delim) || str.includes('"') || str.includes('\n')) ? `"${str.replace(/"/g,'""')}"` : str;
@@ -5887,7 +5954,15 @@ const EXECUTORS = {
   'convert.table_to_json': tableToJson,
   'output.table': (context) => sink(context, 'table'),
   'output.dataset': (context) => sink(context, 'dataset'),
-  'output.download': (context) => sink(context, 'json'),
+  'output.download': (context) => {
+    // Backward compat: legacy terminal sink form.
+    if (context.inputs.data === undefined && context.inputs.series === undefined && context.inputs.table === undefined && context.inputs.input === undefined) {
+      const port = context.inputs.json !== undefined ? 'json' : (Object.keys(context.inputs || {})[0] ?? 'json');
+      return sink(context, port);
+    }
+    // Full download behavior but legacy manifest declares no output ports.
+    throw new Error('DEBUG inputs=' + JSON.stringify(Object.keys(context.inputs||{})) + ' params=' + JSON.stringify(context.params));
+  },
   'meta.constant': constant,
   'meta.series_key': seriesKey,
 

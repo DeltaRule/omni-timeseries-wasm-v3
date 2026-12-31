@@ -536,7 +536,7 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
     const col = exact ?? caseMatch ?? (isTimeCol || rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>" ? (timeCol ?? cols[0]) : (valueCol ?? firstNonTime ?? cols[0]));
     if (col && Array.isArray(col.values)) {
       // Coerce to the expected typed form
-      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(col.values.map((v) => BigInt(Math.trunc(numberValue(v)))));
+      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(col.values.map((v) => (typeof v === 'bigint' ? v : (typeof v === 'number' && Number.isInteger(v) ? BigInt(v) : (typeof v === 'string' && /^-?\d+$/.test(v.trim()) ? BigInt(v.trim()) : BigInt(Math.trunc(numberValue(v))))))));
       if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64>") return Float64Array.from(col.values.map((v) => numberValue(v)));
       if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32>") return Uint32Array.from(col.values.map((v) => Math.trunc(numberValue(v))));
       if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool>") return col.values.map((v) => Boolean(v));
@@ -547,7 +547,7 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
     const rows = rec.rows as Record<string, unknown>[];
     const vals = rows.map((r) => r?.[column]);
     if (vals.some((v) => v !== undefined)) {
-      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(vals.map((v) => BigInt(Math.trunc(numberValue(v)))));
+      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(vals.map((v) => (typeof v === 'bigint' ? v : (typeof v === 'number' && Number.isInteger(v) ? BigInt(v) : (typeof v === 'string' && /^-?\d+$/.test(v.trim()) ? BigInt(v.trim()) : BigInt(Math.trunc(numberValue(v))))))));
       if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64>") return Float64Array.from(vals.map((v) => numberValue(v)));
       if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32>") return Uint32Array.from(vals.map((v) => Math.trunc(numberValue(v))));
       if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool>") return vals.map((v) => Boolean(v));
@@ -573,7 +573,7 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
       if (df && Object.prototype.hasOwnProperty.call(df, column)) {
         const arr = df[column] as unknown[];
         if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64>") return Float64Array.from(arr.map((v) => numberValue(v)));
-        if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(arr.map((v) => BigInt(Math.trunc(numberValue(v)))));
+        if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(arr.map((v) => (typeof v === 'bigint' ? v : (typeof v === 'number' && Number.isInteger(v) ? BigInt(v) : (typeof v === 'string' && /^-?\d+$/.test(v.trim()) ? BigInt(v.trim()) : BigInt(Math.trunc(numberValue(v))))))));
         if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32>") return Uint32Array.from(arr.map((v) => Math.trunc(numberValue(v))));
         if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool>") return arr.map((v) => Boolean(v));
         return arr;
@@ -1267,6 +1267,9 @@ function curatedExecutor(
       const paramsRec = node.params as Record<string, unknown>;
       const actualCol = (paramsRec.actualColumn as string | null | undefined) ?? null;
       const predictedCol = (paramsRec.predictedColumn as string | null | undefined) ?? null;
+      if (actualCol && predictedCol && String(actualCol) === String(predictedCol)) {
+        throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Actual and predicted columns must be different");
+      }
       const metricNames = Array.isArray(paramsRec.metrics) ? (paramsRec.metrics as unknown[]).map(String) : ["mae","rmse","mape","smape","bias","r2"];
       const evaluation = String(paramsRec.evaluation ?? "in_sample");
 
@@ -1279,52 +1282,74 @@ function curatedExecutor(
         throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Backtest requires an actual input dataset/series");
       }
 
+      const resolveRef = (entries: any[], col: string | null, fallbackNames: string[]) => {
+        if (col) {
+          const m = entries.find((e) => e.name === col || ((e as any).metadata?.source_column === col));
+          if (m) return { values: asNumberArray(m.values as unknown[]), ref: { series: m, column: (((m as any).metadata?.source_column) as string) || m.name || "value" } };
+          if (col === "value" && entries.length === 1) return { values: asNumberArray(entries[0].values as unknown[]), ref: { series: entries[0], column: "value" } };
+          if (entries.length === 1) {
+            const df = (entries[0] as any).date_features;
+            if (df && Object.prototype.hasOwnProperty.call(df, col)) return { values: asNumberArray((df[col] as unknown[]) ?? []), ref: { series: entries[0], column: col, kind: "date_feature" } };
+          }
+          throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, `Column "${col}" not found`);
+        }
+        for (const name of fallbackNames) {
+          const found = entries.find((e) => e.name === name);
+          if (found) return { values: asNumberArray(found.values as unknown[]), ref: { series: found, column: (((found as any).metadata?.source_column) as string) || found.name || name } };
+        }
+        return null;
+      };
+      const sameRef = (a: any, b: any) => !!a && !!b && a.series === b.series && String(a.column) === String(b.column) && (a.kind ?? "series") === (b.kind ?? "series");
+
       if (predictedInput !== undefined && predictedInput !== null) {
         // Two-input case
         const actualEntries = seriesEntries(actualInput);
         const predictedEntries = seriesEntries(predictedInput);
-        actualValues = pickColumnFromSeriesEntries(actualEntries, actualCol, ["actual","y","target","truth"]);
-        predictedValues = pickColumnFromSeriesEntries(predictedEntries, predictedCol, ["predicted","forecast","yhat","pred"]);
+        const a = resolveRef(actualEntries, actualCol, ["actual","y","target","truth"]) ?? (actualEntries[0] ? { values: asNumberArray(actualEntries[0].values as unknown[]), ref: { series: actualEntries[0], column: (((actualEntries[0] as any).metadata?.source_column) as string) || actualEntries[0].name || "value" } } : null);
+        const p = resolveRef(predictedEntries, predictedCol, ["predicted","forecast","yhat","pred"]) ?? (predictedEntries[0] ? { values: asNumberArray(predictedEntries[0].values as unknown[]), ref: { series: predictedEntries[0], column: (((predictedEntries[0] as any).metadata?.source_column) as string) || predictedEntries[0].name || "value" } } : null);
+        if (!a || !p) throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Backtest requires actual and predicted series");
+        // same-ref check only meaningful when comparing within same object identity (rare across two inputs) - skip
+        actualValues = a.values;
+        predictedValues = p.values;
       } else {
         // Single-dataset case: both columns live in the same payload.
         const entries = seriesEntries(actualInput);
-        // Try to resolve columns by series name or by well-known names.
-        const resolve = (col: string | null, fallbackNames: string[]): number[] => {
-          if (col) return pickColumnFromSeriesEntries(entries, col);
-          for (const name of fallbackNames) {
-            const found = entries.find((e) => e.name === name);
-            if (found) return asNumberArray(found.values as unknown[]);
-          }
-          // If there are exactly 2 series, assume [actual, predicted]
-          if (entries.length === 2) return null as unknown as number[];
-          // If one series and no column specified, can't determine both.
-          return null as unknown as number[];
-        };
-        const a = resolve(actualCol, ["actual", "y", "target", "truth"]);
-        const p = resolve(predictedCol, ["predicted", "forecast", "yhat", "pred"]);
-        if (a !== null && p !== null) {
-          actualValues = a;
-          predictedValues = p;
+        const a = resolveRef(entries, actualCol, ["actual", "y", "target", "truth"]);
+        const p = resolveRef(entries, predictedCol, ["predicted", "forecast", "yhat", "pred"]);
+        if (a && p) {
+          if (sameRef(a.ref, p.ref)) throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Actual and predicted columns must resolve to different series/columns");
+          actualValues = a.values;
+          predictedValues = p.values;
         } else if (entries.length === 2) {
           if (actualCol && !predictedCol) {
-            actualValues = pickColumnFromSeriesEntries(entries, actualCol);
-            const actualEntry = entries.find((e) => e.name === actualCol || ((e as any).metadata?.source_column === actualCol)) ?? entries[0];
-            const predEntry = entries.find((e) => e !== actualEntry) ?? entries[1];
+            const ar = resolveRef(entries, actualCol, []);
+            if (!ar) throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, `Column "${actualCol}" not found`);
+            actualValues = ar.values;
+            const predEntry = entries.find((e) => e !== ar.ref.series) ?? entries[1];
             predictedValues = asNumberArray(predEntry.values as unknown[]);
           } else if (!actualCol && predictedCol) {
-            predictedValues = pickColumnFromSeriesEntries(entries, predictedCol);
-            const predEntry = entries.find((e) => e.name === predictedCol || ((e as any).metadata?.source_column === predictedCol)) ?? entries[1];
-            const actualEntry = entries.find((e) => e !== predEntry) ?? entries[0];
-            actualValues = asNumberArray(actualEntry.values as unknown[]);
+            const pr = resolveRef(entries, predictedCol, []);
+            if (!pr) throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, `Column "${predictedCol}" not found`);
+            predictedValues = pr.values;
+            const actEntry = entries.find((e) => e !== pr.ref.series) ?? entries[0];
+            actualValues = asNumberArray(actEntry.values as unknown[]);
           } else {
             actualValues = actualCol ? pickColumnFromSeriesEntries(entries, actualCol) : asNumberArray(entries[0].values as unknown[]);
             predictedValues = predictedCol ? pickColumnFromSeriesEntries(entries, predictedCol) : asNumberArray(entries[1].values as unknown[]);
+            if (actualCol && predictedCol) {
+              // different names but could resolve to same series; pickColumnFromSeriesEntries doesn't expose ref, so compare by resolved name identity
+              const ar = resolveRef(entries, actualCol, []);
+              const pr = resolveRef(entries, predictedCol, []);
+              if (ar && pr && sameRef(ar.ref, pr.ref)) throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Actual and predicted columns must resolve to different series/columns");
+            }
           }
         } else if (entries.length === 1 && actualCol && predictedCol) {
-          // Same series but different named columns not representable in this shape.
-          // Best effort: if names match series name use it, else error.
-          actualValues = pickColumnFromSeriesEntries(entries, actualCol);
-          predictedValues = pickColumnFromSeriesEntries(entries, predictedCol);
+          const ar = resolveRef(entries, actualCol, []);
+          const pr = resolveRef(entries, predictedCol, []);
+          if (!ar || !pr) throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Backtest requires actual and predicted columns that exist in the dataset");
+          if (sameRef(ar.ref, pr.ref)) throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Actual and predicted columns must resolve to different series/columns");
+          actualValues = ar.values;
+          predictedValues = pr.values;
         } else {
           throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Backtest requires predicted input or a dataset containing both actual and predicted columns/series");
         }
@@ -1704,7 +1729,35 @@ function curatedExecutor(
         const rec = (data && typeof data === "object") ? (data as Record<string, unknown>) : null;
         if (rec && Array.isArray(rec.rows)) rows = rec.rows as Record<string, unknown>[];
         else if (rec && Array.isArray(rec.series)) {
-          rows = tableRows(data) as Record<string, unknown>[];
+          const seriesList = rec.series as any[];
+          const dateFeatureKeys: string[] = [];
+          const seen = new Set<string>();
+          for (const s of seriesList) {
+            const df = s?.date_features && typeof s.date_features === "object" ? (s.date_features as Record<string, unknown>) : null;
+            if (!df) continue;
+            for (const k of Object.keys(df)) {
+              if (!seen.has(k)) { seen.add(k); dateFeatureKeys.push(k); }
+            }
+          }
+          rows = [];
+          for (let si = 0; si < seriesList.length; si++) {
+            const s = seriesList[si] as any;
+            const ts = Array.isArray(s?.timestamps_ms) ? s.timestamps_ms : [];
+            const vals = Array.isArray(s?.values) ? s.values : [];
+            const df = s?.date_features && typeof s.date_features === "object" ? (s.date_features as Record<string, unknown>) : null;
+            const n = Math.max(ts.length, vals.length, ...dateFeatureKeys.map((k) => Array.isArray(df?.[k]) ? (df![k] as unknown[]).length : 0));
+            for (let i = 0; i < n; i++) {
+              const row: Record<string, unknown> = {
+                timestamp: ts[i],
+                series_id: s?.name ?? `series-${si}`,
+                value: vals[i],
+              };
+              for (const k of dateFeatureKeys) {
+                row[k] = Array.isArray(df?.[k]) ? (df![k] as unknown[])[i] : undefined;
+              }
+              rows.push(row);
+            }
+          }
         } else if (rec && Array.isArray(rec.columns)) {
           rows = tableRows(data) as Record<string, unknown>[];
         } else if (Array.isArray(data)) {
@@ -1712,7 +1765,7 @@ function curatedExecutor(
         } else if (rec) {
           rows = [rec];
         }
-        const headers = rows.length ? Object.keys(rows[0]) : [];
+        const headers = rows.length ? Array.from(rows.reduce((set, r) => { for (const k of Object.keys(r || {})) (set as Set<string>).add(k); return set; }, new Set<string>())) : [];
         const escape = (v: unknown) => {
           const s = v === null || v === undefined ? "" : String(v);
           return (s.includes(delim) || s.includes('"') || s.includes('\n')) ? `"${s.replace(/"/g, '""')}"` : s;

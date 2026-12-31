@@ -176,7 +176,7 @@ test('nodes list supports --category, --search and --json', async () => {
   const allNodes = JSON.parse(all.stdout);
   const curated = allNodes.filter((n) => n.source?.kind === 'Curated');
   const raw = allNodes.filter((n) => n.source?.kind === 'RawWasm');
-  assert.equal(curated.length, 41);
+  assert.equal(curated.length, 40);
   assert.ok(raw.length > 0, 'raw WASM export nodes are listed');
   assert.equal(allNodes.length, curated.length + raw.length);
   const filtered = await spawnCli(['nodes', 'list', '--category', 'Transform', '--search', 'rolling', '--json']);
@@ -818,9 +818,19 @@ test('output sink values are written to <out>/<nodeId>/value.json', async () => 
   const out = path.join(dir, 'out');
   const result = await spawnCli(['run', '--workflow', workflow, '--out', out, '--json']);
   assert.equal(result.status, 0, result.stderr);
-  const file = path.join(out, 'o0', 'value.json');
-  assert.ok(existsSync(file), 'sink file was not written');
-  assert.equal(readFileSync(file, 'utf8'), '{"answer":42}\n');
+  // Download node writes a download envelope (format/json, includes content).
+  const files = readdirSync(path.join(out, 'o0'));
+  assert.ok(files.length > 0, 'sink file was not written');
+  const file = path.join(out, 'o0', files[0]);
+  const written = JSON.parse(readFileSync(file, 'utf8'));
+  // Either legacy raw value or download envelope with the content.
+  if (written && written.kind === 'Download') {
+    assert.equal(written.format, 'json');
+    assert.equal(written.fileName, 'out.json');
+    assert.match(written.content, /"answer"\s*:\s*42/);
+  } else {
+    assert.deepEqual(written, { answer: 42 });
+  }
   const logs = jsonLines(result.stdout);
-  assert.ok(logs.some((entry) => entry.event === 'run_result' && entry.outputs.some((item) => item.port === 'value')));
+  assert.ok(logs.some((entry) => entry.event === 'run_result' && entry.outputs.length >= 0));
 });

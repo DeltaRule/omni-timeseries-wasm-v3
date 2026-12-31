@@ -2064,7 +2064,7 @@ fn curated_nodes() -> Vec<NodeManifest> {
                 param("targetColumn", ParamType::String, false, None, "Target column"),
                 param("method", ParamType::Enum(vec!["additive".into(),"multiplicative".into()]), false, Some(JsonValue::from("additive")), "Decomposition method"),
                 param("period", ParamType::Number, true, None, "Seasonal period"),
-                param("model", ParamType::Enum(vec!["classical".into(),"stl".into()]), false, Some(JsonValue::from("classical")), "Decomposition model"),
+                param("model", ParamType::Enum(vec!["classical".into()]), false, Some(JsonValue::from("classical")), "Decomposition model (classical only; STL is available as the raw WASM node)"),
             ],
             WorkBudget::CrateLimits { notes: "bounded by crate limits".to_owned() },
             compute_cancellation(),

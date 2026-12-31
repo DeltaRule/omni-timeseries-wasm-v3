@@ -282,16 +282,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     unbounded,
     noCancellation('terminal sinks do not compute'),
   ),
-  curated(
-    'output.download',
-    'Output',
-    'Terminal output: a JSON document offered for download.',
-    [port('json', 'JSON', 'Document to download')],
-    [],
-    [param('filename', 'String', true, undefined, 'Suggested download filename')],
-    unbounded,
-    noCancellation('terminal sinks do not compute'),
-  ),
+
   curated(
     'meta.constant',
     'Meta',
@@ -618,7 +609,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
       param('targetColumn', 'String', false, null, 'Target column'),
       param('method', 'Enum(additive|multiplicative)', false, 'additive', 'Decomposition method'),
       param('period', 'Number', true, null, 'Seasonal period'),
-      param('model', 'Enum(classical|stl)', false, 'classical', 'Decomposition model'),
+      param('model', 'Enum(classical)', false, 'classical', 'Decomposition model (classical only; STL is available as the raw WASM node)'),
     ],
     crateLimits,
     computeCancellation,
@@ -660,7 +651,10 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     'download',
     'Output',
     'Offer a payload for download. Browser triggers explicit download only; CLI writes automatically.',
-    [port('data', 'JSON', 'Payload to download (Table/TimeSeriesSet/Forecast/Residuals/Metrics/Analysis/JSON/Chart)')],
+    [
+      port('data', 'JSON', 'Payload to download (Table/TimeSeriesSet/Forecast/Residuals/Metrics/Analysis/JSON/Chart)', true),
+      port('json', 'JSON', 'Legacy JSON input (alias for data)', true),
+    ],
     [port('download', 'JSON', 'Download payload (content + metadata)')],
     [
       param('format', 'Enum(csv|tsv|json)', false, 'json', 'Download format'),
@@ -1171,7 +1165,7 @@ const NODE_ALIASES = new Map([
   ['chart', 'output.chart'],
   ['output.chart', 'output.chart'],
   ['download', 'download'],
-  ['output.download', 'output.download'],
+  ['output.download', 'download'],
   ['assert', 'meta.assert'],
   ['validate', 'meta.assert'],
   ['log', 'meta.assert'],
