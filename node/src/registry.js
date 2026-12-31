@@ -609,7 +609,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
       param('targetColumn', 'String', false, null, 'Target column'),
       param('method', 'Enum(additive|multiplicative)', false, 'additive', 'Decomposition method'),
       param('period', 'Number', true, null, 'Seasonal period'),
-      param('model', 'Enum(classical)', false, 'classical', 'Decomposition model (classical only; STL is available as the raw WASM node)'),
+      param('model', 'Enum(classical|stl)', false, 'classical', 'Decomposition model'),
     ],
     crateLimits,
     computeCancellation,
@@ -937,10 +937,11 @@ function registerRawWasmNodes() {
   let raws = [];
   try {
     raws = _rawWasmManifests();
-  } catch (_error) {
-    // Raw node generation is a build-time convenience; keep registry usable
-    // in contexts where src/ffi.rs is unavailable.
-    return;
+  } catch (error) {
+    // Keep registry importable in realms where src/ffi.rs is unavailable.
+    if (error && error.code === 'RAW_WASM_FFI_UNAVAILABLE') return;
+    // Real generation failures must surface as RAW_NODE_GENERATION_FAILED.
+    throw error;
   }
   for (const manifest of raws) {
     const version = manifest.version ?? 1;

@@ -522,7 +522,7 @@ export const CURATED_MANIFESTS: readonly NodeManifest[] = Object.freeze([
       param("targetColumn", "String", false, null, "Target column"),
       param("method", "Enum(additive|multiplicative)", false, "additive", "Decomposition method"),
       param("period", "Number", true, null, "Seasonal period"),
-      param("model", "Enum(classical)", false, "classical", "Decomposition model (classical only; STL is available as the raw WASM node)"),
+      param("model", "Enum(classical|stl)", false, "classical", "Decomposition model"),
     ],
   ),
   curated(

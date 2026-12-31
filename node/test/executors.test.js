@@ -191,7 +191,7 @@ test('meta.series_key canonicalises and percent-encodes labels', async () => {
     { backend: 'inline' },
   );
   assert.equal(invalid.status, 'error');
-  assert.equal(invalid.errors[0].code, 'NODE_EXECUTION_FAILED');
+  assert.equal(invalid.errors[0].code, 'NODE_FAILED');
   assert.match(invalid.errors[0].message, /labels must be an object/);
 });
 

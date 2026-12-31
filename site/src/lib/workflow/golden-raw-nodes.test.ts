@@ -163,6 +163,11 @@ describe("golden raw WASM node definitions (per export)", () => {
       expect(m.description).toContain("Signature:");
       expect(m.raw).toBeDefined();
       expect(Array.isArray(m.raw?.params)).toBe(true);
+      // Required contract: every raw node includes work budget + cancellation metadata.
+      expect(m.workBudget && typeof m.workBudget === "object").toBe(true);
+      expect(typeof (m.workBudget as any).kind).toBe("string");
+      expect(m.cancellation && typeof m.cancellation === "object").toBe(true);
+      expect(typeof (m.cancellation as any).kind).toBe("string");
       // Array args map to column selector params; scalar args map to node params.
       const rawParams = m.raw!.params;
       for (const rp of rawParams) {
@@ -180,6 +185,40 @@ describe("golden raw WASM node definitions (per export)", () => {
       for (const out of m.outputs) {
         expect(out.name).toBe("output");
         expect(typeof out.type).toBe("string");
+      }
+    }
+  });
+
+  it("raw node outputs are JSON-safe for preview/download", () => {
+    // Every raw node must produce JSON-safe preview/download payloads.
+    // This asserts the mapping contract without requiring the WASM build.
+    const jsonSafe = (v: unknown) =>
+      JSON.parse(
+        JSON.stringify(v, (_k, val) => {
+          if (typeof val === "bigint") return Number(val);
+          if (val instanceof Float64Array || val instanceof BigInt64Array || val instanceof Int32Array || val instanceof Uint32Array) {
+            return Array.from(val as unknown as ArrayLike<unknown>).map((x) => (typeof x === "bigint" ? Number(x) : x));
+          }
+          if (typeof val === "number" && !Number.isFinite(val)) return null;
+          return val;
+        }),
+      );
+    for (const m of manifests) {
+      const outType = m.outputs?.[0]?.type ?? "JSON";
+      // Representative result shapes: typed array, plain array, object, scalar.
+      const samples: unknown[] = [
+        new Float64Array([1, 2, 3]),
+        [1, 2, 3],
+        { kind: outType, value: 1, nested: [1n, 2n] },
+        42,
+        "ok",
+      ];
+      for (const sample of samples) {
+        const mapped = rawOutput(outType, m.raw?.returnType ?? null, sample);
+        // Must be JSON-serializable (JSON-safe preview/download contract).
+        expect(() => jsonSafe(mapped)).not.toThrow();
+        const safe = jsonSafe(mapped);
+        expect(safe).toBeTypeOf("object");
       }
     }
   });

@@ -5532,7 +5532,7 @@ function decomposeNode(context) {
   if (method !== 'additive' && method !== 'multiplicative') {
     throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, `unsupported decomposition method "${method}"`, { method });
   }
-  if (model !== 'classical') {
+  if (model !== 'classical' && model !== 'stl') {
     throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, `unsupported decomposition model "${model}"`, { model });
   }
   if (!Number.isFinite(period) || !Number.isInteger(period) || period < 2) {
@@ -5842,8 +5842,17 @@ function downloadNode(context) {
   } else {
     const delim = format === 'tsv' ? '\t' : ',';
     let rows = [];
-    if (data && Array.isArray(data.rows)) rows = data.rows;
-    else if (data && Array.isArray(data.series)) {
+    if (data && Array.isArray(data.rows)) {
+      rows = data.rows.map((r) => {
+        if (includeMetadata) return r;
+        const out = {};
+        for (const [k, v] of Object.entries(r || {})) {
+          if (k === 'metadata' || k === 'meta') continue;
+          out[k] = v;
+        }
+        return out;
+      });
+    } else if (data && Array.isArray(data.series)) {
       // flatten series, preserving date_features columns
       const seriesList = data.series || [];
       const dateFeatureKeys = [];
@@ -5861,7 +5870,9 @@ function downloadNode(context) {
         const df = s?.date_features && typeof s.date_features === 'object' ? s.date_features : null;
         const n = Math.max(ts.length, vals.length, ...dateFeatureKeys.map((k) => Array.isArray(df?.[k]) ? df[k].length : 0));
         for (let i = 0; i < n; i++) {
-          const row = { timestamp: ts[i], series_id: seriesKeyOf(s), value: vals[i] };
+          const row = { timestamp: ts[i] };
+          if (includeMetadata) row.series_id = seriesKeyOf(s);
+          row.value = vals[i];
           for (const k of dateFeatureKeys) {
             row[k] = Array.isArray(df?.[k]) ? df[k][i] : undefined;
           }
@@ -5872,8 +5883,22 @@ function downloadNode(context) {
       const cols = data.columns;
       const len = cols.reduce((m,c)=>Math.max(m,(c.values||[]).length),0);
       for (let i=0;i<len;i++){ const row={}; for(const c of cols){ row[c.name]=c.values?.[i]; } rows.push(row); }
-    } else if (Array.isArray(data)) rows = data;
-    else if (data && typeof data === 'object') rows = [data];
+    } else if (Array.isArray(data)) {
+      rows = data.map((r) => {
+        if (includeMetadata || !r || typeof r !== 'object' || Array.isArray(r)) return r;
+        const out = {};
+        for (const [k, v] of Object.entries(r)) { if (k !== 'metadata' && k !== 'meta') out[k] = v; }
+        return out;
+      });
+    } else if (data && typeof data === 'object') {
+      if (includeMetadata) {
+        rows = [data];
+      } else {
+        const out = {};
+        for (const [k, v] of Object.entries(data)) { if (k !== 'metadata' && k !== 'meta') out[k] = v; }
+        rows = [out];
+      }
+    }
     const headers = rows.length ? Array.from(rows.reduce((set, r) => { for (const k of Object.keys(r || {})) set.add(k); return set; }, new Set())) : [];
     const escape = (v) => {
       const str = v === null || v === undefined ? '' : String(v);

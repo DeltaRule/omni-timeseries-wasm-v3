@@ -294,14 +294,22 @@ export function rawManifestFromFfi(node) {
 
 export function rawWasmManifests(source) {
   let src = source;
-  if (src === undefined) {
-    const fs = nodeBuiltin('node:fs');
-    if (!fs || !DEFAULT_FFI_PATH) {
-      throw new Error('rawWasmManifests() requires an FFI source string in this environment');
+  try {
+    if (src === undefined) {
+      const fs = nodeBuiltin('node:fs');
+      if (!fs || !DEFAULT_FFI_PATH) {
+        const err = new Error('rawWasmManifests() requires an FFI source string in this environment');
+        err.code = 'RAW_WASM_FFI_UNAVAILABLE';
+        throw err;
+      }
+      src = fs.readFileSync(DEFAULT_FFI_PATH, 'utf8');
     }
-    src = fs.readFileSync(DEFAULT_FFI_PATH, 'utf8');
+    return parseFfiNodes(src).map(rawManifestFromFfi);
+  } catch (error) {
+    if (error && error.code === 'RAW_WASM_FFI_UNAVAILABLE') throw error;
+    const message = error && error.message ? error.message : String(error);
+    throw new RawWasmNodeError('RAW_NODE_GENERATION_FAILED', `failed to generate raw WASM node manifests: ${message}`);
   }
-  return parseFfiNodes(src).map(rawManifestFromFfi);
 }
 
 function asScalarNumber(value) {

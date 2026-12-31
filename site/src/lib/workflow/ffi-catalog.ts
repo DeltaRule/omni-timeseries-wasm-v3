@@ -499,7 +499,14 @@ export function rawManifestFromFfi(node: ParsedFfiNode): NodeManifest {
 
 /** Every raw WASM node, generated from the imported ffi.rs text. */
 export function rawWasmManifests(source: string = ffiSource): NodeManifest[] {
-  return parseFfiNodes(source).map(rawManifestFromFfi);
+  try {
+    return parseFfiNodes(source).map(rawManifestFromFfi);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const err = new Error(`[RAW_NODE_GENERATION_FAILED] failed to generate raw WASM node manifests: ${message}`);
+    (err as Error & { code?: string }).code = "RAW_NODE_GENERATION_FAILED";
+    throw err;
+  }
 }
 
 export { ffiSource };

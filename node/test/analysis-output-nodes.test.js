@@ -138,3 +138,18 @@ test('output.download CSV uses series_id column for TimeSeriesSet', () => {
   assert.match(content, /timestamp,series_id,value/);
   assert.match(content, /1000,series=temp,10/);
 });
+
+test('output.download CSV respects includeMetadata=false for TimeSeriesSet', () => {
+  const exec = getExecutor('output.download', 1) ?? getExecutor('download', 1);
+  assert.equal(typeof exec, 'function');
+  const out = exec({
+    node: { id: 'd2', kind: 'output.download' },
+    inputs: { data: seriesSet([mkSeries('temp', [1000, 2000], [10, 20])]) },
+    params: { format: 'csv', fileName: 'out', includeMetadata: false },
+  });
+  const content = out.download.content;
+  const header = content.split('\n')[0];
+  assert.equal(header.includes('series_id'), false);
+  assert.match(content, /timestamp,value/);
+  assert.match(content, /1000,10/);
+});

@@ -1412,7 +1412,7 @@ function curatedExecutor(
       if (method !== "additive" && method !== "multiplicative") {
         throw nodeError(NODE_ERROR.DECOMPOSE_INVALID_PERIOD, `Unsupported decomposition method: ${method}`);
       }
-      if (model !== "classical") {
+      if (model !== "classical" && model !== "stl") {
         throw nodeError(NODE_ERROR.DECOMPOSE_INVALID_PERIOD, `Unsupported decomposition model: ${model}`);
       }
       const out = input.map((entry) => {
@@ -1758,7 +1758,16 @@ function curatedExecutor(
         const delim = format === "tsv" ? "\t" : ",";
         let rows: Record<string, unknown>[] = [];
         const rec = (data && typeof data === "object") ? (data as Record<string, unknown>) : null;
-        if (rec && Array.isArray(rec.rows)) rows = rec.rows as Record<string, unknown>[];
+        const stripMeta = (r: Record<string, unknown>) => {
+          if (includeMetadata) return r;
+          const out: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(r || {})) {
+            if (k === "metadata" || k === "meta") continue;
+            out[k] = v;
+          }
+          return out;
+        };
+        if (rec && Array.isArray(rec.rows)) rows = (rec.rows as Record<string, unknown>[]).map(stripMeta);
         else if (rec && Array.isArray(rec.series)) {
           const seriesList = rec.series as any[];
           const dateFeatureKeys: string[] = [];
@@ -1784,11 +1793,9 @@ function curatedExecutor(
               (typeof s?.metadata?.id === "string" && s.metadata.id) ||
               `series-${si}`;
             for (let i = 0; i < n; i++) {
-              const row: Record<string, unknown> = {
-                timestamp: ts[i],
-                series_id: seriesKey,
-                value: vals[i],
-              };
+              const row: Record<string, unknown> = { timestamp: ts[i] };
+              if (includeMetadata) row.series_id = seriesKey;
+              row.value = vals[i];
               for (const k of dateFeatureKeys) {
                 row[k] = Array.isArray(df?.[k]) ? (df![k] as unknown[])[i] : undefined;
               }
@@ -1796,11 +1803,11 @@ function curatedExecutor(
             }
           }
         } else if (rec && Array.isArray(rec.columns)) {
-          rows = tableRows(data) as Record<string, unknown>[];
+          rows = (tableRows(data) as Record<string, unknown>[]).map(stripMeta);
         } else if (Array.isArray(data)) {
-          rows = data as Record<string, unknown>[];
+          rows = (data as Record<string, unknown>[]).map((r) => (r && typeof r === "object" && !Array.isArray(r) ? stripMeta(r as Record<string, unknown>) : (r as any)));
         } else if (rec) {
-          rows = [rec];
+          rows = [stripMeta(rec)];
         }
         const headers = rows.length ? Array.from(rows.reduce((set, r) => { for (const k of Object.keys(r || {})) (set as Set<string>).add(k); return set; }, new Set<string>())) : [];
         const escape = (v: unknown) => {
