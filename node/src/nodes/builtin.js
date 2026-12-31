@@ -5554,58 +5554,121 @@ function decomposeNode(context) {
     if (period > Math.floor(n / 2)) {
       throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, 'period too large for series length', { period, n });
     }
-    // classical decomposition
     const trend = new Array(n).fill(null);
     const seasonal = new Array(n).fill(null);
     const residual = new Array(n).fill(null);
-    // moving average trend (centered if period even)
-    const half = Math.floor(period / 2);
-    for (let i = 0; i < n; i++) {
-      let sum = 0, cnt = 0;
-      for (let j = i - half; j <= i + half; j++) {
-        if (j < 0 || j >= n) continue;
-        const v = vals[j];
-        if (v === null || !Number.isFinite(v)) continue;
-        sum += v; cnt++;
+
+    if (model === 'stl') {
+      const stlFn = core && typeof core.stl_decompose_series === 'function' ? core.stl_decompose_series : null;
+      if (!stlFn) {
+        throw nodeFailCode(context, ERROR_CODES.NODE_FAILED, 'STL decomposition requires the WASM export stl_decompose_series to be available');
       }
-      if (cnt > 0) trend[i] = sum / cnt;
-    }
-    // seasonal component: average by position modulo period
-    const seasonAvg = new Array(period).fill(0);
-    const seasonCount = new Array(period).fill(0);
-    for (let i = 0; i < n; i++) {
-      if (trend[i] === null) continue;
-      const idx = i % period;
-      const v = vals[i];
-      if (v === null || !Number.isFinite(v)) continue;
-      const detrended = method === 'multiplicative' ? (trend[i] !== 0 ? v / trend[i] : null) : (v - trend[i]);
-      if (detrended === null || !Number.isFinite(detrended)) continue;
-      seasonAvg[idx] += detrended;
-      seasonCount[idx]++;
-    }
-    for (let k = 0; k < period; k++) {
-      if (seasonCount[k] > 0) seasonAvg[k] /= seasonCount[k];
-    }
-    // normalize seasonal (additive: mean 0; multiplicative: mean 1)
-    if (method === 'additive') {
-      const m = seasonAvg.reduce((a,b)=>a+b,0)/period;
-      for (let k=0;k<period;k++) seasonAvg[k] -= m;
-    } else {
-      const m = seasonAvg.reduce((a,b)=>a+b,0)/period;
-      if (m !== 0) for (let k=0;k<period;k++) seasonAvg[k] /= m;
-    }
-    for (let i = 0; i < n; i++) {
-      seasonal[i] = seasonAvg[i % period];
-      const t = trend[i];
-      const se = seasonal[i];
-      const v = vals[i];
-      if (t === null || se === null || v === null || !Number.isFinite(v)) { residual[i] = null; continue; }
+      const ts = BigInt64Array.from((s.timestamps_ms ?? []).map((t) => BigInt(t)));
+      const vs = Float64Array.from(vals.map((v) => (v === null || !Number.isFinite(v) ? Number.NaN : v)));
+      // returns flat [seasonal(n), trend(n), resid(n)] (additive)
+      const flat = Array.from(stlFn(ts, vs, period, 0, 0, 0, false, 2, 0), (x) => Number(x));
+      const sea = flat.slice(0, n);
+      const tr = flat.slice(n, 2 * n);
+      const res = flat.slice(2 * n, 3 * n);
       if (method === 'multiplicative') {
-        residual[i] = (t * se !== 0) ? v / (t * se) : null;
+        for (let i = 0; i < n; i++) {
+          trend[i] = Number.isFinite(tr[i]) ? tr[i] : null;
+          const sAdd = Number.isFinite(sea[i]) ? sea[i] : null;
+          const tv = trend[i];
+          const vv = vals[i];
+          if (tv === null || sAdd === null || vv === null || !Number.isFinite(vv) || tv === 0) {
+            seasonal[i] = sAdd;
+            residual[i] = null;
+          } else {
+            const sMul = 1 + sAdd / tv;
+            seasonal[i] = sMul;
+            residual[i] = (tv * sMul !== 0) ? vv / (tv * sMul) : null;
+          }
+        }
       } else {
-        residual[i] = v - t - se;
+        for (let i = 0; i < n; i++) {
+          trend[i] = Number.isFinite(tr[i]) ? tr[i] : null;
+          seasonal[i] = Number.isFinite(sea[i]) ? sea[i] : null;
+          residual[i] = Number.isFinite(res[i]) ? res[i] : null;
+        }
+      }
+    } else {
+      // classical decomposition: centered moving average trend (2xP for even period, P for odd period)
+      if (period % 2 === 1) {
+        const half = Math.floor(period / 2);
+        for (let i = 0; i < n; i++) {
+          const s0 = i - half;
+          const e0 = i + half;
+          if (s0 < 0 || e0 >= n) continue;
+          let sum = 0, ok = true;
+          for (let j = s0; j <= e0; j++) {
+            const v = vals[j];
+            if (v === null || !Number.isFinite(v)) { ok = false; break; }
+            sum += v;
+          }
+          if (ok) trend[i] = sum / period;
+        }
+      } else {
+        const half = period / 2;
+        for (let i = 0; i < n; i++) {
+          const s1 = i - half;
+          const e1 = s1 + period - 1;
+          const s2 = s1 + 1;
+          const e2 = s2 + period - 1;
+          if (s1 < 0 || e2 >= n) continue;
+          let sum1 = 0, ok1 = true;
+          for (let j = s1; j <= e1; j++) {
+            const v = vals[j];
+            if (v === null || !Number.isFinite(v)) { ok1 = false; break; }
+            sum1 += v;
+          }
+          let sum2 = 0, ok2 = true;
+          for (let j = s2; j <= e2; j++) {
+            const v = vals[j];
+            if (v === null || !Number.isFinite(v)) { ok2 = false; break; }
+            sum2 += v;
+          }
+          if (ok1 && ok2) trend[i] = (sum1 / period + sum2 / period) / 2;
+        }
+      }
+      // seasonal component: average by position modulo period
+      const seasonAvg = new Array(period).fill(0);
+      const seasonCount = new Array(period).fill(0);
+      for (let i = 0; i < n; i++) {
+        if (trend[i] === null) continue;
+        const idx = i % period;
+        const v = vals[i];
+        if (v === null || !Number.isFinite(v)) continue;
+        const detrended = method === 'multiplicative' ? (trend[i] !== 0 ? v / trend[i] : null) : (v - trend[i]);
+        if (detrended === null || !Number.isFinite(detrended)) continue;
+        seasonAvg[idx] += detrended;
+        seasonCount[idx]++;
+      }
+      for (let k = 0; k < period; k++) {
+        if (seasonCount[k] > 0) seasonAvg[k] /= seasonCount[k];
+      }
+      // normalize seasonal (additive: mean 0; multiplicative: mean 1)
+      if (method === 'additive') {
+        const m = seasonAvg.reduce((a,b)=>a+b,0)/period;
+        for (let k=0;k<period;k++) seasonAvg[k] -= m;
+      } else {
+        const m = seasonAvg.reduce((a,b)=>a+b,0)/period;
+        if (m !== 0) for (let k=0;k<period;k++) seasonAvg[k] /= m;
+      }
+      for (let i = 0; i < n; i++) {
+        seasonal[i] = seasonAvg[i % period];
+        const t = trend[i];
+        const se = seasonal[i];
+        const v = vals[i];
+        if (t === null || se === null || v === null || !Number.isFinite(v)) { residual[i] = null; continue; }
+        if (method === 'multiplicative') {
+          residual[i] = (t * se !== 0) ? v / (t * se) : null;
+        } else {
+          residual[i] = v - t - se;
+        }
       }
     }
+
     if (!s.date_features) s.date_features = {};
     s.date_features[`${targetColumn}_trend`] = trend.map(sampleJson);
     s.date_features[`${targetColumn}_seasonal`] = seasonal.map(sampleJson);

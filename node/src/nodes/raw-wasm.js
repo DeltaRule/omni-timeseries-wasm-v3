@@ -435,7 +435,7 @@ function selectArrayColumn(payload, columnName, compact) {
   // TimeSeriesSet / Dataset: {series:[{timestamps_ms, values, name, columns?, date_features?}]}
   if (Array.isArray(payload.series) && payload.series.length > 0) {
     const series = payload.series;
-    if (isTime || (wantI64 && (!col || lower === 'timestamps_ms' || lower === 'timestamps'))) {
+    if (isTime) {
       const s = series[0];
       return s?.timestamps_ms ?? s?.timestamps ?? [];
     }
@@ -453,7 +453,9 @@ function selectArrayColumn(payload, columnName, compact) {
         if (dfKey) return df[dfKey];
       }
       if (col && Array.isArray(target[col])) return target[col];
-      if (wantI64) return target.timestamps_ms ?? target.timestamps ?? [];
+      // No explicit column match: only fall back to timestamps for explicit time selectors.
+      // For non-time i64/f64 selectors, fall back to values to avoid misrouting.
+      if (wantI64 && isTime) return target.timestamps_ms ?? target.timestamps ?? [];
       return target.values ?? [];
     }
   }
@@ -466,11 +468,12 @@ function selectArrayColumn(payload, columnName, compact) {
   }
   if (isTime && Array.isArray(payload.timestamps_ms)) return payload.timestamps_ms;
   if (isTime && Array.isArray(payload.timestamps)) return payload.timestamps;
-  if (Array.isArray(payload.values) && (wantF64 || wantU32 || wantBool || (!wantI64 && !col))) return payload.values;
-  if (Array.isArray(payload.timestamps_ms) && wantI64) return payload.timestamps_ms;
+  if (Array.isArray(payload.values) && (wantF64 || wantU32 || wantBool || !wantI64)) return payload.values;
+  // Only use timestamps as fallback for explicit time selectors.
+  if (wantI64 && isTime && Array.isArray(payload.timestamps_ms)) return payload.timestamps_ms;
   const arrayKeys = Object.keys(payload).filter((k) => Array.isArray(payload[k]));
   if (arrayKeys.length === 1) return payload[arrayKeys[0]];
-  if (wantI64) {
+  if (isTime) {
     const tk = arrayKeys.find((k) => isTimeName(k));
     if (tk) return payload[tk];
   } else {

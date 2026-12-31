@@ -518,28 +518,48 @@ function extractBooleans(value: unknown): boolean[] {
   throw new Error("expected a Table payload of booleans");
 }
 
+function coerceF64Value(v: unknown): number {
+  if (v === null || v === undefined) return Number.NaN;
+  if (typeof v === "bigint") return Number(v);
+  if (typeof v === "number") return v; // preserve NaN/Infinity to avoid alignment loss
+  if (typeof v === "boolean") return v ? 1 : 0;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : Number.NaN;
+}
+
+function coerceI64Value(v: unknown): bigint {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isFinite(v)) return BigInt(Math.trunc(v));
+  if (typeof v === "string" && /^-?\d+$/.test(v.trim())) return BigInt(v.trim());
+  if (typeof v === "boolean") return BigInt(v ? 1 : 0);
+  const n = Number(v);
+  if (Number.isFinite(n)) return BigInt(Math.trunc(n));
+  throw new Error(`expected an integer value, got ${String(v)}`);
+}
+
 function selectArrayColumn(value: unknown, column: string, rustTypeCompact: string): unknown {
   if (value === null || value === undefined) return value;
   if (Array.isArray(value) || value instanceof Float64Array || value instanceof BigInt64Array || value instanceof Uint32Array || value instanceof Int32Array || value instanceof Uint8Array) return value;
   if (!column || typeof value !== "object") return value;
   const rec = value as Record<string, unknown>;
+  const colLower = String(column ?? "").toLowerCase();
+  const isTimeCol = colLower === "time" || colLower === "timestamp" || colLower === "timestamps_ms" || colLower === "timestamp_ms" || colLower === "ts" || colLower === "date";
   // Table payload
   if (Array.isArray(rec.columns)) {
     const cols = rec.columns as { name?: string; values?: unknown[] }[];
-    const colLower = String(column ?? "").toLowerCase();
-    const isTimeCol = colLower === "time" || colLower === "timestamp" || colLower === "timestamps_ms" || colLower === "timestamp_ms" || colLower === "ts" || colLower === "date";
     const exact = cols.find((c) => c.name === column);
     const caseMatch = !exact ? cols.find((c) => String(c.name ?? "").toLowerCase() === colLower) : undefined;
     const timeCol = cols.find((c) => ["time","timestamp","timestamps_ms","timestamp_ms","ts","date"].includes(String(c.name ?? "").toLowerCase()));
     const valueCol = cols.find((c) => String(c.name ?? "").toLowerCase() === "value");
     const firstNonTime = cols.find((c) => !["time","timestamp","timestamps_ms","timestamp_ms","ts","date"].includes(String(c.name ?? "").toLowerCase()));
-    const col = exact ?? caseMatch ?? (isTimeCol || rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>" ? (timeCol ?? cols[0]) : (valueCol ?? firstNonTime ?? cols[0]));
+    // Only fall back to a time column when the selector is explicitly a time selector.
+    const col = exact ?? caseMatch ?? (isTimeCol ? (timeCol ?? cols[0]) : (valueCol ?? firstNonTime ?? cols[0]));
     if (col && Array.isArray(col.values)) {
-      // Coerce to the expected typed form
-      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(col.values.map((v) => (typeof v === 'bigint' ? v : (typeof v === 'number' && Number.isInteger(v) ? BigInt(v) : (typeof v === 'string' && /^-?\d+$/.test(v.trim()) ? BigInt(v.trim()) : BigInt(Math.trunc(numberValue(v))))))));
-      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64>") return Float64Array.from(col.values.map((v) => numberValue(v)));
-      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32>") return Uint32Array.from(col.values.map((v) => Math.trunc(numberValue(v))));
-      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool>") return col.values.map((v) => Boolean(v));
+      // Preserve element positions (no dropping) to avoid alignment loss.
+      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(col.values.map((v) => coerceI64Value(v)));
+      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(col.values.map((v) => coerceF64Value(v)));
+      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(col.values.map((v) => Math.trunc(numberValue(v))));
+      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return col.values.map((v) => Boolean(v));
       return col.values;
     }
   }
@@ -547,20 +567,19 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
     const rows = rec.rows as Record<string, unknown>[];
     const vals = rows.map((r) => r?.[column]);
     if (vals.some((v) => v !== undefined)) {
-      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(vals.map((v) => (typeof v === 'bigint' ? v : (typeof v === 'number' && Number.isInteger(v) ? BigInt(v) : (typeof v === 'string' && /^-?\d+$/.test(v.trim()) ? BigInt(v.trim()) : BigInt(Math.trunc(numberValue(v))))))));
-      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64>") return Float64Array.from(vals.map((v) => numberValue(v)));
-      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32>") return Uint32Array.from(vals.map((v) => Math.trunc(numberValue(v))));
-      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool>") return vals.map((v) => Boolean(v));
+      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(vals.map((v) => coerceI64Value(v)));
+      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(vals.map((v) => coerceF64Value(v)));
+      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(vals.map((v) => Math.trunc(numberValue(v))));
+      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return vals.map((v) => Boolean(v));
       return vals;
     }
   }
   // TimeSeriesSet / Dataset
   if (Array.isArray(rec.series)) {
     const entries = seriesEntries(value);
-    const isTime = column === "time" || column === "timestamp" || column === "timestamps_ms" || column === "timestamp_ms";
-    if (isTime) {
+    if (isTimeCol) {
       const ts = entries[0]?.timestamps_ms ?? [];
-      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(ts.map((t) => BigInt(t as any)));
+      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(ts.map((t) => BigInt(t as any)));
       // sometimes timestamps requested as f64
       return Float64Array.from(ts.map((t) => Number(t)));
     }
@@ -572,17 +591,17 @@ function selectArrayColumn(value: unknown, column: string, rustTypeCompact: stri
       const df = (target as any).date_features;
       if (df && Object.prototype.hasOwnProperty.call(df, column)) {
         const arr = df[column] as unknown[];
-        if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64>") return Float64Array.from(arr.map((v) => numberValue(v)));
-        if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from(arr.map((v) => (typeof v === 'bigint' ? v : (typeof v === 'number' && Number.isInteger(v) ? BigInt(v) : (typeof v === 'string' && /^-?\d+$/.test(v.trim()) ? BigInt(v.trim()) : BigInt(Math.trunc(numberValue(v))))))));
-        if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32>") return Uint32Array.from(arr.map((v) => Math.trunc(numberValue(v))));
-        if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool>") return arr.map((v) => Boolean(v));
+        if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(arr.map((v) => coerceF64Value(v)));
+        if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from(arr.map((v) => coerceI64Value(v)));
+        if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from(arr.map((v) => Math.trunc(numberValue(v))));
+        if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return arr.map((v) => Boolean(v));
         return arr;
       }
-      // default: use values
-      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64>") return Float64Array.from(finiteValues(target));
-      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64>") return BigInt64Array.from((target.timestamps_ms ?? []).map((t) => BigInt(t as any)));
-      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32>") return Uint32Array.from((target.values ?? []).map((v) => Math.trunc(numberValue(v))));
-      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool>") return (target.values ?? []).map((v) => Boolean(v));
+      // default: use values (not timestamps) for non-time selectors to avoid misrouting i64 exports.
+      if (rustTypeCompact === "&[f64]" || rustTypeCompact === "Vec<f64]") return Float64Array.from(finiteValues(target));
+      if (rustTypeCompact === "&[i64]" || rustTypeCompact === "Vec<i64]") return BigInt64Array.from((target.values ?? []).map((v) => coerceI64Value(v)));
+      if (rustTypeCompact === "&[u32]" || rustTypeCompact === "Vec<u32]") return Uint32Array.from((target.values ?? []).map((v) => Math.trunc(numberValue(v))));
+      if (rustTypeCompact === "&[bool]" || rustTypeCompact === "Vec<bool]") return (target.values ?? []).map((v) => Boolean(v));
     }
   }
   return value;
@@ -1435,52 +1454,121 @@ function curatedExecutor(
         const trend: Array<number | null> = new Array(n).fill(null);
         const seasonal: Array<number | null> = new Array(n).fill(null);
         const residual: Array<number | null> = new Array(n).fill(null);
-        const half = Math.floor(period / 2);
-        for (let i = 0; i < n; i++) {
-          let sum = 0, cnt = 0;
-          for (let j = i - half; j <= i + half; j++) {
-            if (j < 0 || j >= n) continue;
-            const v = vals[j];
-            if (v === null || !Number.isFinite(v)) continue;
-            sum += v; cnt++;
+
+        if (model === "stl") {
+          const wasmMod = options.wasm as unknown as Record<string, unknown> | null | undefined;
+          const stlFn = wasmMod?.stl_decompose_series;
+          if (typeof stlFn !== "function") {
+            throw nodeError(NODE_ERROR.WASM_EXPORT_NOT_FOUND, "STL decomposition requires the WASM export stl_decompose_series to be available");
           }
-          if (cnt > 0) trend[i] = sum / cnt;
-        }
-        const seasonAvg = new Array(period).fill(0);
-        const seasonCount = new Array(period).fill(0);
-        for (let i = 0; i < n; i++) {
-          if (trend[i] === null) continue;
-          const idx = i % period;
-          const v = vals[i];
-          if (v === null || !Number.isFinite(v)) continue;
-          const t = trend[i] as number;
-          const detrended = method === "multiplicative" ? (t !== 0 ? (v as number) / t : null) : ((v as number) - t);
-          if (detrended === null || !Number.isFinite(detrended)) continue;
-          seasonAvg[idx] += detrended;
-          seasonCount[idx]++;
-        }
-        for (let k = 0; k < period; k++) {
-          if (seasonCount[k] > 0) seasonAvg[k] /= seasonCount[k];
-        }
-        if (method === "additive") {
-          const m = seasonAvg.reduce((a, b) => a + b, 0) / period;
-          for (let k = 0; k < period; k++) seasonAvg[k] -= m;
-        } else {
-          const m = seasonAvg.reduce((a, b) => a + b, 0) / period;
-          if (m !== 0) for (let k = 0; k < period; k++) seasonAvg[k] /= m;
-        }
-        for (let i = 0; i < n; i++) {
-          seasonal[i] = seasonAvg[i % period];
-          const t = trend[i];
-          const se = seasonal[i];
-          const v = vals[i];
-          if (t === null || se === null || v === null || !Number.isFinite(v)) { residual[i] = null; continue; }
+          const ts = BigInt64Array.from((e.timestamps_ms ?? []).map((t: unknown) => BigInt(t as any)));
+          const vs = Float64Array.from(vals.map((v) => (v === null || !Number.isFinite(v) ? Number.NaN : (v as number))));
+          // stl_decompose_series(timestamps, values, period, seasonal, trend, low_pass, robust, inner_iter, outer_iter)
+          // returns flat [seasonal(n), trend(n), resid(n)] (additive decomposition).
+          const flat = (stlFn as Function)(ts, vs, period, 0, 0, 0, false, 2, 0) as ArrayLike<number>;
+          const flatArr = Array.from(flat as ArrayLike<number>, (x) => Number(x));
+          const sea = flatArr.slice(0, n);
+          const tr = flatArr.slice(n, 2 * n);
+          const res = flatArr.slice(2 * n, 3 * n);
           if (method === "multiplicative") {
-            residual[i] = (t * se !== 0) ? (v as number) / (t * se) : null;
+            // WASM STL is additive; convert to multiplicative components.
+            for (let i = 0; i < n; i++) {
+              trend[i] = Number.isFinite(tr[i]) ? tr[i] : null;
+              seasonal[i] = Number.isFinite(sea[i]) ? sea[i] : null;
+              const tv = trend[i];
+              const sAdd = seasonal[i];
+              const vv = vals[i];
+              if (tv === null || sAdd === null || vv === null || !Number.isFinite(vv) || tv === 0) {
+                residual[i] = null;
+              } else {
+                const sMul = 1 + (sAdd as number) / (tv as number);
+                seasonal[i] = sMul;
+                residual[i] = (tv as number) * sMul !== 0 ? (vv as number) / ((tv as number) * sMul) : null;
+              }
+            }
           } else {
-            residual[i] = (v as number) - t - se;
+            for (let i = 0; i < n; i++) {
+              trend[i] = Number.isFinite(tr[i]) ? tr[i] : null;
+              seasonal[i] = Number.isFinite(sea[i]) ? sea[i] : null;
+              residual[i] = Number.isFinite(res[i]) ? res[i] : null;
+            }
+          }
+        } else {
+          // classical decomposition: centered moving average trend (2xP for even period, P for odd period)
+          if (period % 2 === 1) {
+            const half = Math.floor(period / 2);
+            for (let i = 0; i < n; i++) {
+              const s0 = i - half;
+              const e0 = i + half;
+              if (s0 < 0 || e0 >= n) continue;
+              let sum = 0, ok = true;
+              for (let j = s0; j <= e0; j++) {
+                const v = vals[j];
+                if (v === null || !Number.isFinite(v)) { ok = false; break; }
+                sum += v;
+              }
+              if (ok) trend[i] = sum / period;
+            }
+          } else {
+            const half = period / 2;
+            for (let i = 0; i < n; i++) {
+              const s1 = i - half;
+              const e1 = s1 + period - 1;
+              const s2 = s1 + 1;
+              const e2 = s2 + period - 1;
+              if (s1 < 0 || e2 >= n) continue;
+              let sum1 = 0, ok1 = true;
+              for (let j = s1; j <= e1; j++) {
+                const v = vals[j];
+                if (v === null || !Number.isFinite(v)) { ok1 = false; break; }
+                sum1 += v;
+              }
+              let sum2 = 0, ok2 = true;
+              for (let j = s2; j <= e2; j++) {
+                const v = vals[j];
+                if (v === null || !Number.isFinite(v)) { ok2 = false; break; }
+                sum2 += v;
+              }
+              if (ok1 && ok2) trend[i] = (sum1 / period + sum2 / period) / 2;
+            }
+          }
+          const seasonAvg = new Array(period).fill(0);
+          const seasonCount = new Array(period).fill(0);
+          for (let i = 0; i < n; i++) {
+            if (trend[i] === null) continue;
+            const idx = i % period;
+            const v = vals[i];
+            if (v === null || !Number.isFinite(v)) continue;
+            const t = trend[i] as number;
+            const detrended = method === "multiplicative" ? (t !== 0 ? (v as number) / t : null) : ((v as number) - t);
+            if (detrended === null || !Number.isFinite(detrended)) continue;
+            seasonAvg[idx] += detrended;
+            seasonCount[idx]++;
+          }
+          for (let k = 0; k < period; k++) {
+            if (seasonCount[k] > 0) seasonAvg[k] /= seasonCount[k];
+          }
+          if (method === "additive") {
+            const m = seasonAvg.reduce((a, b) => a + b, 0) / period;
+            for (let k = 0; k < period; k++) seasonAvg[k] -= m;
+          } else {
+            const m = seasonAvg.reduce((a, b) => a + b, 0) / period;
+            if (m !== 0) for (let k = 0; k < period; k++) seasonAvg[k] /= m;
+          }
+          for (let i = 0; i < n; i++) {
+            seasonal[i] = seasonAvg[i % period];
+            const t = trend[i];
+            const se = seasonal[i];
+            const v = vals[i];
+            if (t === null || se === null || v === null || !Number.isFinite(v)) { residual[i] = null; continue; }
+            if (method === "multiplicative") {
+              residual[i] = (t * se !== 0) ? (v as number) / (t * se) : null;
+            } else {
+              residual[i] = (v as number) - t - se;
+            }
           }
         }
+
         const dateFeatures = { ...(e.date_features ?? {}) } as Record<string, unknown>;
         const toJson = (v: number | null) => (v === null || v === undefined ? null : (Number.isNaN(v) ? "NaN" : v));
         dateFeatures[`${targetColumn}_trend`] = trend.map(toJson);

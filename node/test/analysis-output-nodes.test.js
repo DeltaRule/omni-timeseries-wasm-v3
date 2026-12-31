@@ -153,3 +153,127 @@ test('output.download CSV respects includeMetadata=false for TimeSeriesSet', () 
   assert.match(content, /timestamp,value/);
   assert.match(content, /1000,10/);
 });
+
+test('transform.decompose adds trend/seasonal/residual columns (classical additive)', () => {
+  const exec = getExecutor('transform.decompose', 1);
+  assert.equal(typeof exec, 'function');
+  const values = [1,2,3,4,5,6,1,2,3,4,5,6];
+  const out = exec({
+    node: { id: 'dec1', kind: 'transform.decompose' },
+    inputs: { data: seriesSet([mkSeries('s', values.map((_,i)=>i+1), values)]) },
+    params: { targetColumn: 'value', method: 'additive', period: 6, model: 'classical' },
+  });
+  const s = out.data.series[0];
+  assert.ok(Array.isArray(s.date_features.value_trend));
+  assert.ok(Array.isArray(s.date_features.value_seasonal));
+  assert.ok(Array.isArray(s.date_features.value_residual));
+  assert.equal(s.date_features.value_trend.length, values.length);
+  // residual should reconstruct: value ~= trend + seasonal + residual where defined
+  for (let i = 0; i < values.length; i++) {
+    const t = s.date_features.value_trend[i];
+    const se = s.date_features.value_seasonal[i];
+    const r = s.date_features.value_residual[i];
+    if (t === null || se === null || r === null) continue;
+    assert.ok(Math.abs((t + se + r) - values[i]) < 1e-9);
+  }
+});
+
+test('transform.decompose even period uses centered 2xP moving average (no off-by-window error)', () => {
+  const exec = getExecutor('transform.decompose', 1);
+  // period 4 (even). For a simple linear ramp 1..8, centered 2x4 MA trend should be defined at interior points.
+  const values = [1,2,3,4,5,6,7,8];
+  const out = exec({
+    node: { id: 'dec2', kind: 'transform.decompose' },
+    inputs: { data: seriesSet([mkSeries('s', values.map((_,i)=>i+1), values)]) },
+    params: { method: 'additive', period: 4, model: 'classical' },
+  });
+  const trend = out.data.series[0].date_features.value_trend;
+  // For even period=4, centered 2x4 MA yields trend at indices 2..5 (0-based) for length 8
+  assert.equal(trend[0], null);
+  assert.equal(trend[1], null);
+  assert.notEqual(trend[2], null);
+  assert.notEqual(trend[5], null);
+  assert.equal(trend[6], null);
+  assert.equal(trend[7], null);
+  // linear ramp => trend should equal the value at centered positions
+  assert.ok(Math.abs(trend[2] - 3) < 1e-9);
+  assert.ok(Math.abs(trend[3] - 4) < 1e-9);
+  assert.ok(Math.abs(trend[4] - 5) < 1e-9);
+  assert.ok(Math.abs(trend[5] - 6) < 1e-9);
+});
+
+test('transform.decompose invalid period throws DECOMPOSE_INVALID_PERIOD', () => {
+  const exec = getExecutor('transform.decompose', 1);
+  assert.throws(() => exec({
+    node: { id: 'dec3', kind: 'transform.decompose' },
+    inputs: { data: seriesSet([mkSeries('s', [1,2,3], [1,2,3])]) },
+    params: { method: 'additive', period: 1, model: 'classical' },
+  }), (err) => err && err.code === 'DECOMPOSE_INVALID_PERIOD');
+});
+
+test('transform.anomaly zscore flags outlier and adds columns', () => {
+  const exec = getExecutor('transform.anomaly', 1);
+  assert.equal(typeof exec, 'function');
+  const values = [1,1,1,1,100,1,1,1];
+  const out = exec({
+    node: { id: 'a1', kind: 'transform.anomaly' },
+    inputs: { data: seriesSet([mkSeries('s', values.map((_,i)=>i+1), values)]) },
+    params: { targetColumn: 'value', method: 'zscore', threshold: 2 },
+  });
+  const s = out.data.series[0];
+  assert.ok(Array.isArray(s.date_features.value_anomaly_score));
+  assert.ok(Array.isArray(s.date_features.value_anomaly));
+  assert.equal(s.date_features.value_anomaly[4], 1);
+  assert.equal(s.date_features.value_anomaly[0], 0);
+});
+
+test('transform.anomaly invalid threshold throws ANOMALY_THRESHOLD_INVALID', () => {
+  const exec = getExecutor('transform.anomaly', 1);
+  assert.throws(() => exec({
+    node: { id: 'a2', kind: 'transform.anomaly' },
+    inputs: { data: seriesSet([mkSeries('s', [1,2,3], [1,2,3])]) },
+    params: { method: 'zscore', threshold: 0 },
+  }), (err) => err && err.code === 'ANOMALY_THRESHOLD_INVALID');
+});
+
+test('output.chart returns Chart spec and validates columns', () => {
+  const exec = getExecutor('output.chart', 1);
+  assert.equal(typeof exec, 'function');
+  const out = exec({
+    node: { id: 'c1', kind: 'output.chart' },
+    inputs: { data: seriesSet([mkSeries('s', [1,2,3], [10,20,30])]) },
+    params: { chartType: 'line', xColumn: 'time', yColumns: ['value'] },
+  });
+  assert.equal(out.chart.kind, 'Chart');
+  assert.equal(out.chart.chartType, 'line');
+  // rows/series are present depending on input shape; rows should contain the plotted data.
+  assert.ok(Array.isArray(out.chart.rows) || Array.isArray(out.chart.series));
+  const rows = out.chart.rows || [];
+  assert.ok(rows.length >= 1);
+});
+
+test('output.chart missing column throws CHART_COLUMN_MISSING', () => {
+  const exec = getExecutor('output.chart', 1);
+  assert.throws(() => exec({
+    node: { id: 'c2', kind: 'output.chart' },
+    inputs: { data: seriesSet([mkSeries('s', [1,2,3], [10,20,30])]) },
+    params: { chartType: 'line', xColumn: 'nope', yColumns: ['value'] },
+  }), (err) => err && err.code === 'CHART_COLUMN_MISSING');
+});
+
+test('meta.assert passes and fails with ASSERTION_FAILED', () => {
+  const exec = getExecutor('meta.assert', 1) ?? getExecutor('assert', 1);
+  assert.equal(typeof exec, 'function');
+  const ok = exec({
+    node: { id: 'as1', kind: 'meta.assert' },
+    inputs: { data: { kind: 'Table', row_count: 2, columns: [{ name: 'a', type: 'Float64', values: [1, 2] }], metadata: {} } },
+    params: { assertions: [{ column: 'a', operator: 'notNull' }], logLevel: 'info' },
+  });
+  assert.equal(ok.status.ok, true);
+
+  assert.throws(() => exec({
+    node: { id: 'as2', kind: 'meta.assert' },
+    inputs: { data: { kind: 'Table', row_count: 2, columns: [{ name: 'a', type: 'Float64', values: [1, null] }], metadata: {} } },
+    params: { assertions: [{ column: 'a', operator: 'notNull' }], logLevel: 'error' },
+  }), (err) => err && err.code === 'ASSERTION_FAILED');
+});
