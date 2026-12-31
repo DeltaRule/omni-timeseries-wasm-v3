@@ -5176,8 +5176,7 @@ function analyzeStatsNode(context) {
   const summaryRows = [];
   const perSeries = [];
 
-  for (const s of (input.series || [])) {
-    const key = seriesKeyOf(s);
+  const resolveColumnsForSeries = (s) => {
     const colName = s?.metadata?.source_column || 'value';
     let colsToAnalyze = [];
     if (columnsParam === 'all-numeric' || columnsParam === 'all' || columnsParam === null || columnsParam === undefined) {
@@ -5205,56 +5204,87 @@ function analyzeStatsNode(context) {
     } else {
       throw nodeFailCode(context, ERROR_STATS_UNSUPPORTED, 'columns must be "all-numeric" or an array of column names', { columns: columnsParam });
     }
+    return { colName, colsToAnalyze };
+  };
 
-    const getColumnValues = (col) => {
-      if (col === colName || col === 'value') return (s.values || []).slice();
-      if (s.date_features && Array.isArray(s.date_features[col])) return s.date_features[col].slice();
-      return [];
+  const getColumnValues = (s, col, colName) => {
+    if (col === colName || col === 'value') return (s.values || []).slice();
+    if (s.date_features && Array.isArray(s.date_features[col])) return s.date_features[col].slice();
+    return [];
+  };
+
+  const computeForValues = (arr) => {
+    const nums = arr.map(sampleNumber).filter((v) => v !== null && Number.isFinite(v));
+    const missing = arr.length - nums.length;
+    const compute = (name) => {
+      if (nums.length === 0 && name !== 'sum' && name !== 'count' && name !== 'missing') return null;
+      if (name === 'mean') return nums.reduce((a,b)=>a+b,0)/nums.length;
+      if (name === 'median') {
+        const sorted = nums.slice().sort((a,b)=>a-b);
+        const mid = Math.floor(sorted.length/2);
+        return sorted.length % 2 ? sorted[mid] : (sorted[mid-1]+sorted[mid])/2;
+      }
+      if (name === 'std') {
+        const m = nums.reduce((a,b)=>a+b,0)/nums.length;
+        return Math.sqrt(nums.reduce((a,b)=>a+(b-m)**2,0)/nums.length);
+      }
+      if (name === 'min') return Math.min(...nums);
+      if (name === 'max') return Math.max(...nums);
+      if (name === 'sum') return nums.reduce((a,b)=>a+b,0);
+      if (name === 'count') return nums.length;
+      if (name === 'missing') return missing;
+      return null;
     };
+    return { nums, compute };
+  };
 
-    for (const col of colsToAnalyze) {
-      const arr = getColumnValues(col);
-      const nums = arr.map(sampleNumber).filter((v) => v !== null && Number.isFinite(v));
-      const missing = arr.length - nums.length;
-      const compute = (name) => {
-        if (nums.length === 0 && name !== 'sum' && name !== 'count' && name !== 'missing') return null;
-        if (name === 'mean') return nums.reduce((a,b)=>a+b,0)/nums.length;
-        if (name === 'median') {
+  const pushStatsRows = (seriesKey, col, arr) => {
+    const { nums, compute } = computeForValues(arr);
+    for (const st of statsList) {
+      if (st === 'quantiles') {
+        for (const q of quantiles) {
           const sorted = nums.slice().sort((a,b)=>a-b);
-          const mid = Math.floor(sorted.length/2);
-          return sorted.length % 2 ? sorted[mid] : (sorted[mid-1]+sorted[mid])/2;
-        }
-        if (name === 'std') {
-          const m = nums.reduce((a,b)=>a+b,0)/nums.length;
-          return Math.sqrt(nums.reduce((a,b)=>a+(b-m)**2,0)/nums.length);
-        }
-        if (name === 'min') return Math.min(...nums);
-        if (name === 'max') return Math.max(...nums);
-        if (name === 'sum') return nums.reduce((a,b)=>a+b,0);
-        if (name === 'count') return nums.length;
-        if (name === 'missing') return missing;
-        return null;
-      };
-
-      for (const st of statsList) {
-        if (st === 'quantiles') {
-          for (const q of quantiles) {
-            const sorted = nums.slice().sort((a,b)=>a-b);
-            let val = null;
-            if (sorted.length) {
-              const idx = (sorted.length - 1) * Number(q);
-              const lo = Math.floor(idx);
-              const hi = Math.ceil(idx);
-              val = sorted[lo] + (sorted[hi]-sorted[lo])*(idx-lo);
-            }
-            summaryRows.push([groupBySeries ? key : 'all', col, `q${q}`, val]);
+          let val = null;
+          if (sorted.length) {
+            const idx = (sorted.length - 1) * Number(q);
+            const lo = Math.floor(idx);
+            const hi = Math.ceil(idx);
+            val = sorted[lo] + (sorted[hi]-sorted[lo])*(idx-lo);
           }
-        } else {
-          summaryRows.push([groupBySeries ? key : 'all', col, st, compute(st)]);
+          summaryRows.push([seriesKey, col, `q${q}`, val]);
         }
+      } else {
+        summaryRows.push([seriesKey, col, st, compute(st)]);
       }
     }
+  };
 
+  if (groupBySeries) {
+    for (const s of (input.series || [])) {
+      const key = seriesKeyOf(s);
+      const { colName, colsToAnalyze } = resolveColumnsForSeries(s);
+      for (const col of colsToAnalyze) {
+        pushStatsRows(key, col, getColumnValues(s, col, colName));
+      }
+    }
+  } else {
+    // Aggregate across all series: one row set per column labeled "all" (no per-series duplication).
+    const aggregated = new Map(); // col -> values[]
+    for (const s of (input.series || [])) {
+      const { colName, colsToAnalyze } = resolveColumnsForSeries(s);
+      for (const col of colsToAnalyze) {
+        if (!aggregated.has(col)) aggregated.set(col, []);
+        aggregated.get(col).push(...getColumnValues(s, col, colName));
+      }
+    }
+    for (const [col, arr] of aggregated.entries()) {
+      pushStatsRows('all', col, arr);
+    }
+  }
+
+  for (const s of (input.series || [])) {
+    const key = seriesKeyOf(s);
+    const colName = s?.metadata?.source_column || 'value';
     if (perSeriesFlag) {
       const vals = (s.values || []).map(sampleNumber).filter((v) => v !== null && Number.isFinite(v));
       const mean = vals.length ? vals.reduce((a,b)=>a+b,0)/vals.length : null;
@@ -5831,7 +5861,7 @@ function downloadNode(context) {
         const df = s?.date_features && typeof s.date_features === 'object' ? s.date_features : null;
         const n = Math.max(ts.length, vals.length, ...dateFeatureKeys.map((k) => Array.isArray(df?.[k]) ? df[k].length : 0));
         for (let i = 0; i < n; i++) {
-          const row = { timestamp: ts[i], series: seriesKeyOf(s), value: vals[i] };
+          const row = { timestamp: ts[i], series_id: seriesKeyOf(s), value: vals[i] };
           for (const k of dateFeatureKeys) {
             row[k] = Array.isArray(df?.[k]) ? df[k][i] : undefined;
           }

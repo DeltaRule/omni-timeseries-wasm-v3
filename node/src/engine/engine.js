@@ -76,6 +76,7 @@ const PASSTHROUGH_CODES = new Set([
   'CUSTOM_NODE_INVALID',
   'WORKFLOW_INVALID',
   'NODE_EXECUTION_FAILED',
+  'NODE_FAILED',
   'WORKER_FAILED',
   // Ticket-specified core data node error codes must surface unchanged.
   'TIME_COLUMN_MISSING',

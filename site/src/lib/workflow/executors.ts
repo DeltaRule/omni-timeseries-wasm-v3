@@ -771,8 +771,9 @@ function computeStat(values: number[], stat: string, quantiles: number[]): { sta
     case "std": return [{ stat: "std", value: finite.length ? std : null }];
     case "min": return [{ stat: "min", value: finite.length ? sorted[0] : null }];
     case "max": return [{ stat: "max", value: finite.length ? sorted[sorted.length - 1] : null }];
-    case "sum": return [{ stat: "sum", value: finite.length ? sum : null }];
-    case "count": return [{ stat: "count", value: values.length }];
+    // sum is 0 for empty (pandas-compatible); count is non-missing (finite) count.
+    case "sum": return [{ stat: "sum", value: sum }];
+    case "count": return [{ stat: "count", value: finite.length }];
     case "missing": return [{ stat: "missing", value: missing }];
     case "quantiles":
       return (quantiles.length ? quantiles : [0.25, 0.5, 0.75]).map((q) => ({
@@ -1170,8 +1171,7 @@ function curatedExecutor(
       const rows: Record<string, unknown>[] = [];
       const perSeriesOut: Record<string, unknown>[] = [];
 
-      entries.forEach((entry, idx) => {
-        const seriesKey = entry.name ?? `series-${idx}`;
+      const resolveColumnsForSeries = (entry: (typeof entries)[number]) => {
         const meta = (entry as any).metadata as Record<string, unknown> | undefined;
         const colName = (typeof meta?.source_column === "string" && meta.source_column) ? meta.source_column : "value";
         const dateFeatures = ((entry as any).date_features && typeof (entry as any).date_features === "object")
@@ -1213,22 +1213,51 @@ function curatedExecutor(
         } else {
           throw nodeError(NODE_ERROR.STATS_UNSUPPORTED, "columns must be \"all-numeric\" or an array of column names");
         }
+        return { colName, colsToAnalyze, getColumnValues };
+      };
 
-        for (const col of colsToAnalyze) {
-          const values = asNumberArray(getColumnValues(col));
-          for (const stat of statsList) {
-            const items = computeStat(values, stat, quantiles);
-            for (const item of items) {
-              rows.push({
-                seriesKey: groupBySeries ? seriesKey : "all",
-                column: col,
-                stat: item.stat,
-                value: item.value,
-              });
-            }
+      const pushStatsRows = (seriesKey: string, col: string, rawValues: unknown[]) => {
+        const values = asNumberArray(rawValues);
+        for (const stat of statsList) {
+          const items = computeStat(values, stat, quantiles);
+          for (const item of items) {
+            rows.push({
+              seriesKey,
+              column: col,
+              stat: item.stat,
+              value: item.value,
+            });
           }
         }
+      };
 
+      if (groupBySeries) {
+        entries.forEach((entry, idx) => {
+          const seriesKey = entry.name ?? `series-${idx}`;
+          const { colsToAnalyze, getColumnValues } = resolveColumnsForSeries(entry);
+          for (const col of colsToAnalyze) {
+            pushStatsRows(seriesKey, col, getColumnValues(col));
+          }
+        });
+      } else {
+        // Aggregate across all series: one row set per column labeled "all" (no per-series duplication).
+        const aggregated = new Map<string, unknown[]>();
+        entries.forEach((entry) => {
+          const { colsToAnalyze, getColumnValues } = resolveColumnsForSeries(entry);
+          for (const col of colsToAnalyze) {
+            if (!aggregated.has(col)) aggregated.set(col, []);
+            aggregated.get(col)!.push(...getColumnValues(col));
+          }
+        });
+        for (const [col, vals] of aggregated.entries()) {
+          pushStatsRows("all", col, vals);
+        }
+      }
+
+      entries.forEach((entry, idx) => {
+        const seriesKey = entry.name ?? `series-${idx}`;
+        const meta = (entry as any).metadata as Record<string, unknown> | undefined;
+        const colName = (typeof meta?.source_column === "string" && meta.source_column) ? meta.source_column : "value";
         if (perSeries) {
           const values = asNumberArray((entry.values ?? []) as unknown[]);
           const finite = values.filter((v) => Number.isFinite(v));
@@ -1748,10 +1777,16 @@ function curatedExecutor(
             const vals = Array.isArray(s?.values) ? s.values : [];
             const df = s?.date_features && typeof s.date_features === "object" ? (s.date_features as Record<string, unknown>) : null;
             const n = Math.max(ts.length, vals.length, ...dateFeatureKeys.map((k) => Array.isArray(df?.[k]) ? (df![k] as unknown[]).length : 0));
+            const seriesKey =
+              (typeof s?.name === "string" && s.name) ||
+              (typeof s?.metadata?.series_key === "string" && s.metadata.series_key) ||
+              (typeof s?.metadata?.source_column === "string" && s.metadata.source_column) ||
+              (typeof s?.metadata?.id === "string" && s.metadata.id) ||
+              `series-${si}`;
             for (let i = 0; i < n; i++) {
               const row: Record<string, unknown> = {
                 timestamp: ts[i],
-                series_id: s?.name ?? `series-${si}`,
+                series_id: seriesKey,
                 value: vals[i],
               };
               for (const k of dateFeatureKeys) {

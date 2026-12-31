@@ -54,6 +54,19 @@ export type NodeCategory =
   | 'Meta'
   | 'Custom';
 
+export interface RawWasmParam {
+  name: string;
+  rustType: string;
+  optional: boolean;
+}
+
+export interface RawFfiNode {
+  name: string;
+  description: string;
+  inputs: RawWasmParam[];
+  returnType: string | null;
+}
+
 export interface NodeManifest {
   name: string;
   version: number;
@@ -76,6 +89,12 @@ export interface NodeManifest {
     | { kind: 'Custom' };
   dynamicInputs?: DynamicPortSpec[];
   dynamicOutputs?: DynamicPortSpec[];
+  raw?: { params: RawWasmParam[]; returnType: string | null };
+}
+
+export interface RawWasmManifest extends NodeManifest {
+  source: { kind: 'RawWasm'; export: string };
+  raw: { params: RawWasmParam[]; returnType: string | null };
 }
 
 export interface PortRef {
@@ -418,3 +437,24 @@ export class WorkflowError extends Error {
 }
 export function workflowError(code: string, message: string, details?: Record<string, unknown>): WorkflowError;
 export function asWorkflowError(error: unknown, fallback?: string): WorkflowError;
+
+// Raw WASM node generation (from src/ffi.rs)
+export function parseFfiNodes(source: string): RawFfiNode[];
+export function rawWasmManifests(source?: string): RawWasmManifest[];
+export function rawManifestFromFfi(node: RawFfiNode): RawWasmManifest;
+export function returnPortType(returnType: string | null | undefined): PortType | null;
+export function mapPortType(rustType: string): PortType | null;
+export function executeRawWasmNode(
+  manifest: RawWasmManifest | NodeManifest,
+  node: { params?: Record<string, unknown> } | null | undefined,
+  inputs: Record<string, unknown>,
+  wasmModule: Record<string, unknown> | null | undefined,
+): Record<string, unknown>;
+export function buildRawWasmRegistry(source?: string): {
+  manifests: RawWasmManifest[];
+  get(name: string): RawWasmManifest | undefined;
+  list(): RawWasmManifest[];
+};
+export function rawArgument(rustType: string, value: unknown, name: string, optional?: boolean, columnSelector?: string): unknown;
+export function rawOutput(portType: PortType | 'JSON', returnType: string | null | undefined, result: unknown): Record<string, unknown>;
+export const RAW_FFI_PATH: string | null;
