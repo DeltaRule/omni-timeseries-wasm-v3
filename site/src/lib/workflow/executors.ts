@@ -11,7 +11,7 @@
 
 import type { TimeSeriesWasm } from "../wasm";
 import type { NodeExecutor, ExecutorContext } from "./runtime";
-import { nodeError, NODE_ERROR } from "./types";
+import { nodeError, NODE_ERROR, isNodeExecutionError } from "./types";
 import type { GraphNode, JsonValue } from "./types";
 
 export interface SampleSeries {
@@ -424,13 +424,13 @@ function extractTimestamps(value: unknown): BigInt64Array {
   if (value instanceof BigInt64Array) {
     return value;
   }
-  if (Array.isArray(value) && value.every((entry) => typeof entry === "bigint")) {
-    return BigInt64Array.from(value as bigint[]);
+  if (Array.isArray(value)) {
+    return BigInt64Array.from(value.map((entry) => coerceI64Value(entry)));
   }
   if (value && typeof value === "object" && Array.isArray((value as { series?: unknown }).series)) {
     const entries = seriesEntries(value);
     const timestamps = entries[0]?.timestamps_ms ?? [];
-    return BigInt64Array.from(timestamps.map((time) => BigInt(time)));
+    return BigInt64Array.from(timestamps.map((time) => coerceI64Value(time)));
   }
   if (typeof value === "bigint") {
     return BigInt64Array.from([value]);
@@ -438,7 +438,7 @@ function extractTimestamps(value: unknown): BigInt64Array {
   if (typeof value === "number") {
     return BigInt64Array.from([BigInt(Math.trunc(value))]);
   }
-  throw new Error("expected a time-series timestamps payload");
+  throw nodeError("NODE_FAILED", "expected an i64/timestamp array or time-series payload");
 }
 
 function extractValues(value: unknown): Float64Array {
@@ -627,7 +627,7 @@ export function rawArgument(
     if (optional) {
       return undefined;
     }
-    throw new Error(`missing required input ${portName}`);
+    throw nodeError("NODE_FAILED", `missing required raw WASM argument "${portName}"`);
   }
   switch (compactType(rustType)) {
     case "&[i64]":
@@ -1837,8 +1837,27 @@ function curatedExecutor(
       // Build a downloadable payload representation (no automatic download here; graph/CLI layer handles it).
       let content: string;
       let mime: string;
+      const stripMetadataDeep = (value: unknown): unknown => {
+        if (Array.isArray(value)) return value.map(stripMetadataDeep);
+        if (!value || typeof value !== "object") return value;
+        if (value instanceof BigInt64Array || value instanceof Float64Array || value instanceof Uint32Array || value instanceof Int32Array || value instanceof Uint8Array) return value;
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+          if (k === "metadata" || k === "meta") continue;
+          out[k] = stripMetadataDeep(v);
+        }
+        return out;
+      };
+
       if (format === "json") {
-        const payload = includeMetadata ? data : (data && typeof data === "object" && "rows" in (data as any) ? (data as any).rows : data);
+        let payload: unknown;
+        if (includeMetadata) {
+          payload = data;
+        } else if (data && typeof data === "object" && "rows" in (data as any) && Array.isArray((data as any).rows)) {
+          payload = (data as any).rows;
+        } else {
+          payload = stripMetadataDeep(data);
+        }
         content = JSON.stringify(jsonSafe(payload ?? null), null, 2);
         mime = "application/json";
       } else {
@@ -1977,7 +1996,9 @@ export function createLocalExecutor(options: LocalExecutorOptions): NodeExecutor
       throw nodeError(NODE_ERROR.WASM_EXPORT_NOT_FOUND, `WASM export ${manifest.name} is not available in this build`);
     }
     context.log("debug", `calling wasm.${manifest.name}`);
-    const args = raw.params.map((spec) => {
+    let args: unknown[];
+    try {
+      args = raw.params.map((spec) => {
       const compact = spec.rustType.replace(/\s+/g, "");
       const isArray =
         compact === "&[i64]" || compact === "Vec<i64>" || compact === "&[f64]" || compact === "Vec<f64>" ||
@@ -1999,7 +2020,19 @@ export function createLocalExecutor(options: LocalExecutorOptions): NodeExecutor
         : rawValue;
       return rawArgument(spec.rustType, selected, spec.name, spec.optional);
     });
-    const result = fn.apply(wasm, args);
+    } catch (error) {
+      if (isNodeExecutionError(error)) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      throw nodeError("NODE_FAILED", `raw WASM ${manifest.name} argument error: ${message}`);
+    }
+    let result: unknown;
+    try {
+      result = fn.apply(wasm, args);
+    } catch (error) {
+      if (isNodeExecutionError(error)) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      throw nodeError("NODE_FAILED", `raw WASM ${manifest.name} failed: ${message}`);
+    }
     const outputType = manifest.outputs[0]?.type ?? "JSON";
     return rawOutput(outputType, raw.returnType, result);
   };

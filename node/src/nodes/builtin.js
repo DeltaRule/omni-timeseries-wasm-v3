@@ -5561,7 +5561,7 @@ function decomposeNode(context) {
     if (model === 'stl') {
       const stlFn = core && typeof core.stl_decompose_series === 'function' ? core.stl_decompose_series : null;
       if (!stlFn) {
-        throw nodeFailCode(context, ERROR_CODES.NODE_FAILED, 'STL decomposition requires the WASM export stl_decompose_series to be available');
+        throw nodeFailCode(context, ERROR_CODES.WASM_EXPORT_NOT_FOUND, 'STL decomposition requires the WASM export stl_decompose_series to be available');
       }
       const ts = BigInt64Array.from((s.timestamps_ms ?? []).map((t) => BigInt(t)));
       const vs = Float64Array.from(vals.map((v) => (v === null || !Number.isFinite(v) ? Number.NaN : v)));
@@ -5898,8 +5898,27 @@ function downloadNode(context) {
     if (typeof v === 'number' && !Number.isFinite(v)) return null;
     return v;
   }));
+  const stripMetadataDeep = (value) => {
+    if (Array.isArray(value)) return value.map(stripMetadataDeep);
+    if (!value || typeof value !== 'object') return value;
+    if (value instanceof BigInt64Array || value instanceof Float64Array || value instanceof Uint32Array || value instanceof Int32Array || value instanceof Uint8Array) return value;
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k === 'metadata' || k === 'meta') continue;
+      out[k] = stripMetadataDeep(v);
+    }
+    return out;
+  };
+
   if (format === 'json') {
-    const payload = includeMetadata ? data : (data && typeof data === 'object' && Array.isArray(data.rows) ? data.rows : data);
+    let payload;
+    if (includeMetadata) {
+      payload = data;
+    } else if (data && typeof data === 'object' && Array.isArray(data.rows)) {
+      payload = data.rows;
+    } else {
+      payload = stripMetadataDeep(data);
+    }
     content = JSON.stringify(jsonSafe(payload ?? null), null, 2);
     mime = 'application/json';
   } else {

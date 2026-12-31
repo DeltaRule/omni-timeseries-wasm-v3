@@ -484,7 +484,10 @@ function selectArrayColumn(payload, columnName, compact) {
 }
 
 export function rawArgument(rustType, value, name, optional, columnSelector) {
-  if ((value === undefined || value === null) && optional) return undefined;
+  if (value === undefined || value === null) {
+    if (optional) return undefined;
+    throw new RawWasmNodeError('INPUT_NOT_FOUND', `raw WASM argument "${name}" is required`);
+  }
   const c = compactType(rustType);
   const selector = columnSelector ?? (name === 'timestamps_ms' ? 'time' : (name === 'values' ? 'value' : name));
   switch (c) {
@@ -502,10 +505,10 @@ export function rawArgument(rustType, value, name, optional, columnSelector) {
     }
     case '&[bool]': case 'Vec<bool>': return toBoolArray(selectArrayColumn(value, selector, c));
     case 'bool': return Boolean(value);
-    case 'i32': case 'u32': case 'usize': { const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new Error(`${name} must be a number`); return Math.trunc(n); }
-    case 'i64': case 'u64': { if (typeof value === 'bigint') return value; const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new Error(`${name} must be a number`); return BigInt(Math.trunc(n)); }
-    case 'f64': { const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new Error(`${name} must be a number`); return n; }
-    case '&str': case 'String': return value == null ? '' : String(value);
+    case 'i32': case 'u32': case 'usize': { const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new RawWasmNodeError('NODE_FAILED', `${name} must be a number`); return Math.trunc(n); }
+    case 'i64': case 'u64': { if (typeof value === 'bigint') return value; const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new RawWasmNodeError('NODE_FAILED', `${name} must be a number`); return BigInt(Math.trunc(n)); }
+    case 'f64': { const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new RawWasmNodeError('NODE_FAILED', `${name} must be a number`); return n; }
+    case '&str': case 'String': return String(value);
     case 'JsValue': return value;
     default: return value;
   }
@@ -600,7 +603,13 @@ export function executeRawWasmNode(manifest, node, inputs, wasmModule) {
     const rawValue = isArray
       ? (inputs?.[spec.name] !== undefined ? inputs[spec.name] : (node?.params?.[spec.name] !== undefined ? node.params[spec.name] : undefined))
       : (node?.params?.[spec.name] !== undefined ? node.params[spec.name] : inputs?.[spec.name]);
-    return rawArgument(spec.rustType, rawValue, spec.name, spec.optional, columnSelector);
+    try {
+      return rawArgument(spec.rustType, rawValue, spec.name, spec.optional, columnSelector);
+    } catch (e) {
+      if (e instanceof RawWasmNodeError) throw e;
+      const msg = e && e.message ? e.message : String(e);
+      throw new RawWasmNodeError('NODE_FAILED', `raw WASM ${manifest.name} argument ${spec.name}: ${msg}`);
+    }
   });
   let result;
   try {
