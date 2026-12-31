@@ -1287,20 +1287,20 @@ fn curated_nodes() -> Vec<NodeManifest> {
         curated(
             "output.download",
             Output,
-            "Terminal output: a JSON document offered for download.",
-            vec![port("json", Json, "Document to download")],
-            Vec::new(),
-            vec![param(
-                "filename",
-                ParamType::String,
-                true,
-                None,
-                "Suggested download filename",
-            )],
+            "Offer a payload for download. Browser triggers explicit download only; CLI writes automatically.",
+            vec![
+                optional_port("data", Json, "Payload to download (Table/TimeSeriesSet/Forecast/Residuals/Metrics/Analysis/JSON/Chart)"),
+                optional_port("json", Json, "Legacy JSON input (alias for data)"),
+            ],
+            vec![port("download", Json, "Download payload (content + metadata)")],
+            vec![
+                param("format", ParamType::Enum(vec!["csv".into(),"tsv".into(),"json".into()]), false, Some(JsonValue::from("json")), "Download format"),
+                param("fileName", ParamType::String, false, Some(JsonValue::from("download")), "File name"),
+                param("filename", ParamType::String, false, None, "Legacy filename alias"),
+                param("includeMetadata", ParamType::Boolean, false, Some(JsonValue::Bool(true)), "Include metadata"),
+            ],
             WorkBudget::Unbounded,
-            CancellationSupport::Unsupported {
-                reason: "terminal sinks do not compute".to_owned(),
-            },
+            CancellationSupport::Unsupported { reason: "download is a terminal sink".to_owned() },
         ),
         curated(
             "meta.constant",
@@ -2106,7 +2106,10 @@ fn curated_nodes() -> Vec<NodeManifest> {
             "download",
             Output,
             "Offer a payload for download. Browser triggers explicit download only; CLI writes automatically.",
-            vec![port("data", Json, "Payload to download (Table/TimeSeriesSet/Forecast/Residuals/Metrics/Analysis/JSON/Chart)")],
+            vec![
+                optional_port("data", Json, "Payload to download (Table/TimeSeriesSet/Forecast/Residuals/Metrics/Analysis/JSON/Chart)"),
+                optional_port("json", Json, "Legacy JSON input (alias for data)"),
+            ],
             vec![port("download", Json, "Download payload (content + metadata)")],
             vec![
                 param("format", ParamType::Enum(vec!["csv".into(),"tsv".into(),"json".into()]), false, Some(JsonValue::from("json")), "Download format"),

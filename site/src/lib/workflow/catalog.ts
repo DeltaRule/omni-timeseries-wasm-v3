@@ -225,22 +225,6 @@ export const CURATED_MANIFESTS: readonly NodeManifest[] = Object.freeze([
     [],
   ),
   curated(
-    "output.download",
-    "Output",
-    "Terminal output: a JSON document offered for download.",
-    [port("json", "JSON", "Document to download")],
-    [],
-    [
-      param(
-        "filename",
-        "String",
-        true,
-        undefined,
-        "Suggested download filename",
-      ),
-    ],
-  ),
-  curated(
     "meta.constant",
     "Meta",
     "Emit a constant JSON value.",
@@ -574,7 +558,10 @@ export const CURATED_MANIFESTS: readonly NodeManifest[] = Object.freeze([
     "download",
     "Output",
     "Offer a payload for download. Browser triggers explicit download only; CLI writes automatically.",
-    [port("data", "JSON", "Payload to download (Table/TimeSeriesSet/Forecast/Residuals/Metrics/Analysis/JSON/Chart)")],
+    [
+      port("data", "JSON", "Payload to download (Table/TimeSeriesSet/Forecast/Residuals/Metrics/Analysis/JSON/Chart)", true),
+      port("json", "JSON", "Legacy JSON input (alias for data)", true),
+    ],
     [port("download", "JSON", "Download payload (content + metadata)")],
     [
       param("format", "Enum(csv|tsv|json)", false, "json", "Download format"),
@@ -617,6 +604,7 @@ const SITE_ALIASES = new Map<string, string>([
   ["anomaly.detect", "transform.anomaly"],
   ["chart", "output.chart"],
   ["download", "download"],
+  ["output.download", "download"],
   ["assert", "meta.assert"],
   ["validate", "meta.assert"],
   ["log", "meta.assert"],

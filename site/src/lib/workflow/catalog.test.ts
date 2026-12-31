@@ -13,7 +13,9 @@ import {
 
 describe("node catalog", () => {
   it("contains the curated set plus every Advanced raw export", () => {
-    expect(CURATED_MANIFESTS).toHaveLength(39);
+    expect(CURATED_MANIFESTS).toHaveLength(38);
+    expect(getManifest("output.download")?.name).toBe("download");
+    expect(getManifest("download")?.params.some((p) => p.name === "format")).toBe(true);
     const advanced = NODE_CATALOG.filter(
       (manifest) => manifest.category === "Advanced",
     );

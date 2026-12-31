@@ -1131,7 +1131,6 @@ function curatedExecutor(
       return { json: tableRows(inputs.table) };
     case "output.table":
     case "output.dataset":
-    case "output.download":
       return { preview: Object.values(inputs)[0] };
     case "meta.constant":
       return { value: params.value ?? null };
@@ -1640,10 +1639,8 @@ function curatedExecutor(
         // Rows are normalized to {name,value}; expose that schema for validation.
         available = ["name", "value"];
         rows = Object.entries(values as Record<string, unknown>).map(([k, v]) => ({ name: k, value: v }));
-        if (!yColumns.length) {
-          // bar chart of metric values
-          return { chart: { kind: "Chart", chartType, xColumn: "name", yColumns: ["value"], lowerColumn, upperColumn, rows, yScale, legend, sourceKind: (rec as any).kind ?? "Metrics", data } };
-        }
+        // metrics source; xColumn/yColumns resolved by common path below
+
       } else if (rec && Array.isArray(rec.mean)) {
         // Forecast-like
         const mean = rec.mean as unknown[];
@@ -1691,6 +1688,9 @@ function curatedExecutor(
       }
 
       const finalY = yColumns.length ? yColumns : (available.includes("value") ? ["value"] : available.filter((c) => c !== resolvedXColumn && c !== "time" && c !== "timestamp").slice(0, 1));
+      const sourceKind = (rec && ((rec as any).kind === "Metrics" || ((rec as any).values && typeof (rec as any).values === "object" && !Array.isArray((rec as any).values) && !Array.isArray((rec as any).series) && !Array.isArray((rec as any).rows) && !Array.isArray((rec as any).mean))))
+        ? ((rec as any).kind ?? "Metrics")
+        : undefined;
       return {
         chart: {
           kind: "Chart",
@@ -1703,10 +1703,12 @@ function curatedExecutor(
           legend,
           rows,
           data,
+          ...(sourceKind ? { sourceKind } : {}),
         },
       };
     }
-    case "download": {
+    case "download":
+    case "output.download": {
       const data = inputs.data ?? inputs.json ?? Object.values(inputs)[0];
       const paramsRec = node.params as Record<string, unknown>;
       const format = String(paramsRec.format ?? "json").toLowerCase();

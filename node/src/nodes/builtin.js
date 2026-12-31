@@ -5954,15 +5954,7 @@ const EXECUTORS = {
   'convert.table_to_json': tableToJson,
   'output.table': (context) => sink(context, 'table'),
   'output.dataset': (context) => sink(context, 'dataset'),
-  'output.download': (context) => {
-    // Backward compat: legacy terminal sink form.
-    if (context.inputs.data === undefined && context.inputs.series === undefined && context.inputs.table === undefined && context.inputs.input === undefined) {
-      const port = context.inputs.json !== undefined ? 'json' : (Object.keys(context.inputs || {})[0] ?? 'json');
-      return sink(context, port);
-    }
-    // Full download behavior but legacy manifest declares no output ports.
-    throw new Error('DEBUG inputs=' + JSON.stringify(Object.keys(context.inputs||{})) + ' params=' + JSON.stringify(context.params));
-  },
+  'output.download': downloadNode,
   'meta.constant': constant,
   'meta.series_key': seriesKey,
 
