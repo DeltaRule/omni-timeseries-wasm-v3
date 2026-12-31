@@ -5163,6 +5163,12 @@ function analyzeStatsNode(context) {
   const columnsParam = params.columns ?? 'all-numeric';
   const statsList = Array.isArray(params.stats) ? params.stats : ['mean','median','std','min','max','sum','count','missing','quantiles'];
   const quantiles = Array.isArray(params.quantiles) ? params.quantiles : [0.25, 0.5, 0.75];
+  for (const q of quantiles) {
+    const n = typeof q === 'number' ? q : (typeof q === 'string' && q.trim() !== '' ? Number(q) : NaN);
+    if (!Number.isFinite(n) || n < 0 || n > 1) {
+      throw nodeFailCode(context, ERROR_STATS_UNSUPPORTED, `Invalid quantile: ${String(q)}`, { quantile: q });
+    }
+  }
   const perSeriesFlag = params.perSeries !== false;
   const groupBySeries = params.groupBySeries !== false;
 
@@ -5576,13 +5582,13 @@ function decomposeNode(context) {
           const sAdd = Number.isFinite(sea[i]) ? sea[i] : null;
           const tv = trend[i];
           const vv = vals[i];
-          if (tv === null || sAdd === null || vv === null || !Number.isFinite(vv) || tv === 0) {
-            seasonal[i] = sAdd;
+          if (tv === null || sAdd === null || !Number.isFinite(tv) || tv === 0) {
+            seasonal[i] = null;
             residual[i] = null;
           } else {
             const sMul = 1 + sAdd / tv;
             seasonal[i] = sMul;
-            residual[i] = (tv * sMul !== 0) ? vv / (tv * sMul) : null;
+            residual[i] = (vv !== null && Number.isFinite(vv) && (tv * sMul !== 0)) ? vv / (tv * sMul) : null;
           }
         }
       } else {

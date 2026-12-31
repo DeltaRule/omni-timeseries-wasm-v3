@@ -391,7 +391,7 @@ function seriesKeyOfSafe(series) {
   }
 }
 
-function selectArrayColumn(payload, columnName, compact) {
+function selectArrayColumn(payload, columnName, compact, explicit = false) {
   if (payload === undefined || payload === null) return payload;
   if (Array.isArray(payload) || isTypedArray(payload)) return payload;
   if (typeof payload !== 'object') return payload;
@@ -415,6 +415,15 @@ function selectArrayColumn(payload, columnName, compact) {
     let pick;
     if (exact || caseMatch) {
       pick = exact || caseMatch;
+    } else if (col && explicit) {
+      if (isTime) {
+        pick = timeCol ?? columns[0];
+      } else if (lower === 'value' || lower === 'values') {
+        pick = valueCol ?? firstNonTime ?? columns[0];
+      } else {
+        const available = columns.map((c) => String(c?.name ?? '')).filter(Boolean);
+        throw new RawWasmNodeError('NODE_FAILED', `Column "${col}" not found in table payload (available: ${available.join(', ') || '<none>'})`);
+      }
     } else if (isTime || wantI64) {
       pick = timeCol ?? columns[0];
     } else {
@@ -434,6 +443,14 @@ function selectArrayColumn(payload, columnName, compact) {
         const vals2 = rows.map((r) => (r && typeof r === 'object' ? r[key] : undefined));
         if (vals2.some((v) => v !== undefined)) return vals2;
       }
+      if (explicit) {
+        if (isTime || lower === 'value' || lower === 'values') {
+          // semantic selector - fall through to default resolution below
+        } else {
+          const available = rows.length && rows[0] && typeof rows[0] === 'object' ? Object.keys(rows[0]) : [];
+          throw new RawWasmNodeError('NODE_FAILED', `Column "${col}" not found in table rows (available: ${available.join(', ') || '<none>'})`);
+        }
+      }
     }
     if (rows.length && typeof rows[0] === 'object') {
       const keys = Object.keys(rows[0]);
@@ -452,6 +469,27 @@ function selectArrayColumn(payload, columnName, compact) {
       return s?.timestamps_ms ?? s?.timestamps ?? [];
     }
     const byName = series.find((s) => s && (s.name === col || s?.metadata?.source_column === col || s?.metadata?.column === col || seriesKeyOfSafe(s) === col));
+    if (col && explicit && !byName) {
+      const anyMatch = series.some((s) => {
+        if (!s || typeof s !== 'object') return false;
+        if (Array.isArray(s.columns) && s.columns.some((c) => c && (c.name === col || String(c.name ?? '').toLowerCase() === lower))) return true;
+        const df = s.date_features;
+        if (df && typeof df === 'object') {
+          if (Object.prototype.hasOwnProperty.call(df, col)) return true;
+          if (Object.keys(df).some((k) => k.toLowerCase() === lower)) return true;
+        }
+        if (Array.isArray(s[col])) return true;
+        return false;
+      });
+      if (!anyMatch) {
+        const isSemanticValue = (lower === 'value' || lower === 'values');
+        if (!isSemanticValue) {
+          const available = series.map((s) => s?.name ?? seriesKeyOfSafe(s) ?? s?.metadata?.source_column).filter((v) => typeof v === 'string');
+          throw new RawWasmNodeError('NODE_FAILED', `Column/series "${col}" not found in TimeSeriesSet payload (available series: ${available.join(', ') || '<none>'})`);
+        }
+        // semantic "value"/"values" selector: fall back to series values below
+      }
+    }
     const target = byName ?? series[0];
     if (target && typeof target === 'object') {
       if (Array.isArray(target.columns)) {
@@ -465,6 +503,36 @@ function selectArrayColumn(payload, columnName, compact) {
         if (dfKey) return df[dfKey];
       }
       if (col && Array.isArray(target[col])) return target[col];
+      if (col && explicit && byName) {
+        // Explicit selector matched a series name but that series has no matching named sub-column;
+        // fall back to the series values (the series itself was the selection).
+      } else if (col && explicit && !byName) {
+        // anyMatch was true but target (default) doesn't contain it; find the series that does.
+        const owner = series.find((s) => {
+          if (!s || typeof s !== 'object') return false;
+          if (Array.isArray(s.columns) && s.columns.some((c) => c && (c.name === col || String(c.name ?? '').toLowerCase() === lower))) return true;
+          const df2 = s.date_features;
+          if (df2 && typeof df2 === 'object') {
+            if (Object.prototype.hasOwnProperty.call(df2, col)) return true;
+            if (Object.keys(df2).some((k) => k.toLowerCase() === lower)) return true;
+          }
+          if (Array.isArray(s[col])) return true;
+          return false;
+        });
+        if (owner) {
+          if (Array.isArray(owner.columns)) {
+            const found = owner.columns.find((c) => c && (c.name === col || String(c.name ?? '').toLowerCase() === lower));
+            if (found && Array.isArray(found.values)) return found.values;
+          }
+          const df2 = owner.date_features;
+          if (df2 && typeof df2 === 'object') {
+            if (col && Object.prototype.hasOwnProperty.call(df2, col)) return df2[col];
+            const dfKey2 = col ? Object.keys(df2).find((k) => k.toLowerCase() === lower) : undefined;
+            if (dfKey2) return df2[dfKey2];
+          }
+          if (Array.isArray(owner[col])) return owner[col];
+        }
+      }
       // No explicit column match: only fall back to timestamps for explicit time selectors.
       // For non-time i64/f64 selectors, fall back to values to avoid misrouting.
       if (wantI64 && isTime) return target.timestamps_ms ?? target.timestamps ?? [];
@@ -477,6 +545,13 @@ function selectArrayColumn(payload, columnName, compact) {
   if (col) {
     const key = Object.keys(payload).find((k) => k.toLowerCase() === lower);
     if (key && Array.isArray(payload[key])) return payload[key];
+  }
+  if (col && explicit) {
+    const isSemantic = isTime || lower === 'value' || lower === 'values';
+    if (!isSemantic) {
+      const available = Object.keys(payload).filter((k) => Array.isArray(payload[k]));
+      throw new RawWasmNodeError('NODE_FAILED', `Column "${col}" not found in payload (available array fields: ${available.join(', ') || '<none>'})`);
+    }
   }
   if (isTime && Array.isArray(payload.timestamps_ms)) return payload.timestamps_ms;
   if (isTime && Array.isArray(payload.timestamps)) return payload.timestamps;
@@ -495,27 +570,28 @@ function selectArrayColumn(payload, columnName, compact) {
   return payload;
 }
 
-export function rawArgument(rustType, value, name, optional, columnSelector) {
+export function rawArgument(rustType, value, name, optional, columnSelector, explicitSelector = false) {
   if (value === undefined || value === null) {
     if (optional) return undefined;
     throw new RawWasmNodeError('INPUT_NOT_FOUND', `raw WASM argument "${name}" is required`);
   }
   const c = compactType(rustType);
   const selector = columnSelector ?? (name === 'timestamps_ms' ? 'time' : (name === 'values' ? 'value' : name));
+  const explicit = explicitSelector === true;
   switch (c) {
     case '&[i64]': case 'Vec<i64>': {
-      const arr = selectArrayColumn(value, selector, c);
+      const arr = selectArrayColumn(value, selector, c, explicit);
       return toI64Array(arr, name);
     }
     case '&[f64]': case 'Vec<f64>': {
-      const arr = selectArrayColumn(value, selector, c);
+      const arr = selectArrayColumn(value, selector, c, explicit);
       return toF64Array(arr, name);
     }
     case '&[u32]': case 'Vec<u32>': {
-      const arr = selectArrayColumn(value, selector, c);
+      const arr = selectArrayColumn(value, selector, c, explicit);
       return toU32Array(arr, name);
     }
-    case '&[bool]': case 'Vec<bool>': return toBoolArray(selectArrayColumn(value, selector, c));
+    case '&[bool]': case 'Vec<bool>': return toBoolArray(selectArrayColumn(value, selector, c, explicit));
     case 'bool': return Boolean(value);
     case 'i32': case 'u32': case 'usize': { const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new RawWasmNodeError('NODE_FAILED', `${name} must be a number`); return Math.trunc(n); }
     case 'i64': case 'u64': { if (typeof value === 'bigint') return value; const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new RawWasmNodeError('NODE_FAILED', `${name} must be a number`); return BigInt(Math.trunc(n)); }
@@ -609,6 +685,12 @@ export function executeRawWasmNode(manifest, node, inputs, wasmModule) {
     const isArray = isArrayRustType(spec.rustType);
     const selectorParam = `${spec.name}Column`;
     const manifestDefault = manifest.params?.find?.((p) => p.name === selectorParam)?.default;
+    const explicitSelector = isArray
+      && node?.params != null
+      && Object.prototype.hasOwnProperty.call(node.params, selectorParam)
+      && node.params[selectorParam] !== undefined
+      && node.params[selectorParam] !== null
+      && String(node.params[selectorParam]).trim() !== '';
     const columnSelector = isArray
       ? (node?.params?.[selectorParam] ?? manifestDefault ?? (spec.name === 'timestamps_ms' ? 'time' : 'value'))
       : undefined;
@@ -616,7 +698,7 @@ export function executeRawWasmNode(manifest, node, inputs, wasmModule) {
       ? (inputs?.[spec.name] !== undefined ? inputs[spec.name] : (node?.params?.[spec.name] !== undefined ? node.params[spec.name] : undefined))
       : (node?.params?.[spec.name] !== undefined ? node.params[spec.name] : inputs?.[spec.name]);
     try {
-      return rawArgument(spec.rustType, rawValue, spec.name, spec.optional, columnSelector);
+      return rawArgument(spec.rustType, rawValue, spec.name, spec.optional, columnSelector, explicitSelector);
     } catch (e) {
       if (e instanceof RawWasmNodeError) throw e;
       const msg = e && e.message ? e.message : String(e);
