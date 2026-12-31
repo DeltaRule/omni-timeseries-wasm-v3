@@ -20,7 +20,7 @@ export default defineConfig({
   webServer: {
     command: "npx vite --port 5199 --strictPort",
     url: "http://127.0.0.1:5199/workflow-e2e.html",
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: false,
     timeout: 120_000,
   },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],

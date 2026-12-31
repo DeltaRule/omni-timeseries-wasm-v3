@@ -2213,7 +2213,7 @@ mod tests {
             assert!(!manifest.docs_link.is_empty());
         }
         assert!(registry.curated().count() >= 15);
-        assert!(registry.raw_wasm().count() >= 90);
+        assert_eq!(registry.raw_wasm().count(), 91);
         assert!(registry
             .raw_wasm()
             .all(|manifest| manifest.category == NodeCategory::Advanced));

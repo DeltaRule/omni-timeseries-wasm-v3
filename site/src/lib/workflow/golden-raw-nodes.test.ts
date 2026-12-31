@@ -338,7 +338,7 @@ describe("golden raw WASM node definitions (per export)", () => {
   const manifests = rawWasmManifests();
 
   it("generates one manifest per WASM export with stable contract fields", () => {
-    expect(manifests.length).toBeGreaterThanOrEqual(88);
+    expect(manifests.length).toBe(91);
     const names = new Set<string>();
     for (const m of manifests) {
       expect(m.category).toBe("Advanced");

@@ -341,7 +341,7 @@ const registry = buildRawWasmRegistry(ffiSource);
 const parsed = parseFfiNodes(ffiSource);
 
 test('raw WASM generator covers every ffi export', () => {
-  assert.ok(parsed.length > 0, 'should discover wasm exports from ffi.rs');
+  assert.equal(parsed.length, 91, 'should discover all 91 wasm exports from ffi.rs');
   assert.equal(manifests.length, parsed.length);
   const names = new Set();
   for (const m of manifests) {

@@ -287,6 +287,48 @@ describe("local executor", () => {
     expect(forecast.metrics).toBeDefined();
   });
 
+  it("scores a forecast with evaluate.mae", async () => {
+    const executor = createLocalExecutor({});
+    const series = {
+      kind: "TimeSeriesSet",
+      series: [
+        {
+          timestamps_ms: [1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n],
+          values: [1, 2, 3, 4, 5, 6, 7, 8],
+        },
+      ],
+    };
+    const model = await executor(
+      node("model.ar", { order: 1 }),
+      { series },
+      context(getManifest("model.ar") as NodeManifest),
+    );
+    const forecast = await executor(
+      node("forecast.ar", { horizon: 2 }),
+      { series, model: model.model },
+      context(getManifest("forecast.ar") as NodeManifest),
+    );
+    const scored = await executor(
+      node("evaluate.mae", {}),
+      { forecast: forecast.forecast },
+      context(getManifest("evaluate.mae") as NodeManifest),
+    );
+    expect((scored.metrics as { kind: string }).kind).toBe("Metrics");
+    expect((scored.metrics as any).values).toBeDefined();
+    expect(typeof (scored.metrics as any).values.mae).toBe("number");
+  });
+
+  it("summarises a metrics record with metrics.summary", async () => {
+    const executor = createLocalExecutor({});
+    const metrics = { kind: "Metrics", values: { mae: 1.5, rmse: 2, mape: 10 } };
+    const summary = await executor(
+      node("metrics.summary", {}),
+      { metrics },
+      context(getManifest("metrics.summary") as NodeManifest),
+    );
+    expect(summary).toEqual({ summary: { mae: 1.5, rmse: 2, mape: 10 } });
+  });
+
   it("feeds column-oriented raw Table outputs into convert.table_to_json", async () => {
     const executor = createLocalExecutor({});
     const result = await executor(

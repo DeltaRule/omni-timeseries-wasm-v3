@@ -19,7 +19,7 @@ describe("node catalog", () => {
     const advanced = NODE_CATALOG.filter(
       (manifest) => manifest.category === "Advanced",
     );
-    expect(advanced.length).toBeGreaterThanOrEqual(88);
+    expect(advanced.length).toBe(91);
     expect(NODE_CATALOG.length).toBe(CURATED_MANIFESTS.length + advanced.length);
     expect(new Set(NODE_CATALOG.map((manifest) => manifest.name)).size).toBe(
       NODE_CATALOG.length,

@@ -78,7 +78,7 @@ describe("ffi catalog", () => {
 
   it("generates one Advanced manifest per real WASM export", () => {
     const parsed = parseFfiNodes(ffiSource);
-    expect(parsed.length).toBeGreaterThanOrEqual(88);
+    expect(parsed.length).toBe(91);
     const manifests = rawWasmManifests();
     expect(manifests).toHaveLength(parsed.length);
     for (const manifest of manifests) {
