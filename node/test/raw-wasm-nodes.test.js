@@ -154,15 +154,14 @@ for (const manifest of manifests) {
   });
 }
 
-const wasmSkipReason = !wasm ? (wasmLoadError?.message ?? 'no wasm build') : false;
-test('real WASM module is available for golden comparison', { skip: wasmSkipReason }, () => {
+test('real WASM module is available for golden comparison', () => {
   assert.equal(wasmLoadError, null, `WASM load failed: ${wasmLoadError?.message ?? wasmLoadError}`);
-  assert.ok(wasm, 'WASM module must be loaded for golden tests');
+  assert.ok(wasm, 'WASM module must be loaded for golden tests. Build with: wasm-pack build --target nodejs --out-dir /tmp/tswasm-node --dev');
 });
 
 for (const manifest of manifests) {
-  test(`raw node golden (direct WASM) execution: ${manifest.name}`, { skip: !wasm ? (wasmLoadError?.message ?? 'no wasm build') : false }, () => {
-    assert.ok(wasm, `WASM module required: ${wasmLoadError?.message ?? 'missing'}`);
+  test(`raw node golden (direct WASM) execution: ${manifest.name}`, () => {
+    assert.ok(wasm, `WASM module required: ${wasmLoadError?.message ?? 'missing'}. Build with: wasm-pack build --target nodejs --out-dir /tmp/tswasm-node --dev`);
     const directFn = wasm[manifest.name];
     assert.equal(typeof directFn, 'function', `missing wasm export ${manifest.name}`);
 
@@ -282,8 +281,8 @@ test('raw WASM manifests are registered in the Node registry (every export)', ()
   }
 });
 
-test('raw WASM node executes through engine with configured wasm module (golden sample)', { skip: !wasm ? (wasmLoadError?.message ?? 'no wasm build') : false }, async () => {
-  assert.ok(wasm, `WASM module required: ${wasmLoadError?.message ?? 'missing'}`);
+test('raw WASM node executes through engine with configured wasm module (golden sample)', async () => {
+  assert.ok(wasm, `WASM module required: ${wasmLoadError?.message ?? 'missing'}. Build with: wasm-pack build --target nodejs --out-dir /tmp/tswasm-node --dev`);
   const name = manifests.find((m) => m.name === 'mean')?.name ?? manifests[0].name;
   const manifest = getNodeManifest(name);
   assert.ok(manifest);

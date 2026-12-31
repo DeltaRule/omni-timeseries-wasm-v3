@@ -345,17 +345,27 @@ function errorMetrics(actual: number[], predicted: number[]) {
 }
 
 function longTable(entries: SeriesEntry[]): unknown {
-  const rows: Record<string, unknown>[] = [];
+  const timestamps: unknown[] = [];
+  const seriesIds: unknown[] = [];
+  const values: unknown[] = [];
   entries.forEach((entry, seriesIndex) => {
+    const sid = entry.name ?? `series-${seriesIndex}`;
     entry.timestamps_ms.forEach((time, index) => {
-      rows.push({
-        timestamp: Number(time),
-        series_id: entry.name ?? `series-${seriesIndex}`,
-        value: entry.values[index],
-      });
+      timestamps.push(typeof time === "bigint" ? Number(time) : time);
+      seriesIds.push(sid);
+      values.push(entry.values[index] ?? null);
     });
   });
-  return { kind: "Table", rows };
+  return {
+    kind: "Table",
+    row_count: values.length,
+    columns: [
+      { name: "timestamp", type: "Int64", values: timestamps },
+      { name: "series_id", type: "Utf8", values: seriesIds },
+      { name: "value", type: "Float64", values },
+    ],
+    metadata: {},
+  };
 }
 
 function tableRows(value: unknown): Record<string, unknown>[] {
@@ -1303,8 +1313,14 @@ function curatedExecutor(
         }
       });
 
+      const summaryColumns = [
+        { name: "seriesKey", type: "Utf8", values: rows.map((r) => r.seriesKey) },
+        { name: "column", type: "Utf8", values: rows.map((r) => r.column) },
+        { name: "stat", type: "Utf8", values: rows.map((r) => r.stat) },
+        { name: "value", type: "Float64", values: rows.map((r) => (r.value === null || r.value === undefined ? null : Number(r.value))) },
+      ];
       return {
-        summary: { kind: "Table", columns: ["seriesKey", "column", "stat", "value"], rows },
+        summary: { kind: "Table", row_count: rows.length, columns: summaryColumns, metadata: {} },
         analysis: { kind: "Analysis", perSeries: perSeriesOut, groupBySeries },
       };
     }
@@ -1893,7 +1909,12 @@ function curatedExecutor(
             const vals = Array.isArray(s?.values) ? s.values : [];
             const df = s?.date_features && typeof s.date_features === "object" ? (s.date_features as Record<string, unknown>) : null;
             const n = Math.max(ts.length, vals.length, ...dateFeatureKeys.map((k) => Array.isArray(df?.[k]) ? (df![k] as unknown[]).length : 0));
+            const keyPairs = Array.isArray(s?.metadata?.key) ? (s.metadata.key as unknown[]) : null;
+            const canonicalKey = keyPairs && keyPairs.length > 0
+              ? keyPairs.map((p: any) => Array.isArray(p) ? `${String(p[0] ?? "")}=${String(p[1] ?? "")}` : String(p)).join("|")
+              : "";
             const seriesKey =
+              canonicalKey ||
               (typeof s?.name === "string" && s.name) ||
               (typeof s?.metadata?.series_key === "string" && s.metadata.series_key) ||
               (typeof s?.metadata?.source_column === "string" && s.metadata.source_column) ||

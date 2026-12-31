@@ -224,14 +224,17 @@ describe("golden raw WASM node definitions (per export)", () => {
   });
 });
 
-const describeWithWasm = hasRealWasm ? describe : describe.skip;
-
-describeWithWasm("golden raw WASM node execution vs direct WASM (per export)", () => {
+describe("golden raw WASM node execution vs direct WASM (per export)", () => {
   let wasm: TimeSeriesWasm;
   const manifests = rawWasmManifests();
 
   beforeAll(async () => {
-    if (!hasRealWasm) return;
+    if (!hasRealWasm) {
+      throw new Error(
+        `Real WASM build is required for golden execution tests. Searched: ${wasmCandidates.join(", ")}. ` +
+        `Build with: wasm-pack build --target web --out-dir /tmp/tswasm-web --dev`
+      );
+    }
     const glueUrl = pathToFileURL(wasmGluePath).href;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const glue: any = await import(/* @vite-ignore */ glueUrl);

@@ -65,7 +65,7 @@ describe("raw WASM argument mapping", () => {
     ).toThrow(/Table, TimeSeriesSet or Dataset/);
     expect(rawArgument("&[f64]", undefined, "values", true)).toBeUndefined();
     expect(() => rawArgument("&[f64]", undefined, "values", false)).toThrow(
-      /missing required input values/,
+      /missing required raw WASM argument "values"/,
     );
   });
 
@@ -225,7 +225,12 @@ describe("local executor", () => {
       { series: SERIES },
       context(getManifest("convert.timeseries_to_table") as NodeManifest),
     );
-    expect((table.table as { rows: unknown[] }).rows).toHaveLength(3);
+    const t = table.table as any;
+    const rowCount = t.row_count ?? t.rows?.length ?? 0;
+    expect(rowCount).toBe(3);
+    // Canonical columnar table shape
+    expect(Array.isArray(t.columns)).toBe(true);
+    expect(t.columns.map((c: any) => c.name)).toEqual(["timestamp", "series_id", "value"]);
 
     const key = await executor(
       node("meta.series_key", { labels: { b: "2", a: "1" } }),

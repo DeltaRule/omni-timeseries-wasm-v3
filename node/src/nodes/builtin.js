@@ -5946,14 +5946,21 @@ function downloadNode(context) {
           if (!seen.has(k)) { seen.add(k); dateFeatureKeys.push(k); }
         }
       }
-      for (const s of seriesList) {
+      for (let si = 0; si < seriesList.length; si++) {
+        const s = seriesList[si];
         const ts = s.timestamps_ms || [];
         const vals = s.values || [];
         const df = s?.date_features && typeof s.date_features === 'object' ? s.date_features : null;
         const n = Math.max(ts.length, vals.length, ...dateFeatureKeys.map((k) => Array.isArray(df?.[k]) ? df[k].length : 0));
+        const sid = seriesKeyOf(s)
+          || (typeof s?.name === 'string' && s.name)
+          || (typeof s?.metadata?.series_key === 'string' && s.metadata.series_key)
+          || (typeof s?.metadata?.source_column === 'string' && s.metadata.source_column)
+          || (typeof s?.metadata?.id === 'string' && s.metadata.id)
+          || `series-${si}`;
         for (let i = 0; i < n; i++) {
           const row = { timestamp: ts[i] };
-          if (includeMetadata) row.series_id = seriesKeyOf(s);
+          if (includeMetadata) row.series_id = sid;
           row.value = vals[i];
           for (const k of dateFeatureKeys) {
             row[k] = Array.isArray(df?.[k]) ? df[k][i] : undefined;

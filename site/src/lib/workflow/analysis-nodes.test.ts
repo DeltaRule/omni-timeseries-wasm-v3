@@ -24,9 +24,16 @@ describe("analysis/output node executors", () => {
     const summary: any = (out as any).summary;
     const analysis: any = (out as any).analysis;
     expect(summary.kind).toBe("Table");
-    expect(summary.columns).toEqual(["seriesKey", "column", "stat", "value"]);
-    expect(summary.rows.some((r: any) => r.stat === "mean")).toBe(true);
-    expect(summary.rows.some((r: any) => r.stat === "q0.5")).toBe(true);
+    // Canonical columnar Table shape (consistent with Node runtime).
+    expect(summary.row_count).toBeGreaterThan(0);
+    expect(summary.columns.map((c: any) => c.name)).toEqual(["seriesKey", "column", "stat", "value"]);
+    const rows = Array.from({ length: summary.row_count }, (_: unknown, i: number) => {
+      const r: any = {};
+      for (const c of summary.columns) r[c.name] = c.values[i];
+      return r;
+    });
+    expect(rows.some((r: any) => r.stat === "mean")).toBe(true);
+    expect(rows.some((r: any) => r.stat === "q0.5")).toBe(true);
     expect(analysis.kind).toBe("Analysis");
     expect(Array.isArray(analysis.perSeries)).toBe(true);
     expect(analysis.perSeries[0].history.mean).toBe(3.5);

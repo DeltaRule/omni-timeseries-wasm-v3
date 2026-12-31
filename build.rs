@@ -34,12 +34,18 @@ fn main() {
         .expect("write generated raw_nodes.rs");
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "declarative parser keeps the full node extraction flow cohesive"
+)]
 fn parse_nodes(source: &str) -> Vec<RawNode> {
     let mut nodes = Vec::new();
     let mut search_from = 0;
     while let Some(relative) = source[search_from..].find("#[wasm_bindgen") {
         let attr_start = search_from + relative;
-        let line_start = source[..attr_start].rfind('\n').map_or(0, |index| index + 1);
+        let line_start = source[..attr_start]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
         let prefix = source[line_start..attr_start].trim();
         if !prefix.is_empty() {
             search_from = attr_start + "#[wasm_bindgen".len();
@@ -66,7 +72,10 @@ fn parse_nodes(source: &str) -> Vec<RawNode> {
         };
         let fn_start = attr_end + fn_offset;
         let rest = &source[fn_start + "pub fn ".len()..];
-        let Some(paren) = rest.find('(') else { search_from = fn_start; continue; };
+        let Some(paren) = rest.find('(') else {
+            search_from = fn_start;
+            continue;
+        };
         let rust_name = rest[..paren].trim().to_owned();
         let name = js_name.unwrap_or_else(|| rust_name.clone());
         let (params_text, after_params) = take_balanced(rest, paren, '(', ')');
@@ -79,61 +88,104 @@ fn parse_nodes(source: &str) -> Vec<RawNode> {
             let is_array = is_array_rust_type(&rust_type);
             if is_array {
                 let port_type = port_type_or_json(&rust_type);
-                let default = if pname == "timestamps_ms" { "time" } else { "value" };
+                let default = if pname == "timestamps_ms" {
+                    "time"
+                } else {
+                    "value"
+                };
                 params.push(RawParam {
                     name: format!("{pname}Column"),
                     param_type: "String".to_owned(),
                     required: !optional,
                     default: default.to_owned(),
-                    description: format!("Column selector for Rust array parameter `{pname}: {rust_type}`"),
+                    description: format!(
+                        "Column selector for Rust array parameter `{pname}: {rust_type}`"
+                    ),
                 });
                 inputs.push(RawPort {
-                    name: pname.clone(),
+                    name: pname,
                     port_type,
                     optional,
                     //description
                 });
             } else {
+                let description = format!("Rust parameter `{pname}: {rust_type}`");
                 params.push(RawParam {
-                    name: pname.clone(),
+                    name: pname,
                     param_type: scalar_param_type(&rust_type).to_owned(),
                     required: !optional,
                     default: "__none__".to_owned(),
-                    description: format!("Rust parameter `{pname}: {rust_type}`"),
+                    description,
                 });
             }
         }
         let outputs = match map_return(&return_text) {
-            Some(port_type) => vec![RawPort { name: "output".to_owned(), port_type, optional: false }],
+            Some(port_type) => vec![RawPort {
+                name: "output".to_owned(),
+                port_type,
+                optional: false,
+            }],
             None => Vec::new(),
         };
-        let sig = format!("{name}({}){}",
-            split_top_level(&params_text).into_iter().map(|p| {
-                let (pn, rt, _)=parse_param_parts(&p,&name); format!("{pn}: {rt}")
-            }).collect::<Vec<_>>().join(", "),
-            if return_text.is_empty() { String::new() } else { format!(" -> {return_text}") }
+        let sig = format!(
+            "{name}({}){}",
+            split_top_level(&params_text)
+                .into_iter()
+                .map(|p| {
+                    let (pn, rt, _) = parse_param_parts(&p, &name);
+                    format!("{pn}: {rt}")
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            if return_text.is_empty() {
+                String::new()
+            } else {
+                format!(" -> {return_text}")
+            }
         );
         let mut description = if description_base.is_empty() {
             format!("Raw WASM export `{name}` (signature generated from src/ffi.rs).")
-        } else { description_base };
+        } else {
+            description_base
+        };
         if name != rust_name {
             description = format!("{description} (Rust: {rust_name})");
         }
         description = format!("{description}\n\nSignature: {sig}");
-        nodes.push(RawNode { name, description, inputs, outputs, params });
+        nodes.push(RawNode {
+            name,
+            description,
+            inputs,
+            outputs,
+            params,
+        });
         search_from = fn_start + "pub fn ".len() + paren + params_text.len() + 1;
     }
     nodes
 }
 
-fn take_balanced_from(text: &str, open_index: usize, open: char, close: char) -> Option<(String, usize)> {
+fn take_balanced_from(
+    text: &str,
+    open_index: usize,
+    open: char,
+    close: char,
+) -> Option<(String, usize)> {
     let mut depth = 0_usize;
     let mut index = open_index;
     let mut content_start = open_index + open.len_utf8();
     while index < text.len() {
         let ch = text[index..].chars().next()?;
-        if ch == open { depth += 1; if depth == 1 { content_start = index + ch.len_utf8(); } }
-        else if ch == close { depth -= 1; if depth == 0 { return Some((text[content_start..index].to_owned(), index + ch.len_utf8())); } }
+        if ch == open {
+            depth += 1;
+            if depth == 1 {
+                content_start = index + ch.len_utf8();
+            }
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((text[content_start..index].to_owned(), index + ch.len_utf8()));
+            }
+        }
         index += ch.len_utf8();
     }
     None
@@ -145,13 +197,21 @@ fn parse_js_name(attr_inner: &str) -> Option<String> {
     let rest = rest.strip_suffix(')')?;
     for part in split_top_level(rest) {
         let part = part.trim();
-        let Some((k, v)) = part.split_once('=') else { continue; };
-        if k.trim() != "js_name" { continue; }
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k.trim() != "js_name" {
+            continue;
+        }
         let v = v.trim();
-        let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        let v = v
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
             .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
             .unwrap_or(v);
-        if !v.is_empty() { return Some(v.to_owned()); }
+        if !v.is_empty() {
+            return Some(v.to_owned());
+        }
     }
     None
 }
@@ -161,24 +221,46 @@ fn doc_summary(source: &str, attr_start: usize) -> String {
     let mut lines = source[..attr_start].lines().rev();
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
-        if trimmed.is_empty() { continue; }
-        if let Some(doc) = trimmed.strip_prefix("///") { docs.push(doc.trim()); continue; }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(doc) = trimmed.strip_prefix("///") {
+            docs.push(doc.trim());
+            continue;
+        }
         if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
             let mut balance = bracket_balance(trimmed);
-            while balance > 0 { let Some(next) = lines.next() else { break }; balance += bracket_balance(next.trim()); }
+            while balance > 0 {
+                let Some(next) = lines.next() else { break };
+                balance += bracket_balance(next.trim());
+            }
             continue;
         }
         let mut balance = bracket_balance(trimmed);
         if balance < 0 {
             let mut block = vec![trimmed];
-            while balance < 0 { let Some(next) = lines.next() else { break }; block.push(next.trim()); balance += bracket_balance(next.trim()); }
-            if block.last().is_some_and(|line| line.starts_with("#[")) { continue; }
+            while balance < 0 {
+                let Some(next) = lines.next() else { break };
+                block.push(next.trim());
+                balance += bracket_balance(next.trim());
+            }
+            if block.last().is_some_and(|line| line.starts_with("#[")) {
+                continue;
+            }
         }
         break;
     }
     docs.reverse();
     let mut summary = String::new();
-    for doc in docs { if doc.is_empty() { break; } if !summary.is_empty() { summary.push(' '); } summary.push_str(doc); }
+    for doc in docs {
+        if doc.is_empty() {
+            break;
+        }
+        if !summary.is_empty() {
+            summary.push(' ');
+        }
+        summary.push_str(doc);
+    }
     summary
 }
 
@@ -190,10 +272,25 @@ fn bracket_balance(line: &str) -> i32 {
         match bytes[index] {
             b'[' => balance += 1,
             b']' => balance -= 1,
-            b'"' => { index += 1; while index < bytes.len() { match bytes[index] { b'\\' => index += 2, b'"' => break, _ => index += 1 } } }
+            b'"' => {
+                index += 1;
+                while index < bytes.len() {
+                    match bytes[index] {
+                        b'\\' => index += 2,
+                        b'"' => break,
+                        _ => index += 1,
+                    }
+                }
+            }
             b'\'' => {
-                if bytes.get(index + 1) == Some(&b'\\') { index += 2; while index < bytes.len() && bytes[index] != b'\'' { index += 1; } }
-                else if bytes.get(index + 2) == Some(&b'\'') { index += 2; }
+                if bytes.get(index + 1) == Some(&b'\\') {
+                    index += 2;
+                    while index < bytes.len() && bytes[index] != b'\'' {
+                        index += 1;
+                    }
+                } else if bytes.get(index + 2) == Some(&b'\'') {
+                    index += 2;
+                }
             }
             _ => {}
         }
@@ -209,8 +306,20 @@ fn take_balanced(text: &str, open_index: usize, open: char, close: char) -> (Str
     let mut content_start = open_index + open.len_utf8();
     while index < bytes.len() {
         let ch = text[index..].chars().next().expect("valid char boundary");
-        if ch == open { depth += 1; if depth == 1 { content_start = index + ch.len_utf8(); } }
-        else if ch == close { depth -= 1; if depth == 0 { return (text[content_start..index].to_owned(), &text[index + ch.len_utf8()..]); } }
+        if ch == open {
+            depth += 1;
+            if depth == 1 {
+                content_start = index + ch.len_utf8();
+            }
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return (
+                    text[content_start..index].to_owned(),
+                    &text[index + ch.len_utf8()..],
+                );
+            }
+        }
         index += ch.len_utf8();
     }
     panic!("unbalanced {open}{close} in WASM export signature");
@@ -218,7 +327,9 @@ fn take_balanced(text: &str, open_index: usize, open: char, close: char) -> (Str
 
 fn parse_return(after_params: &str) -> String {
     let trimmed = after_params.trim_start();
-    let Some(rest) = trimmed.strip_prefix("->") else { return String::new(); };
+    let Some(rest) = trimmed.strip_prefix("->") else {
+        return String::new();
+    };
     let rest = rest.trim_start();
     let mut depth = 0_usize;
     for (index, ch) in rest.char_indices() {
@@ -240,20 +351,30 @@ fn split_top_level(text: &str) -> Vec<String> {
         match ch {
             '<' | '(' | '[' => depth += 1,
             '>' | ')' | ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => { parts.push(text[start..index].trim().to_owned()); start = index + 1; }
+            ',' if depth == 0 => {
+                parts.push(text[start..index].trim().to_owned());
+                start = index + 1;
+            }
             _ => {}
         }
     }
     let tail = text[start..].trim();
-    if !tail.is_empty() { parts.push(tail.to_owned()); }
+    if !tail.is_empty() {
+        parts.push(tail.to_owned());
+    }
     parts
 }
 
 fn parse_param_parts(param: &str, export: &str) -> (String, String, bool) {
-    let (name, ty) = param.split_once(':').unwrap_or_else(|| panic!("parameter {param:?} of {export} has no type"));
+    let (name, ty) = param
+        .split_once(':')
+        .unwrap_or_else(|| panic!("parameter {param:?} of {export} has no type"));
     let name = name.trim().trim_start_matches("mut ").trim().to_owned();
     let ty = ty.trim().to_owned();
-    let (ty, optional) = match ty.strip_prefix("Option<").and_then(|rest| rest.strip_suffix('>')) {
+    let (ty, optional) = match ty
+        .strip_prefix("Option<")
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
         Some(inner) => (inner.trim().to_owned(), true),
         None => (ty, false),
     };
@@ -261,10 +382,22 @@ fn parse_param_parts(param: &str, export: &str) -> (String, String, bool) {
 }
 
 fn is_array_rust_type(rust_type: &str) -> bool {
-    matches!(compact(rust_type).as_str(), "&[i64]"|"Vec<i64>"|"&[f64]"|"Vec<f64>"|"&[u32]"|"Vec<u32>"|"&[bool]"|"Vec<bool>")
+    matches!(
+        compact(rust_type).as_str(),
+        "&[i64]"
+            | "Vec<i64>"
+            | "&[f64]"
+            | "Vec<f64>"
+            | "&[u32]"
+            | "Vec<u32>"
+            | "&[bool]"
+            | "Vec<bool>"
+    )
 }
 
-fn compact(s: &str) -> String { s.chars().filter(|c| !c.is_whitespace()).collect() }
+fn compact(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
 
 fn port_type_or_json(rust_type: &str) -> String {
     match compact(rust_type).as_str() {
@@ -280,23 +413,29 @@ fn port_type_or_json(rust_type: &str) -> String {
 
 fn scalar_param_type(rust_type: &str) -> &'static str {
     match compact(rust_type).as_str() {
-        "i32"|"i64"|"u32"|"u64"|"usize" => "Integer",
+        "i32" | "i64" | "u32" | "u64" | "usize" => "Integer",
         "f64" => "Number",
         "bool" => "Boolean",
-        "&str"|"String" => "String",
+        "&str" | "String" => "String",
         "JsValue" => "JSON",
         _ => "JSON",
     }
 }
 
 fn map_return(return_text: &str) -> Option<String> {
-    if return_text.is_empty() { return None; }
+    if return_text.is_empty() {
+        return None;
+    }
     let inner = if let Some(rest) = return_text.strip_prefix("Result<") {
         let rest = rest.strip_suffix('>').unwrap_or(rest);
         let parts = split_top_level(rest);
         parts.first().cloned().unwrap_or_else(|| "()".to_owned())
-    } else { return_text.to_owned() };
-    if inner.trim() == "()" { return None; }
+    } else {
+        return_text.to_owned()
+    };
+    if inner.trim() == "()" {
+        return None;
+    }
     Some(port_type_or_json(inner.trim()))
 }
 

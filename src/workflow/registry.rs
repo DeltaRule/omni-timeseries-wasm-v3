@@ -875,7 +875,12 @@ fn raw_manifest(spec: &RawNodeSpec) -> Result<NodeManifest, WorkflowError> {
             "String" => ParamType::String,
             "Boolean" => ParamType::Boolean,
             "JSON" => ParamType::Json,
-            other => return Err(fail(format!("unknown raw param type {other:?} for {:?}", p.name))),
+            other => {
+                return Err(fail(format!(
+                    "unknown raw param type {other:?} for {:?}",
+                    p.name
+                )))
+            }
         };
         let default = match p.default {
             "__none__" => None,
@@ -2233,7 +2238,10 @@ mod tests {
                 !manifest.description.trim().is_empty(),
                 "generated node {export} lost its doc description"
             );
-            assert!(manifest.description.contains("Signature:"), "generated node {export} missing signature");
+            assert!(
+                manifest.description.contains("Signature:"),
+                "generated node {export} missing signature"
+            );
             assert_eq!(manifest.docs_link, "src/ffi.rs");
         }
         // A multi-line `#[allow(...)]` between the doc block and the
@@ -2264,7 +2272,10 @@ mod tests {
         // Scalar string arg is exposed as a param, not an input port.
         assert!(summary.params.iter().any(|p| p.name == "options"));
         // Column selector params exist for array inputs.
-        assert!(summary.params.iter().any(|p| p.name == "timestamps_msColumn"));
+        assert!(summary
+            .params
+            .iter()
+            .any(|p| p.name == "timestamps_msColumn"));
         assert!(summary.params.iter().any(|p| p.name == "valuesColumn"));
         assert_eq!(summary.outputs.len(), 1);
         assert_eq!(summary.outputs[0].ty, PortType::String);
@@ -2284,7 +2295,10 @@ mod tests {
             .map(|p| p.name.as_str())
             .collect();
         for name in ["k", "threshold", "threshold_mode", "mutual_info_mode"] {
-            assert!(optional_params.contains(&name), "missing optional param {name}");
+            assert!(
+                optional_params.contains(&name),
+                "missing optional param {name}"
+            );
         }
         assert!(matches!(
             selection.work_budget,
