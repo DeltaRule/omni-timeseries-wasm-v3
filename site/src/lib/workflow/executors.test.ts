@@ -81,12 +81,14 @@ describe("raw WASM argument mapping", () => {
         series: [{ timestamps_ms: [0, 1], values: [1, 2] }],
       },
     });
+    // A BigInt64Array (i64 timestamp vector) must not be duplicated as both
+    // timestamps and values — timestamps carry the data, values are indices.
     expect(
       rawOutput("TimeSeriesSet", "Result<Vec<i64>, JsValue>", BigInt64Array.from([7n, 8n])),
     ).toEqual({
       output: {
         kind: "TimeSeriesSet",
-        series: [{ timestamps_ms: [7, 8], values: [7, 8] }],
+        series: [{ timestamps_ms: [7, 8], values: [0, 1] }],
       },
     });
     expect(
