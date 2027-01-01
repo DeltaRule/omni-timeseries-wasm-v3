@@ -251,6 +251,32 @@ describe("persistence acceptance", () => {
     storage.close();
   }, 20000);
 
+  it("template replacement persists immediately (durable before debounce) and clears inputs", async () => {
+    const storage = new WorkflowStorage();
+    const initial = { nodes: [{ id: "keep", kind: "input.timeseries", params: {}, position: { x: 1, y: 2 } }], edges: [] };
+    await storage.saveWorkflow(initial);
+    await storage.saveInput({ inputId: "in1", fileName: "a.bin", format: "application/octet-stream", bytes: new Uint8Array([1, 2, 3]).buffer });
+
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(React.createElement(WorkflowTab, { wasm: null, sampleSeries: null, active: true }));
+    const btn = await screen.findByRole("button", { name: "Replace with template" }, { timeout: 10000 });
+    await waitFor(() => expect((btn as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.change(screen.getByLabelText("Starter template"), { target: { value: "analyze-mean" } });
+    fireEvent.click(btn);
+
+    await waitFor(() => expect(confirmSpy).toHaveBeenCalled(), { timeout: 3000 });
+    // Must be persisted immediately (well before the 300ms autosave debounce) so a quick reload is safe.
+    await new Promise((r) => setTimeout(r, 50));
+    const wf = await storage.loadWorkflow() as any;
+    const ids = (wf.nodes ?? []).map((n: any) => n.id).sort();
+    const expected = ((applyTemplate("analyze-mean") as any).nodes ?? []).map((n: any) => n.id).sort();
+    expect(ids).toEqual(expected);
+    const inputs = await storage.listInputs();
+    expect(inputs).toEqual([]);
+    confirmSpy.mockRestore();
+    storage.close();
+  }, 20000);
+
   it("export/import roundtrip preserves embedded input", async () => {
     const graph = { nodes: [], edges: [] };
     const bytes = new Uint8Array([10, 20, 30]).buffer;

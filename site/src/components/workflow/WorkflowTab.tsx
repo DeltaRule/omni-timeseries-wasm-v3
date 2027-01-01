@@ -272,20 +272,7 @@ export function WorkflowTab({
   useEffect(() => {
     if (rawInput === undefined || rawInput === null) return;
     persistRawInputValue(rawInput);
-    // Persist prop-supplied raw input so reload can restore it. If hydration
-    // hasn't completed yet, the hydration effect will flush it.
-    if (typeof indexedDB !== "undefined" && hydratedRef.current && !readOnlyRef.current) {
-      const rec = (rawInput && typeof rawInput === "object") ? (rawInput as Record<string, unknown>) : null;
-      if (rec) {
-        const inputId = typeof rec.inputId === "string" ? rec.inputId : "default";
-        const bytes = rec.bytes ?? rec.data ?? rec.buffer;
-        const fileName = typeof rec.fileName === "string" ? rec.fileName : (typeof rec.name === "string" ? rec.name : "input");
-        const format = typeof rec.format === "string" ? rec.format : (typeof rec.mediaType === "string" ? rec.mediaType : "application/octet-stream");
-        if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === "[object ArrayBuffer]") {
-          void storageRef.current.saveInput({ inputId, fileName, format, bytes: bytes as ArrayBuffer | ArrayBufferView }).catch(() => undefined);
-        }
-      }
-    }
+    // Raw input persistence is handled by the debounced restoredRawInputs autosave effect (300ms).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rawInput]);
 
@@ -484,23 +471,8 @@ export function WorkflowTab({
         } else {
           hydratedRef.current = true;
           setHydrated(true);
-          // Persist any rawInput prop that arrived before hydration completed.
-          if (!readOnlyRef.current && rawInput !== undefined && rawInput !== null) {
-            const rec = (rawInput && typeof rawInput === "object") ? (rawInput as Record<string, unknown>) : null;
-            if (rec) {
-              const inputId = typeof rec.inputId === "string" ? rec.inputId : "default";
-              const bytes = rec.bytes ?? rec.data ?? rec.buffer;
-              const fileName = typeof rec.fileName === "string" ? rec.fileName : (typeof rec.name === "string" ? rec.name : "input");
-              const format = typeof rec.format === "string" ? rec.format : (typeof rec.mediaType === "string" ? rec.mediaType : "application/octet-stream");
-              if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === "[object ArrayBuffer]") {
-                try {
-                  await storageRef.current.saveInput({ inputId, fileName, format, bytes: bytes as ArrayBuffer | ArrayBufferView });
-                } catch {
-                  // ignore
-                }
-              }
-            }
-          }
+          // Raw input prop that arrived before hydration is persisted by the
+          // debounced restoredRawInputs autosave effect (triggered by hydrated dep).
           // Always recompute fresh results after reload/restore (session outputs are never persisted).
           // Recompute is triggered by the effect once restored inputs/state are committed.
           restoredInputsAppliedRef.current = true;
@@ -543,7 +515,7 @@ export function WorkflowTab({
     if (readOnly) return;
     if (Object.keys(restoredRawInputs).length === 0) return;
     inputAutosaveRef.current.schedule(restoredRawInputs);
-  }, [restoredRawInputs, readOnly]);
+  }, [restoredRawInputs, readOnly, hydrated]);
 
   // Flush any pending autosave on unmount only, so the 300ms debounce is
   // not defeated by flushing on every graph change.
@@ -620,16 +592,31 @@ export function WorkflowTab({
       // Cancel pending autosaves so stale workflow/inputs cannot leak after replacement.
       autosaveRef.current.cancel();
       inputAutosaveRef.current.cancel();
-      skipNextAutosaveRef.current = false;
+      // Persist the template workflow immediately (do not rely on the 300ms graph autosave).
+      // Skip the next graph-effect autosave to avoid a redundant write racing with this save.
+      skipNextAutosaveRef.current = true;
       editor.replaceGraph(workflow as WorkflowGraph);
       setRestoredRawInputs({});
       restoredInputsAppliedRef.current = true;
       setShareUrl("");
       setShareError(null);
       editor.invalidateAll();
-      // Clear persisted inputs since template replacement resets active workflow context.
+      // Clear persisted inputs and durably persist the template as the active workflow now.
+      // Persist workflow first so a crash cannot restore the old workflow with inputs already cleared.
       if (typeof indexedDB !== "undefined" && !readOnlyRef.current) {
-        void storageRef.current.clearInputs().catch(() => undefined);
+        void (async () => {
+          try {
+            await storageRef.current.saveWorkflow(workflow);
+            await storageRef.current.clearInputs();
+            broadcastSave({ at: new Date().toISOString(), kind: "template" });
+          } catch (error) {
+            // Allow debounced autosave to retry if the immediate persist fails.
+            skipNextAutosaveRef.current = false;
+            autosaveRef.current.schedule(workflow);
+            const err = error as { message?: string; code?: string };
+            setRecoveryError(`[${err?.code ?? STORAGE_ERROR.STORAGE_CORRUPT}] ${err?.message ?? "Failed to persist template"}`);
+          }
+        })();
       }
     } catch (error) {
       const err = error as { message?: string; code?: string };
