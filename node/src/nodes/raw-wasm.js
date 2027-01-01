@@ -621,7 +621,7 @@ export function rawArgument(rustType, value, name, optional, columnSelector, exp
     }
     case '&[bool]': case 'Vec<bool>': return toBoolArray(selectArrayColumn(value, selector, c, explicit));
     case 'bool': return Boolean(value);
-    case 'i32': case 'u32': case 'usize': { const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new RawWasmNodeError('NODE_FAILED', `${name} must be a number`); return Math.trunc(n); }
+    case 'i32': case 'u32': case 'usize': { const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new RawWasmNodeError('NODE_FAILED', `${name} must be a number`); const t = Math.trunc(n); if ((c === 'u32' || c === 'usize') && (t < 0 || t > 0xffffffff)) throw new RawWasmNodeError('NODE_FAILED', `${name} must be an unsigned 32-bit integer`); return t; }
     case 'i64': case 'u64': { if (typeof value === 'bigint') return value; const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new RawWasmNodeError('NODE_FAILED', `${name} must be a number`); return BigInt(Math.trunc(n)); }
     case 'f64': { const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new RawWasmNodeError('NODE_FAILED', `${name} must be a number`); return n; }
     case '&str': case 'String': return String(formatRawValue(value));
@@ -630,22 +630,34 @@ export function rawArgument(rustType, value, name, optional, columnSelector, exp
   }
 }
 
-function jsonSafe(value) {
+function jsonSafe(value, seen = new WeakSet()) {
+  if (value === undefined) return null;
   if (typeof value === 'bigint') {
     const n = Number(value);
     return Number.isSafeInteger(n) ? n : value.toString();
   }
-  if (value instanceof BigInt64Array) return Array.from(value, (v) => jsonSafe(v));
-  if (value instanceof Float64Array) return Array.from(value, (v) => jsonSafe(v));
+  if (value === null) return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' || typeof value === 'boolean') return value;
+  if (value instanceof BigInt64Array) return Array.from(value, (v) => jsonSafe(v, seen));
+  if (value instanceof Float64Array) return Array.from(value, (v) => jsonSafe(v, seen));
   if (value instanceof Uint32Array || value instanceof Uint8Array || value instanceof Int32Array) return Array.from(value);
-  if (Array.isArray(value)) return value.map(jsonSafe);
-  if (value && typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) out[k] = jsonSafe(v);
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    const out = value.map((v) => jsonSafe(v, seen));
+    seen.delete(value);
     return out;
   }
-  if (typeof value === 'number' && !Number.isFinite(value)) return null;
-  return value;
+  if (value && typeof value === 'object') {
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = jsonSafe(v, seen);
+    seen.delete(value);
+    return out;
+  }
+  return null;
 }
 
 export function rawOutput(portType, returnType, result) {
@@ -750,7 +762,13 @@ export function executeRawWasmNode(manifest, node, inputs, wasmModule) {
     throw new RawWasmNodeError(code, `raw WASM ${manifest.name} failed: ${msg}`);
   }
   const outputType = manifest.outputs?.[0]?.type ?? 'JSON';
-  return rawOutput(outputType, raw.returnType, result);
+  try {
+    return rawOutput(outputType, raw.returnType, result);
+  } catch (e) {
+    if (e instanceof RawWasmNodeError) throw e;
+    const msg = e && e.message ? e.message : String(e);
+    throw new RawWasmNodeError('NODE_FAILED', `raw WASM ${manifest.name} output serialization failed: ${msg}`);
+  }
 }
 
 export function buildRawWasmRegistry(source) {

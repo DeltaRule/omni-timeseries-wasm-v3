@@ -5155,7 +5155,7 @@ function analyzeStatsNode(context) {
   const params = context.params || {};
   const columnsParam = params.columns ?? 'all-numeric';
   const statsList = Array.isArray(params.stats) ? params.stats : ['mean','median','std','min','max','sum','count','missing','quantiles'];
-  const quantiles = Array.isArray(params.quantiles) ? params.quantiles : [0.25, 0.5, 0.75];
+  const quantiles = Array.isArray(params.quantiles) && params.quantiles.length ? params.quantiles : [0.25, 0.5, 0.75];
   for (const q of quantiles) {
     const n = typeof q === 'number' ? q : (typeof q === 'string' && q.trim() !== '' ? Number(q) : NaN);
     if (!Number.isFinite(n) || n < 0 || n > 1) {
@@ -5346,7 +5346,11 @@ function evaluateBacktestNode(context) {
     throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, 'Actual and predicted columns must be different', { actualColumn, predictedColumn });
   }
   const metricsSel = Array.isArray(params.metrics) ? params.metrics.map((m) => String(m).toLowerCase()) : ['mae','rmse','mape','smape','bias','r2'];
-  const evaluation = String(params.evaluation ?? 'in_sample');
+  const evaluationRaw = params.evaluation ?? 'in_sample';
+  const evaluation = String(evaluationRaw);
+  if (evaluation !== 'holdout' && evaluation !== 'in_sample') {
+    throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, `Unsupported evaluation mode: ${evaluation}`, { evaluation: evaluationRaw });
+  }
 
   const resolveSeriesValues = (set, column, fallbackNames) => {
     const list = (set?.series || []);
@@ -5798,7 +5802,7 @@ function chartNode(context) {
       const s = rec.series[si];
       const name = s?.metadata?.source_column || s?.metadata?.name || 'value';
       const sk = seriesKeyOf(s) || `series-${si}`;
-      available.push('time', 'timestamp', 'value', name, sk);
+      available.push('time', 'timestamp', 'value', 'series', name, sk);
       for (const k of ['lower', 'upper', 'fitted', 'actual']) {
         if (Array.isArray(s?.[k])) available.push(k);
       }
@@ -5923,7 +5927,7 @@ function chartNode(context) {
     }
   }
 
-  const finalY = yColumns.length ? yColumns : (available.includes('value') ? ['value'] : available.filter((c)=>c!=='time'&&c!=='timestamp'&&c!=='name'&&c!=='index').slice(0,1));
+  const finalY = yColumns.length ? yColumns : (available.includes('value') ? ['value'] : available.filter((c)=>c!=='time'&&c!=='timestamp'&&c!=='name'&&c!=='index'&&c!=='series').slice(0,1));
   const spec = {
     kind: 'Chart',
     chartType,
@@ -5976,15 +5980,18 @@ function downloadNode(context) {
       return v;
     }));
   };
-  const stripMetadataDeep = (value) => {
-    if (Array.isArray(value)) return value.map(stripMetadataDeep);
+  const stripMetadataDeep = (value, seen = new WeakSet()) => {
+    if (Array.isArray(value)) return value.map((v) => stripMetadataDeep(v, seen));
     if (!value || typeof value !== 'object') return value;
     if (value instanceof BigInt64Array || value instanceof Float64Array || value instanceof Uint32Array || value instanceof Int32Array || value instanceof Uint8Array) return value;
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
     const out = {};
     for (const [k, v] of Object.entries(value)) {
       if (k === 'metadata' || k === 'meta') continue;
-      out[k] = stripMetadataDeep(v);
+      out[k] = stripMetadataDeep(v, seen);
     }
+    seen.delete(value);
     return out;
   };
 
@@ -6148,7 +6155,19 @@ function downloadNode(context) {
 function assertNode(context) {
   const input = context.inputs.data ?? context.inputs.input ?? context.inputs.series ?? context.inputs.value;
   const params = context.params || {};
-  const assertions = Array.isArray(params.assertions) ? params.assertions : [];
+  let assertions = [];
+  if (params.assertions === undefined || params.assertions === null) {
+    assertions = [];
+  } else if (!Array.isArray(params.assertions)) {
+    throw nodeFailCode(context, ERROR_ASSERTION_FAILED, 'assertions must be an array', { assertions: params.assertions });
+  } else {
+    assertions = params.assertions;
+  }
+  for (const a of assertions) {
+    if (!a || typeof a !== 'object' || Array.isArray(a)) {
+      throw nodeFailCode(context, ERROR_ASSERTION_FAILED, 'each assertion must be an object', { assertion: a });
+    }
+  }
   const logLevel = String(params.logLevel || 'info');
 
   const getColumnValues = (col) => {
@@ -6164,8 +6183,7 @@ function assertNode(context) {
           sk === col;
         if (valueMatched) {
           vals.push(...(s.values || []));
-        }
-        if (s?.date_features && Array.isArray(s.date_features[col])) {
+        } else if (s?.date_features && Array.isArray(s.date_features[col])) {
           vals.push(...s.date_features[col]);
         }
       }
@@ -6199,8 +6217,8 @@ function assertNode(context) {
     const checkOne = (v) => {
       switch (op) {
         case 'notNull': return v !== null && v !== undefined && !(typeof v === 'number' && Number.isNaN(v));
-        case 'min': return typeof v === 'number' && Number.isFinite(v) && v >= Number(value);
-        case 'max': return typeof v === 'number' && Number.isFinite(v) && v <= Number(value);
+        case 'min': return typeof v === 'number' && Number.isFinite(v) && Number.isFinite(Number(value)) && v >= Number(value);
+        case 'max': return typeof v === 'number' && Number.isFinite(v) && Number.isFinite(Number(value)) && v <= Number(value);
         case 'equals': return v === value || String(v) === String(value);
         default:
           throw nodeFailCode(context, ERROR_ASSERTION_FAILED, `Unsupported assertion operator: ${op}`, { operator: op });

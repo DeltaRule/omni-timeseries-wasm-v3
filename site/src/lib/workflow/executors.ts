@@ -556,7 +556,7 @@ function coerceU32Value(v: unknown): number {
   }
   const n = numberValue(v);
   const t = Math.trunc(n);
-  if (!Number.isFinite(t) || t < 0) {
+  if (!Number.isFinite(t) || t < 0 || t > 0xffffffff) {
     throw new Error(`expected an unsigned integer value, got ${String(v)}`);
   }
   return t;
@@ -768,11 +768,23 @@ export function rawArgument(
       return Boolean(value);
     case "i32":
     case "u32":
-    case "usize":
-      return Math.trunc(numberValue(value));
+    case "usize": {
+      const n = numberValue(value);
+      if (!Number.isFinite(n)) throw nodeError("NODE_FAILED", `${portName} must be a number`);
+      const t = Math.trunc(n);
+      if (rustType === "u32" || rustType === "usize") {
+        if (t < 0 || t > 0xffffffff) throw nodeError("NODE_FAILED", `${portName} must be an unsigned 32-bit integer`);
+      }
+      return t;
+    }
     case "i64":
     case "u64":
-      return typeof value === "bigint" ? value : BigInt(Math.trunc(numberValue(value)));
+      if (typeof value === "bigint") return value;
+      {
+        const n = numberValue(value);
+        if (!Number.isFinite(n)) throw nodeError("NODE_FAILED", `${portName} must be a number`);
+        return BigInt(Math.trunc(n));
+      }
     case "f64":
       return numberValue(value);
     case "JsValue":
@@ -1124,10 +1136,11 @@ function getColumnValuesForAssert(payload: unknown, column: string): unknown[] {
           (key !== undefined && key === column);
         if (valueMatched && Array.isArray(s.values)) {
           vals.push(...(s.values as unknown[]));
-        }
-        const df = (s as any).date_features;
-        if (df && typeof df === "object" && !Array.isArray(df) && Array.isArray((df as any)[column])) {
-          vals.push(...(((df as any)[column]) as unknown[]));
+        } else {
+          const df = (s as any).date_features;
+          if (df && typeof df === "object" && !Array.isArray(df) && Array.isArray((df as any)[column])) {
+            vals.push(...(((df as any)[column]) as unknown[]));
+          }
         }
       }
       return vals;
@@ -1150,8 +1163,8 @@ function runAssertions(payload: unknown, assertions: { column: string; operator:
     const checkOne = (v: unknown): boolean => {
       switch (op) {
         case "notNull": return v !== null && v !== undefined && !(typeof v === "number" && Number.isNaN(v));
-        case "min": return typeof v === "number" && v >= Number(target);
-        case "max": return typeof v === "number" && v <= Number(target);
+        case "min": return typeof v === "number" && Number.isFinite(v) && Number.isFinite(Number(target)) && v >= Number(target);
+        case "max": return typeof v === "number" && Number.isFinite(v) && Number.isFinite(Number(target)) && v <= Number(target);
         case "equals": return v === target || String(v) === String(target);
         default:
           throw nodeError(NODE_ERROR.ASSERTION_FAILED, `Unsupported assertion operator: ${op}`);
@@ -1486,7 +1499,11 @@ function curatedExecutor(
         throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, "Actual and predicted columns must be different");
       }
       const metricNames = Array.isArray(paramsRec.metrics) ? (paramsRec.metrics as unknown[]).map(String) : ["mae","rmse","mape","smape","bias","r2"];
-      const evaluation = String(paramsRec.evaluation ?? "in_sample");
+      const evaluationRaw = paramsRec.evaluation ?? "in_sample";
+      const evaluation = String(evaluationRaw);
+      if (evaluation !== "holdout" && evaluation !== "in_sample") {
+        throw nodeError(NODE_ERROR.BACKTEST_MISMATCH, `Unsupported evaluation mode: ${evaluation}`);
+      }
 
       let actualValues: number[] = [];
       let predictedValues: number[] = [];
@@ -1894,7 +1911,7 @@ function curatedExecutor(
       let rows: Record<string, unknown>[] = [];
       if (rec && Array.isArray(rec.series)) {
         const rawSeries = rec.series as any[];
-        available = ["time", "timestamp", "value"];
+        available = ["time", "timestamp", "value", "series"];
         rawSeries.forEach((s: any, si: number) => {
           const meta = (s?.metadata && typeof s.metadata === "object") ? (s.metadata as Record<string, unknown>) : {};
           const name = (typeof s?.name === "string" && s.name)
@@ -2034,7 +2051,7 @@ function curatedExecutor(
         }
       }
 
-      const finalY = yColumns.length ? yColumns : (available.includes("value") ? ["value"] : available.filter((c) => c !== resolvedXColumn && c !== "time" && c !== "timestamp").slice(0, 1));
+      const finalY = yColumns.length ? yColumns : (available.includes("value") ? ["value"] : available.filter((c) => c !== resolvedXColumn && c !== "time" && c !== "timestamp" && c !== "series" && c !== "name" && c !== "index").slice(0, 1));
       const sourceKind = (rec && ((rec as any).kind === "Metrics" || ((rec as any).values && typeof (rec as any).values === "object" && !Array.isArray((rec as any).values) && !Array.isArray((rec as any).series) && !Array.isArray((rec as any).rows) && !Array.isArray((rec as any).mean))))
         ? ((rec as any).kind ?? "Metrics")
         : undefined;
@@ -2073,15 +2090,18 @@ function curatedExecutor(
       // Build a downloadable payload representation (no automatic download here; graph/CLI layer handles it).
       let content: string;
       let mime: string;
-      const stripMetadataDeep = (value: unknown): unknown => {
-        if (Array.isArray(value)) return value.map(stripMetadataDeep);
+      const stripMetadataDeep = (value: unknown, seen: WeakSet<object> = new WeakSet()): unknown => {
+        if (Array.isArray(value)) return value.map((v) => stripMetadataDeep(v, seen));
         if (!value || typeof value !== "object") return value;
         if (value instanceof BigInt64Array || value instanceof Float64Array || value instanceof Uint32Array || value instanceof Int32Array || value instanceof Uint8Array) return value;
+        if (seen.has(value as object)) return "[Circular]";
+        seen.add(value as object);
         const out: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
           if (k === "metadata" || k === "meta") continue;
-          out[k] = stripMetadataDeep(v);
+          out[k] = stripMetadataDeep(v, seen);
         }
+        seen.delete(value as object);
         return out;
       };
 
