@@ -177,7 +177,7 @@ test('nodes list supports --category, --search and --json', async () => {
   const curated = allNodes.filter((n) => n.source?.kind === 'Curated');
   const raw = allNodes.filter((n) => n.source?.kind === 'RawWasm');
   assert.equal(curated.length, 40);
-  assert.ok(raw.length > 0, 'raw WASM export nodes are listed');
+  assert.equal(raw.length, 91, 'raw WASM export nodes are listed');
   assert.equal(allNodes.length, curated.length + raw.length);
   const filtered = await spawnCli(['nodes', 'list', '--category', 'Transform', '--search', 'rolling', '--json']);
   assert.deepEqual(

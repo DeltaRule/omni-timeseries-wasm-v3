@@ -13,7 +13,7 @@ test('the registry lists the curated catalogue with filters', () => {
   const curated = all.filter((n) => n.source?.kind === 'Curated');
   const raw = all.filter((n) => n.source?.kind === 'RawWasm');
   assert.equal(curated.length, 40);
-  assert.ok(raw.length > 0, 'raw WASM nodes are generated into the registry');
+  assert.equal(raw.length, 91, 'raw WASM nodes are generated into the registry');
   assert.equal(all.length, curated.length + raw.length);
   // New core data/date/cleaning/feature nodes
   for (const name of [
