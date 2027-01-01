@@ -252,20 +252,57 @@ export class WorkflowStorage {
     let inputId: string;
     let fileName: string;
     let format: string;
-    let bytes: ArrayBuffer | ArrayBufferView;
-    if (args.length === 1 && args[0] && typeof args[0] === "object" && "inputId" in args[0]) {
+    let bytes: ArrayBuffer | ArrayBufferView | null = null;
+    if (args.length === 1 && args[0] && typeof args[0] === "object" && !Array.isArray(args[0]) && "inputId" in args[0]) {
       const rec = args[0] as Record<string, unknown>;
-      inputId = String(rec.inputId);
-      fileName = String(rec.fileName ?? rec.name ?? "");
-      format = String(rec.format ?? rec.mediaType ?? rec.media_type ?? "");
-      bytes = (rec.bytes ?? rec.data ?? rec.buffer) as ArrayBuffer | ArrayBufferView;
-    } else {
+      inputId = String(rec.inputId ?? "");
+      fileName = String(rec.fileName ?? rec.name ?? rec.filename ?? "");
+      format = String(rec.format ?? rec.mediaType ?? rec.media_type ?? rec.mimeType ?? "");
+      bytes = (rec.bytes ?? rec.data ?? rec.buffer ?? rec.content) as ArrayBuffer | ArrayBufferView | null;
+    } else if (args.length === 1 && args[0] && typeof args[0] === "object" && !Array.isArray(args[0]) && ("bytes" in args[0] || "data" in args[0] || "buffer" in args[0])) {
+      const rec = args[0] as Record<string, unknown>;
+      inputId = String(rec.inputId ?? rec.id ?? "");
+      fileName = String(rec.fileName ?? rec.name ?? rec.filename ?? "");
+      format = String(rec.format ?? rec.mediaType ?? rec.media_type ?? rec.mimeType ?? "");
+      bytes = (rec.bytes ?? rec.data ?? rec.buffer ?? rec.content) as ArrayBuffer | ArrayBufferView | null;
+    } else if (args.length >= 4) {
       inputId = String(args[0]);
       fileName = String(args[1]);
       format = String(args[2]);
-      bytes = args[3] as ArrayBuffer | ArrayBufferView;
+      bytes = args[3] as ArrayBuffer | ArrayBufferView | null;
+    } else if (args.length === 2 && args[0] && typeof args[0] === "object" && args[1] && (args[1] instanceof ArrayBuffer || ArrayBuffer.isView(args[1]))) {
+      // saveInput(meta, bytes)
+      const rec = args[0] as Record<string, unknown>;
+      inputId = String(rec.inputId ?? rec.id ?? "");
+      fileName = String(rec.fileName ?? rec.name ?? rec.filename ?? "");
+      format = String(rec.format ?? rec.mediaType ?? rec.media_type ?? rec.mimeType ?? "");
+      bytes = args[1] as ArrayBuffer | ArrayBufferView;
+    } else if (args.length === 3 && typeof args[0] === "string" && args[1] && typeof args[1] === "object" && (args[2] instanceof ArrayBuffer || ArrayBuffer.isView(args[2]))) {
+      // saveInput(inputId, meta, bytes)
+      inputId = String(args[0]);
+      const meta = args[1] as Record<string, unknown>;
+      fileName = String(meta.fileName ?? meta.name ?? meta.filename ?? "");
+      format = String(meta.format ?? meta.mediaType ?? meta.media_type ?? meta.mimeType ?? "");
+      bytes = args[2] as ArrayBuffer | ArrayBufferView;
+    } else {
+      // Fallback positional best-effort
+      inputId = args[0] !== undefined ? String(args[0]) : "";
+      fileName = args[1] !== undefined ? String(args[1]) : "";
+      format = args[2] !== undefined ? String(args[2]) : "";
+      bytes = (args[3] ?? args[1]) as ArrayBuffer | ArrayBufferView | null;
     }
-    const buffer = toArrayBuffer(bytes);
+    if (!inputId) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "inputId is required");
+    }
+    if (bytes === null || bytes === undefined) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input bytes are required");
+    }
+    let buffer: ArrayBuffer;
+    try {
+      buffer = toArrayBuffer(bytes as ArrayBuffer | ArrayBufferView);
+    } catch (error) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+    }
     const cap = this.options.inputCapBytes ?? WORKFLOW_INPUT_CAP_BYTES;
     if (buffer.byteLength > cap) {
       throw coded(STORAGE_ERROR.INPUT_TOO_LARGE, `input size ${buffer.byteLength} exceeds cap ${cap}`);
@@ -281,7 +318,11 @@ export class WorkflowStorage {
     };
     const tx = db.transaction(WORKFLOW_STORE_INPUTS, "readwrite");
     const store = tx.objectStore(WORKFLOW_STORE_INPUTS);
-    store.put(record);
+    try {
+      store.put(record);
+    } catch (error) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+    }
     try {
       await transactionComplete(tx);
     } catch (error) {
@@ -306,7 +347,9 @@ export class WorkflowStorage {
       typeof result.format !== "string" ||
       (!(result.bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(result.bytes)) ||
       typeof result.sizeBytes !== "number" ||
-      !Number.isFinite(result.sizeBytes)
+      !Number.isFinite(result.sizeBytes) ||
+      result.sizeBytes < 0 ||
+      result.sizeBytes !== (result.bytes instanceof ArrayBuffer ? result.bytes.byteLength : (result.bytes as ArrayBufferView).byteLength)
     ) {
       throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
     }
@@ -319,7 +362,47 @@ export class WorkflowStorage {
     const store = tx.objectStore(WORKFLOW_STORE_INPUTS);
     const result = await requestToPromise<StoredInputRecord[]>(store.getAll());
     await transactionComplete(tx).catch(() => undefined);
-    return result ?? [];
+    if (result === undefined || result === null) return [];
+    if (!Array.isArray(result)) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input list is corrupt");
+    }
+    const cap = this.options.inputCapBytes ?? WORKFLOW_INPUT_CAP_BYTES;
+    const validated: StoredInputRecord[] = [];
+    for (const item of result) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+      }
+      const rec = item as unknown as Record<string, unknown>;
+      if (typeof rec.inputId !== "string" || rec.inputId === "") {
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+      }
+      if (typeof rec.fileName !== "string") {
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+      }
+      if (typeof rec.format !== "string") {
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+      }
+      if (!(rec.bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(rec.bytes)) {
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+      }
+      const bytesLen = rec.bytes instanceof ArrayBuffer ? rec.bytes.byteLength : (rec.bytes as ArrayBufferView).byteLength;
+      if (typeof rec.sizeBytes !== "number" || !Number.isFinite(rec.sizeBytes) || rec.sizeBytes < 0 || rec.sizeBytes !== bytesLen) {
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+      }
+      if (rec.sizeBytes > cap) {
+        // Stored oversized input: treat as corrupt? Or INPUT_TOO_LARGE? Keep corrupt for validation.
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+      }
+      if (typeof rec.savedAt !== "string") {
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+      }
+      validated.push(rec as unknown as StoredInputRecord);
+    }
+    return validated;
+  }
+
+  async loadInputs(): Promise<StoredInputRecord[]> {
+    return this.listInputs();
   }
 
   async deleteInput(inputId: string): Promise<void> {
@@ -1016,13 +1099,17 @@ export function importWorkflow(input: unknown): unknown {
   if (workflow === null || typeof workflow !== "object" || Array.isArray(workflow)) {
     throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "imported workflow must be an object");
   }
+  let migrated: unknown;
   try {
-    migrateWorkflowIfNeeded(workflow);
+    migrated = migrateWorkflowIfNeeded(workflow);
   } catch (error) {
     if (error instanceof WorkflowStorageError) throw error;
     throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, (error as Error)?.message ?? "migration failed");
   }
-  return workflow;
+  if (migrated === null || typeof migrated !== "object" || Array.isArray(migrated)) {
+    throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "imported workflow must be an object");
+  }
+  return migrated;
 }
 
 export function parseWorkflowImport(input: unknown): unknown {
@@ -1140,7 +1227,11 @@ export function decodeWorkflowFromFragment(fragment: string): { workflow: unknow
       return { workflow: null, error: coded(STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE, "fragment too large") };
     }
     const json = decompressWorkflowJson(encoded);
-    const workflow = JSON.parse(json);
+    const parsed = JSON.parse(json);
+    const workflow = migrateWorkflowIfNeeded(parsed);
+    if (workflow === null || typeof workflow !== "object" || Array.isArray(workflow)) {
+      throw coded(STORAGE_ERROR.URL_FRAGMENT_INVALID, "decoded workflow must be an object");
+    }
     return { workflow, error: null };
   } catch (error) {
     return { workflow: null, error: coded(STORAGE_ERROR.URL_FRAGMENT_INVALID, (error as Error)?.message ?? "invalid fragment") };
@@ -1191,3 +1282,19 @@ export const getDatabase = openWorkflowDatabase;
 export const loadWorkflowFromStorage = loadWorkflow;
 export const restoreFromStorage = loadWorkflow;
 export const autosaveDebounceMs = WORKFLOW_AUTOSAVE_DEBOUNCE_MS;
+
+// Additional standalone aliases for storage adapter consumers.
+export async function listStoredInputs(): Promise<StoredInputRecord[]> {
+  return getDefaultStorage().listInputs();
+}
+export async function loadInputs(): Promise<StoredInputRecord[]> {
+  return getDefaultStorage().listInputs();
+}
+export async function resetActiveWorkflow(): Promise<void> {
+  return getDefaultStorage().resetActiveWorkflow();
+}
+export async function acquireLock(options?: { locks?: any; navigator?: any }): Promise<WorkflowLockHandle> {
+  return acquireWorkflowLock(options);
+}
+export const migrateWorkflowOnLoad = migrateOnLoad;
+export const serializeDeterministic = stableStringify;

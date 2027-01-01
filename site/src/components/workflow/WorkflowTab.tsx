@@ -10,7 +10,7 @@ import { createLocalExecutor, type SampleSeries } from "@/lib/workflow/executors
 import type { NodeExecutor } from "@/lib/workflow/runtime";
 import { useReducedMotion } from "@/lib/workflow/use-reduced-motion";
 import { DEFAULT_ENGINE_SETTINGS, type EngineSettings, type WorkflowGraph } from "@/lib/workflow/types";
-import { WorkflowStorage, createAutosave } from "@/lib/workflow/persistence";
+import { WorkflowStorage, createAutosave, acquireWorkflowLock, createBroadcastChannel, broadcastSave, saveSettings as persistSettings } from "@/lib/workflow/persistence";
 import { useWorkflowEditor } from "@/lib/workflow/use-workflow-editor";
 import type { TimeSeriesWasm } from "@/lib/wasm";
 
@@ -163,6 +163,9 @@ export function WorkflowTab({
   const shortcutScopeRef = useRef<HTMLDivElement>(null);
   const [settings, setSettings] = useState<EngineSettings>(() => loadEngineSettings());
   const [restoredRawInputs, setRestoredRawInputs] = useState<Record<string, unknown>>({});
+  const [readOnly, setReadOnly] = useState(false);
+  const [multiTabConflict, setMultiTabConflict] = useState(false);
+  const hydratedRef = useRef(false);
   const reduceMotion = systemReduceMotion || settings.reduceMotion;
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -172,6 +175,12 @@ export function WorkflowTab({
     else if (theme === "light") root.classList.remove("dark");
     else root.classList.toggle("dark", window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ?? false);
   }, [settings.theme]);
+  const handleSettingsChange = (next: EngineSettings) => {
+    setSettings(next);
+    if (typeof indexedDB !== "undefined") {
+      void persistSettings(next).catch(() => undefined);
+    }
+  };
   const localExecutor = useMemo(
     () => createLocalExecutor({ wasm, sampleSeries, rawInput, rawInputs: restoredRawInputs }),
     [wasm, sampleSeries, rawInput, restoredRawInputs],
@@ -182,41 +191,117 @@ export function WorkflowTab({
   // are never persisted, so a reload recomputes fresh results).
   const storageRef = useRef(new WorkflowStorage());
   const autosaveRef = useRef(createAutosave((value) => {
-    void storageRef.current.saveWorkflow(value).catch(() => undefined);
+    return (async () => {
+      if (readOnly) return;
+      try {
+        await storageRef.current.saveWorkflow(value);
+        broadcastSave({ at: new Date().toISOString() });
+      } catch {
+        // ignore
+      }
+    })();
   }));
   useEffect(() => {
-    if (typeof indexedDB === "undefined") return;
+    if (typeof indexedDB === "undefined") {
+      hydratedRef.current = true;
+      return;
+    }
     let cancelled = false;
-    storageRef.current.loadWorkflow().then((stored) => {
-      if (cancelled || !stored || typeof stored !== "object") return;
-      editor.replaceGraph(stored as WorkflowGraph);
-    }).catch(() => undefined);
-    // Restore persisted raw inputs so a reload recomputes from them instead
-    // of starting empty.
-    storageRef.current.listInputs().then((inputs) => {
-      if (cancelled || !Array.isArray(inputs)) return;
-      const map: Record<string, unknown> = {};
-      for (const input of inputs) {
-        if (!input || typeof input !== "object") continue;
-        const id = (input as { inputId?: unknown }).inputId;
-        if (typeof id !== "string") continue;
-        map[id] = input;
+    (async () => {
+      try {
+        const stored = await storageRef.current.loadWorkflow();
+        if (!cancelled && stored && typeof stored === "object") {
+          editor.replaceGraph(stored as WorkflowGraph);
+        }
+      } catch {
+        // ignore corrupt storage; recovery handled elsewhere
       }
-      if (!cancelled) setRestoredRawInputs(map);
-    }).catch(() => undefined);
+      try {
+        const inputs = await storageRef.current.listInputs();
+        if (!cancelled && Array.isArray(inputs)) {
+          const map: Record<string, unknown> = {};
+          for (const input of inputs) {
+            if (!input || typeof input !== "object") continue;
+            const id = (input as { inputId?: unknown }).inputId;
+            if (typeof id !== "string") continue;
+            map[id] = input;
+          }
+          if (!cancelled) setRestoredRawInputs(map);
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        const storedSettings = await storageRef.current.loadSettings();
+        if (!cancelled && storedSettings && isEngineSettings(storedSettings)) {
+          setSettings((prev) => ({ ...prev, ...(storedSettings as EngineSettings) }));
+        }
+      } catch {
+        // ignore
+      }
+      if (!cancelled) hydratedRef.current = true;
+    })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
     if (typeof indexedDB === "undefined") return;
+    if (!hydratedRef.current) return;
+    if (readOnly) return;
     autosaveRef.current.schedule(editor.graph);
-  }, [editor.graph]);
+  }, [editor.graph, readOnly]);
   // Flush any pending autosave on unmount only, so the 300ms debounce is
   // not defeated by flushing on every graph change.
   useEffect(() => {
     return () => {
       void autosaveRef.current.flush();
     };
+  }, []);
+  // Multi-tab lock + broadcast wiring.
+  useEffect(() => {
+    if (typeof navigator === "undefined") return;
+    let cancelled = false;
+    let handle: { acquired: boolean; conflict: boolean; release: () => void } | null = null;
+    let channel: BroadcastChannel | null = null;
+    (async () => {
+      try {
+        const h = await acquireWorkflowLock();
+        if (cancelled) {
+          h.release();
+          return;
+        }
+        handle = h;
+        if (!h.acquired) {
+          setReadOnly(true);
+          setMultiTabConflict(true);
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        channel = createBroadcastChannel();
+        if (channel) {
+          channel.onmessage = (event: MessageEvent) => {
+            const data = event.data as { type?: string } | null;
+            if (!data || (data.type !== "save" && data.type !== "reload")) return;
+            // Reload from storage on peer save/reload.
+            storageRef.current.loadWorkflow().then((stored) => {
+              if (stored && typeof stored === "object") {
+                editor.replaceGraph(stored as WorkflowGraph);
+              }
+            }).catch(() => undefined);
+          };
+        }
+      } catch {
+        // ignore
+      }
+    })();
+    return () => {
+      cancelled = true;
+      handle?.release();
+      channel?.close();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useWorkflowShortcuts(editor, active, shortcutScopeRef);
   // A new dataset or WASM module invalidates every cached node output: a
@@ -238,6 +323,11 @@ export function WorkflowTab({
   const resolvedWorkflowName = workflowName ?? sampleSeries?.label ?? "workflow";
   return (
     <ReactFlowProvider>
+      {multiTabConflict ? (
+        <div role="alert" className="mb-2 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] text-amber-900">
+          Read-only: another tab holds the workflow lock (MULTI_TAB_CONFLICT).
+        </div>
+      ) : null}
       <WorkflowWorkspace
         editor={editor}
         reduceMotion={reduceMotion}
@@ -245,7 +335,7 @@ export function WorkflowTab({
         workflowName={resolvedWorkflowName}
         shortcutScopeRef={shortcutScopeRef}
         settings={settings}
-        onSettingsChange={setSettings}
+        onSettingsChange={handleSettingsChange}
       />
     </ReactFlowProvider>
   );
