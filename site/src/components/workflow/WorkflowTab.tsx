@@ -306,11 +306,17 @@ export function WorkflowTab({
           }
           restoredInputsAppliedRef.current = true;
           pendingRecomputeRef.current = true;
+          if (skipNextAutosaveRef.current === 0) {
+            skipNextAutosaveRef.current = 1;
+          }
           hydratedRef.current = true;
           setHydrated(true);
           setHydrationVersion((v) => v + 1);
           return;
         }
+      }
+      if (skipNextAutosaveRef.current === 0) {
+        skipNextAutosaveRef.current = 1;
       }
       hydratedRef.current = true;
       setHydrated(true);
@@ -521,6 +527,13 @@ export function WorkflowTab({
           setReadOnly(true);
           readOnlyRef.current = true;
         } else {
+          // Prevent hydration-triggered graph autosave from leaking a skip into
+          // the first real user edit. If a hydration replace already set a skip,
+          // keep it so the hydrated transition consumes it; otherwise add one so
+          // the transition does not spuriously persist.
+          if (skipNextAutosaveRef.current === 0) {
+            skipNextAutosaveRef.current = 1;
+          }
           hydratedRef.current = true;
           setHydrated(true);
           // Raw input prop that arrived before hydration is persisted by the
@@ -551,14 +564,14 @@ export function WorkflowTab({
 
   useEffect(() => {
     if (typeof indexedDB === "undefined") return;
-    if (!hydratedRef.current) return;
+    if (!hydrated) return;
     if (readOnly) return;
     if (skipNextAutosaveRef.current > 0) {
       skipNextAutosaveRef.current -= 1;
       return;
     }
     autosaveRef.current.schedule(editor.graph);
-  }, [editor.graph, readOnly]);
+  }, [editor.graph, readOnly, hydrated]);
 
   // Persist raw inputs on change (debounced). This covers import/share-restored inputs.
   useEffect(() => {
@@ -579,9 +592,19 @@ export function WorkflowTab({
   // not defeated by flushing on every graph change.
   useEffect(() => {
     return () => {
-      void autosaveRef.current.flush();
-      void inputAutosaveRef.current.flush();
-      storageRef.current.close();
+      void (async () => {
+        try {
+          await autosaveRef.current.flush();
+        } catch {
+          // ignore
+        }
+        try {
+          await inputAutosaveRef.current.flush();
+        } catch {
+          // ignore
+        }
+        storageRef.current.close();
+      })();
     };
   }, []);
   // Broadcast wiring (lock is acquired during hydration to prevent writes before conflict detection).
@@ -690,8 +713,9 @@ export function WorkflowTab({
 
   const collectPersistedInputs = async (): Promise<unknown[]> => {
     // Merge in-memory (most current) + persisted storage + current rawInput prop.
-    // This ensures "Share with input" actually includes input data even if the
-    // debounced autosave hasn't flushed yet or storage is unavailable.
+    // Used for workflow export embedding so "Include input" exports contain input
+    // data even if the debounced autosave hasn't flushed yet or storage is unavailable.
+    // URL sharing intentionally does NOT embed input bytes; it uses the `input=1` flag only.
     const map = new Map<string, unknown>();
     // Start with in-memory restored inputs (current session state).
     for (const [id, value] of Object.entries(restoredRawInputs)) {
@@ -852,6 +876,8 @@ export function WorkflowTab({
 
   const onShare = async (includeInput: boolean) => {
     try {
+      // URL sharing uses the `input=1` flag only (no embedded input bytes).
+      // Input bytes are included only via explicit export embedding.
       const fragment = encodeWorkflowToFragment(editor.graph, { includeInput });
       const url = `${window.location.origin}${window.location.pathname}${fragment}`;
       if (url.length > WORKFLOW_URL_FRAGMENT_MAX_CHARS || fragment.length > WORKFLOW_URL_FRAGMENT_MAX_CHARS) {
