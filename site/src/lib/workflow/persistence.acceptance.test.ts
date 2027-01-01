@@ -290,23 +290,27 @@ describe("persistence acceptance", () => {
     expect(Array.from(got.slice(0, 3))).toEqual([10, 20, 30]);
   });
 
-  it("URL sharing roundtrip uses optional input=1 flag when requested and recovers malformed fragments", async () => {
+  it("URL sharing roundtrip includes input data when requested and recovers malformed fragments", async () => {
     const graph = { nodes: [{ id: "n1", kind: "input.timeseries", params: {}, position: { x: 0, y: 0 } }], edges: [] };
     const bytes = new Uint8Array([7, 8, 9]).buffer;
     const fragment = encodeWorkflowToFragment(graph, { includeInput: true, inputs: [{ inputId: "in1", fileName: "x.bin", format: "application/octet-stream", bytes, sizeBytes: 3 }] });
     expect(fragment).toContain("workflow=");
-    expect(fragment).toContain("input=1");
-    expect(fragment).not.toMatch(/input=[A-Za-z0-9_-]{10,}/); // no embedded input payload
+    expect(fragment).toContain("input=");
 
     const decoded = decodeWorkflowFromFragment(fragment);
     expect(decoded.error).toBeNull();
     expect((decoded.workflow as any).nodes[0].id).toBe("n1");
-    // Contract: URL carries only the input-inclusion flag, not input bytes.
-    expect(decoded.inputs.length).toBe(0);
+    // When shared with input, the URL carries the input data.
+    expect(decoded.inputs.length).toBe(1);
+    const inp = decoded.inputs[0] as any;
+    expect(inp.inputId).toBe("in1");
+    const got = inp.bytes instanceof ArrayBuffer ? new Uint8Array(inp.bytes) : new Uint8Array((inp.bytes as any)?.buffer ?? inp.bytes ?? []);
+    expect(Array.from(got.slice(0, 3))).toEqual([7, 8, 9]);
 
     const parsedUrl = parseWorkflowFromUrl(`https://example.test/${fragment}`);
     expect(parsedUrl.error).toBeNull();
     expect(parsedUrl.includeInput).toBe(true);
+    expect(parsedUrl.inputs.length).toBe(1);
 
     const bad = decodeWorkflowFromFragment("#workflow=%%%notbase64%%%");
     expect(bad.workflow).toBeNull();

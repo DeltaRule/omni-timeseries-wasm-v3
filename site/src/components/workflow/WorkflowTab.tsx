@@ -389,43 +389,74 @@ export function WorkflowTab({
       }
       try {
         if (urlWorkflowApplied) {
-          // Shared URL is authoritative for this session; stale persisted inputs
-          // must not leak into exports/shares/reloads.
-          inputAutosaveRef.current.cancel();
-          if (!readOnlyRef.current && typeof indexedDB !== "undefined") {
-            try {
-              await storageRef.current.clearInputs();
-            } catch {
-              // ignore; best-effort to avoid stale-input leakage
+          // Shared URL is authoritative for the workflow itself. When the URL
+          // carries embedded input data, merge those inputs into the in-memory
+          // state and upsert them into storage WITHOUT clearing unrelated local
+          // inputs (clearing would cause data loss). A workflow-only (or flag-
+          // only) share must not wipe or replace local inputs.
+          const hasSharedInputs = Array.isArray(urlInputs) && urlInputs.length > 0;
+          if (hasSharedInputs) {
+            inputAutosaveRef.current.cancel();
+            const sharedMap: Record<string, unknown> = {};
+            for (let i = 0; i < urlInputs.length; i++) {
+              const input = urlInputs[i] as any;
+              if (!input || typeof input !== "object") continue;
+              const id = typeof input.inputId === "string" ? input.inputId : `input-${i + 1}`;
+              sharedMap[id] = input;
             }
-          }
-          const map: Record<string, unknown> = {};
-          for (let i = 0; i < urlInputs.length; i++) {
-            const input = urlInputs[i] as any;
-            if (!input || typeof input !== "object") continue;
-            const id = typeof input.inputId === "string" ? input.inputId : `input-${i + 1}`;
-            map[id] = input;
-          }
-          if (!cancelled) {
-            setRestoredRawInputs(map);
-            restoredInputsAppliedRef.current = true;
-          }
-          if (urlInputs.length > 0 && !readOnlyRef.current && typeof indexedDB !== "undefined") {
-            for (const [inputId, value] of Object.entries(map)) {
-              const rec = value as Record<string, unknown>;
-              const bytes = rec.bytes ?? rec.data ?? rec.buffer;
-              if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === '[object ArrayBuffer]') {
-                try {
-                  await storageRef.current.saveInput({
-                    inputId,
-                    fileName: typeof rec.fileName === "string" ? rec.fileName : inputId,
-                    format: typeof rec.format === "string" ? rec.format : "application/octet-stream",
-                    bytes: bytes as ArrayBuffer | ArrayBufferView,
-                  });
-                } catch {
-                  // ignore persistence errors for shared inputs
+            // Load existing inputs first so we merge (never wipe) local data.
+            let existingMap: Record<string, unknown> = {};
+            try {
+              const existing = await storageRef.current.listInputs();
+              if (Array.isArray(existing)) {
+                for (let i = 0; i < existing.length; i++) {
+                  const input = existing[i] as any;
+                  if (!input || typeof input !== "object") continue;
+                  const id = typeof input.inputId === "string" ? input.inputId : `input-${i + 1}`;
+                  existingMap[id] = input;
                 }
               }
+            } catch {
+              // ignore; best-effort merge base
+            }
+            const merged = { ...existingMap, ...sharedMap };
+            if (!cancelled) {
+              setRestoredRawInputs(merged);
+              restoredInputsAppliedRef.current = true;
+            }
+            if (!readOnlyRef.current && typeof indexedDB !== "undefined") {
+              for (const [inputId, value] of Object.entries(sharedMap)) {
+                const rec = value as Record<string, unknown>;
+                const bytes = rec.bytes ?? rec.data ?? rec.buffer;
+                if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === "[object ArrayBuffer]") {
+                  try {
+                    await storageRef.current.saveInput({
+                      inputId,
+                      fileName: typeof rec.fileName === "string" ? rec.fileName : inputId,
+                      format: typeof rec.format === "string" ? rec.format : "application/octet-stream",
+                      bytes: bytes as ArrayBuffer | ArrayBufferView,
+                    });
+                  } catch {
+                    // ignore persistence errors for shared inputs
+                  }
+                }
+              }
+            }
+          } else {
+            // No embedded input payload in the URL: preserve existing local inputs.
+            const inputs = await storageRef.current.listInputs();
+            if (!cancelled && Array.isArray(inputs)) {
+              const map: Record<string, unknown> = {};
+              for (let i = 0; i < inputs.length; i++) {
+                const input = inputs[i] as any;
+                if (!input || typeof input !== "object") continue;
+                const id = typeof input.inputId === "string" ? input.inputId : `input-${i + 1}`;
+                map[id] = input;
+              }
+              setRestoredRawInputs(map);
+              restoredInputsAppliedRef.current = true;
+            } else if (!cancelled) {
+              restoredInputsAppliedRef.current = true;
             }
           }
         } else {
@@ -625,14 +656,38 @@ export function WorkflowTab({
   };
 
   const collectPersistedInputs = async (): Promise<unknown[]> => {
-    // Prefer storage (source of truth) but fall back to in-memory restored inputs.
+    // Merge in-memory (most current) + persisted storage + current rawInput prop.
+    // This ensures "Share with input" actually includes input data even if the
+    // debounced autosave hasn't flushed yet or storage is unavailable.
+    const map = new Map<string, unknown>();
+    // Start with in-memory restored inputs (current session state).
+    for (const [id, value] of Object.entries(restoredRawInputs)) {
+      if (value && typeof value === "object") map.set(id, value);
+    }
+    // Include the live rawInput prop if it looks like an input record.
+    if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)) {
+      const rec = rawInput as Record<string, unknown>;
+      const bytes = rec.bytes ?? rec.data ?? rec.buffer;
+      if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === "[object ArrayBuffer]") {
+        const id = typeof rec.inputId === "string" ? rec.inputId : "default";
+        if (!map.has(id)) map.set(id, rec);
+      }
+    }
+    // Merge persisted records (source of truth across reloads) without overriding
+    // in-memory entries for the same id.
     try {
       const stored = await storageRef.current.listInputs();
-      if (Array.isArray(stored) && stored.length > 0) return stored;
+      if (Array.isArray(stored)) {
+        for (const rec of stored) {
+          if (!rec || typeof rec !== "object") continue;
+          const id = typeof (rec as any).inputId === "string" ? (rec as any).inputId : null;
+          if (id && !map.has(id)) map.set(id, rec);
+        }
+      }
     } catch {
-      // fall back
+      // fall back to what we have
     }
-    return Object.values(restoredRawInputs);
+    return Array.from(map.values());
   };
 
   const onExport = async (embedInput: boolean) => {
@@ -759,6 +814,11 @@ export function WorkflowTab({
   const onShare = async (includeInput: boolean) => {
     try {
       const inputs = includeInput ? await collectPersistedInputs() : undefined;
+      if (includeInput && (!inputs || inputs.length === 0)) {
+        setShareError(`[${STORAGE_ERROR.STORAGE_CORRUPT}] No input data available to include in the share link. Load an input first or use "Share workflow".`);
+        setShareUrl("");
+        return;
+      }
       const fragment = encodeWorkflowToFragment(editor.graph, {
         includeInput,
         inputs,
