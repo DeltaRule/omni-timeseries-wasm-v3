@@ -193,7 +193,8 @@ export function WorkflowTab({
   const readOnlyRef = useRef(false);
   const pendingRecomputeRef = useRef(false);
   const restoredInputsAppliedRef = useRef(false);
-  const skipNextAutosaveRef = useRef(false);
+  const skipNextAutosaveRef = useRef(0);
+  const skipNextInputAutosaveRef = useRef(0);
   const lockHandleRef = useRef<{ release: () => void } | null>(null);
   useEffect(() => { readOnlyRef.current = readOnly; }, [readOnly]);
   const reduceMotion = systemReduceMotion || settings.reduceMotion;
@@ -264,9 +265,15 @@ export function WorkflowTab({
     const bytes = rec.bytes ?? rec.data ?? rec.buffer;
     const fileName = typeof rec.fileName === "string" ? rec.fileName : (typeof rec.name === "string" ? rec.name : "input");
     const format = typeof rec.format === "string" ? rec.format : (typeof rec.mediaType === "string" ? rec.mediaType : "application/octet-stream");
-    if (!(bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes))) return;
+    if (!(bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any)) && Object.prototype.toString.call(bytes) !== "[object ArrayBuffer]") return;
     const record = { inputId, fileName, format, bytes };
-    setRestoredRawInputs((prev) => ({ ...prev, [inputId]: record }));
+    setRestoredRawInputs((prev) => {
+      const existing = prev[inputId] as Record<string, unknown> | undefined;
+      if (existing && existing.bytes === bytes && existing.fileName === fileName && existing.format === format) {
+        return prev;
+      }
+      return { ...prev, [inputId]: record };
+    });
   };
 
   useEffect(() => {
@@ -281,10 +288,12 @@ export function WorkflowTab({
       // Still handle URL fragment even without IndexedDB.
       if (typeof window !== "undefined" && window.location.hash.includes("workflow=")) {
         const parsed = parseWorkflowFromUrl(window.location.href);
+        try { window.history.replaceState(null, "", window.location.pathname + window.location.search); } catch { /* ignore */ }
         if (parsed.error) {
           setRecoveryError(parsed.error.message);
         } else if (parsed.workflow && typeof parsed.workflow === "object") {
-          skipNextAutosaveRef.current = true;
+          skipNextAutosaveRef.current += 1;
+          skipNextInputAutosaveRef.current += 1;
           editor.replaceGraph(parsed.workflow as WorkflowGraph);
           if (Array.isArray(parsed.inputs) && parsed.inputs.length > 0) {
             const map: Record<string, unknown> = {};
@@ -294,10 +303,8 @@ export function WorkflowTab({
               map[id] = item;
             }
             setRestoredRawInputs(map);
-            restoredInputsAppliedRef.current = true;
-          } else {
-            restoredInputsAppliedRef.current = true;
           }
+          restoredInputsAppliedRef.current = true;
           pendingRecomputeRef.current = true;
           hydratedRef.current = true;
           setHydrated(true);
@@ -333,6 +340,8 @@ export function WorkflowTab({
       let urlInputs: unknown[] = [];
       if (typeof window !== "undefined" && window.location.hash.includes("workflow=")) {
         const parsed = parseWorkflowFromUrl(window.location.href);
+        // Always clear the consumed fragment so it cannot re-apply on reload or leave stale state.
+        try { window.history.replaceState(null, "", window.location.pathname + window.location.search); } catch { /* ignore */ }
         if (parsed.error) {
           if (!cancelled) {
             // Actionable error only; do not expose the raw fragment as recovery JSON.
@@ -344,14 +353,16 @@ export function WorkflowTab({
           // Load shared workflow into editor and persist it as the active workflow
           // (so reload restores it) when not read-only.
           if (!cancelled) {
-            skipNextAutosaveRef.current = true;
+            skipNextAutosaveRef.current += 1;
             editor.replaceGraph(parsed.workflow as WorkflowGraph);
             urlWorkflowApplied = true;
             urlInputs = Array.isArray(parsed.inputs) ? parsed.inputs : [];
+            setShareUrl("");
+            setShareError(null);
+            setRecoveryRaw(null);
             if (!readOnlyRef.current) {
               try {
                 await storageRef.current.saveWorkflow(parsed.workflow);
-                broadcastSave({ at: new Date().toISOString(), kind: "shared-url" });
               } catch {
                 // ignore persistence errors; in-memory load still works
               }
@@ -366,7 +377,7 @@ export function WorkflowTab({
           // Only apply stored workflow when no URL workflow was applied and no
           // explicit initialGraph prop was provided.
           if (!cancelled && stored && typeof stored === "object") {
-            skipNextAutosaveRef.current = true;
+            skipNextAutosaveRef.current += 1;
             editor.replaceGraph(stored as WorkflowGraph);
           }
         }
@@ -421,6 +432,7 @@ export function WorkflowTab({
             }
             const merged = { ...existingMap, ...sharedMap };
             if (!cancelled) {
+              skipNextInputAutosaveRef.current += 1;
               setRestoredRawInputs(merged);
               restoredInputsAppliedRef.current = true;
             }
@@ -453,9 +465,12 @@ export function WorkflowTab({
                 const id = typeof input.inputId === "string" ? input.inputId : `input-${i + 1}`;
                 map[id] = input;
               }
+              skipNextInputAutosaveRef.current += 1;
               setRestoredRawInputs(map);
               restoredInputsAppliedRef.current = true;
             } else if (!cancelled) {
+              skipNextInputAutosaveRef.current += 1;
+              setRestoredRawInputs({});
               restoredInputsAppliedRef.current = true;
             }
           }
@@ -469,9 +484,12 @@ export function WorkflowTab({
               const id = typeof input.inputId === "string" ? input.inputId : `input-${i + 1}`;
               map[id] = input;
             }
+            skipNextInputAutosaveRef.current += 1;
             setRestoredRawInputs(map);
             restoredInputsAppliedRef.current = true;
           } else if (!cancelled) {
+            skipNextInputAutosaveRef.current += 1;
+            setRestoredRawInputs({});
             restoredInputsAppliedRef.current = true;
           }
         }
@@ -482,6 +500,9 @@ export function WorkflowTab({
           const code = err?.code ?? STORAGE_ERROR.STORAGE_CORRUPT;
           setRecoveryError((prev) => prev ?? `[${code}] ${(err?.message ?? "Failed to load stored inputs")}`);
         }
+      }
+      if (urlWorkflowApplied && !cancelled && !readOnlyRef.current) {
+        broadcastSave({ at: new Date().toISOString(), kind: "shared-url" });
       }
       try {
         const storedSettings = await storageRef.current.loadSettings();
@@ -532,8 +553,8 @@ export function WorkflowTab({
     if (typeof indexedDB === "undefined") return;
     if (!hydratedRef.current) return;
     if (readOnly) return;
-    if (skipNextAutosaveRef.current) {
-      skipNextAutosaveRef.current = false;
+    if (skipNextAutosaveRef.current > 0) {
+      skipNextAutosaveRef.current -= 1;
       return;
     }
     autosaveRef.current.schedule(editor.graph);
@@ -544,6 +565,12 @@ export function WorkflowTab({
     if (typeof indexedDB === "undefined") return;
     if (!hydratedRef.current) return;
     if (readOnly) return;
+    if (skipNextInputAutosaveRef.current > 0) {
+      skipNextInputAutosaveRef.current -= 1;
+      return;
+    }
+    // Do not persist an empty map automatically; explicit clear/import/template
+    // paths handle storage clearing to avoid resurrecting stale inputs.
     if (Object.keys(restoredRawInputs).length === 0) return;
     inputAutosaveRef.current.schedule(restoredRawInputs);
   }, [restoredRawInputs, readOnly, hydrated]);
@@ -574,7 +601,7 @@ export function WorkflowTab({
                 storageRef.current.listInputs().catch(() => []),
               ]);
               if (stored && typeof stored === "object") {
-                skipNextAutosaveRef.current = true;
+                skipNextAutosaveRef.current += 1;
                 editor.invalidateAll();
                 editor.replaceGraph(stored as WorkflowGraph);
               }
@@ -586,7 +613,11 @@ export function WorkflowTab({
                   const id = typeof input.inputId === "string" ? input.inputId : `input-${i + 1}`;
                   map[id] = input;
                 }
+                skipNextInputAutosaveRef.current += 1;
                 setRestoredRawInputs(map);
+              } else {
+                skipNextInputAutosaveRef.current += 1;
+                setRestoredRawInputs({});
               }
               // Trigger fresh recompute after peer update once restored inputs/state are committed.
               restoredInputsAppliedRef.current = true;
@@ -625,12 +656,14 @@ export function WorkflowTab({
       inputAutosaveRef.current.cancel();
       // Persist the template workflow immediately (do not rely on the 300ms graph autosave).
       // Skip the next graph-effect autosave to avoid a redundant write racing with this save.
-      skipNextAutosaveRef.current = true;
+      skipNextAutosaveRef.current += 1;
+      skipNextInputAutosaveRef.current += 1;
       editor.replaceGraph(workflow as WorkflowGraph);
       setRestoredRawInputs({});
       restoredInputsAppliedRef.current = true;
       setShareUrl("");
       setShareError(null);
+      setRecoveryError(null);
       editor.invalidateAll();
       // Clear persisted inputs and durably persist the template as the active workflow now.
       // Persist workflow first so a crash cannot restore the old workflow with inputs already cleared.
@@ -642,7 +675,7 @@ export function WorkflowTab({
             broadcastSave({ at: new Date().toISOString(), kind: "template" });
           } catch (error) {
             // Allow debounced autosave to retry if the immediate persist fails.
-            skipNextAutosaveRef.current = false;
+            skipNextAutosaveRef.current = 0;
             autosaveRef.current.schedule(workflow);
             const err = error as { message?: string; code?: string };
             setRecoveryError(`[${err?.code ?? STORAGE_ERROR.STORAGE_CORRUPT}] ${err?.message ?? "Failed to persist template"}`);
@@ -790,7 +823,9 @@ export function WorkflowTab({
 
       // Commit in-memory state only after persistence succeeded.
       autosaveRef.current.cancel();
-      skipNextAutosaveRef.current = true;
+      inputAutosaveRef.current.cancel();
+      skipNextAutosaveRef.current += 1;
+      skipNextInputAutosaveRef.current += 1;
       editor.invalidateAll();
       editor.replaceGraph(workflow as WorkflowGraph);
       setRestoredRawInputs(nextMap);
@@ -798,11 +833,15 @@ export function WorkflowTab({
       pendingRecomputeRef.current = true;
       setHydrationVersion((v) => v + 1);
       setRecoveryError(null);
+      setShareUrl("");
+      setShareError(null);
+      broadcastSave({ at: new Date().toISOString(), kind: "import" });
     } catch (error) {
       // Ensure no partial autosave commits a mixed import.
       autosaveRef.current.cancel();
       inputAutosaveRef.current.cancel();
-      skipNextAutosaveRef.current = false;
+      skipNextAutosaveRef.current = 0;
+      skipNextInputAutosaveRef.current += 1;
       // Keep previous in-memory state; do not apply partial import.
       setRestoredRawInputs(prevInputs);
       const err = error as { message?: string; code?: string };
@@ -813,19 +852,10 @@ export function WorkflowTab({
 
   const onShare = async (includeInput: boolean) => {
     try {
-      const inputs = includeInput ? await collectPersistedInputs() : undefined;
-      if (includeInput && (!inputs || inputs.length === 0)) {
-        setShareError(`[${STORAGE_ERROR.STORAGE_CORRUPT}] No input data available to include in the share link. Load an input first or use "Share workflow".`);
-        setShareUrl("");
-        return;
-      }
-      const fragment = encodeWorkflowToFragment(editor.graph, {
-        includeInput,
-        inputs,
-      });
+      const fragment = encodeWorkflowToFragment(editor.graph, { includeInput });
       const url = `${window.location.origin}${window.location.pathname}${fragment}`;
-      if (url.length > 64000 || fragment.length > 64000) {
-        setShareError(`[${STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE}] Share URL exceeds 64000 characters`);
+      if (url.length > WORKFLOW_URL_FRAGMENT_MAX_CHARS || fragment.length > WORKFLOW_URL_FRAGMENT_MAX_CHARS) {
+        setShareError(`[${STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE}] Share URL exceeds ${WORKFLOW_URL_FRAGMENT_MAX_CHARS} characters`);
         setShareUrl("");
         return;
       }
@@ -853,7 +883,8 @@ export function WorkflowTab({
       if (typeof localStorage !== "undefined") {
         try { localStorage.removeItem(SETTINGS_STORAGE_KEY); } catch { /* ignore */ }
       }
-      skipNextAutosaveRef.current = true;
+      skipNextAutosaveRef.current += 1;
+      skipNextInputAutosaveRef.current += 1;
       editor.replaceGraph({ nodes: [], edges: [] } as WorkflowGraph);
       setRestoredRawInputs({});
       restoredInputsAppliedRef.current = true;

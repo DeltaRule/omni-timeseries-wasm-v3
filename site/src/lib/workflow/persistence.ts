@@ -1389,21 +1389,11 @@ export function encodeWorkflowToFragment(workflow: unknown, options: UrlShareOpt
     throw coded(STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE, "compressed workflow exceeds 64000 chars");
   }
   let result = `#workflow=${encoded}`;
-  // Optional input sharing: when explicitly requested, embed input data in the
-  // fragment (compressed) so the link actually carries the inputs. The legacy
-  // `input=1` flag is also accepted on decode for backward compatibility.
+  // Optional input sharing: when explicitly requested, emit the `input=1` flag
+  // (contract). Backward-compatible decode also accepts a compressed input payload.
   const includeInput = options.includeInput ?? options.input ?? false;
   if (includeInput) {
-    const rawInputs = options.inputs ?? options.inputData ?? options.rawInput;
-    const hasInputData = rawInputs !== undefined && rawInputs !== null && !(Array.isArray(rawInputs) && rawInputs.length === 0);
-    if (hasInputData) {
-      const normalized = normalizeEmbeddedInputValue(rawInputs);
-      const inputJson = stableStringify(normalized);
-      const inputEncoded = compressWorkflowJson(inputJson);
-      result += `&input=${inputEncoded}`;
-    }
-    // If no input data is available, omit the param rather than emitting a
-    // misleading flag-only marker that contains no actual input data.
+    result += "&input=1";
   }
   if (result.length > WORKFLOW_URL_FRAGMENT_MAX_CHARS) {
     throw coded(STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE, "compressed workflow exceeds 64000 chars");
