@@ -25,6 +25,7 @@ import {
   encodeWorkflowToFragment,
   parseWorkflowFromUrl,
   STORAGE_ERROR,
+  WORKFLOW_URL_FRAGMENT_MAX_CHARS,
 } from "@/lib/workflow/persistence";
 import { useWorkflowEditor } from "@/lib/workflow/use-workflow-editor";
 import type { TimeSeriesWasm } from "@/lib/wasm";
@@ -187,6 +188,7 @@ export function WorkflowTab({
   const [templateId, setTemplateId] = useState<string>(listTemplates()[0]?.id ?? "");
   const [exportEmbedInput, setExportEmbedInput] = useState(false);
   const [hydrationVersion, setHydrationVersion] = useState(0);
+  const [hydrated, setHydrated] = useState(false);
   const hydratedRef = useRef(false);
   const readOnlyRef = useRef(false);
   const pendingRecomputeRef = useRef(false);
@@ -204,6 +206,7 @@ export function WorkflowTab({
     else root.classList.toggle("dark", window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ?? false);
   }, [settings.theme]);
   const handleSettingsChange = (next: EngineSettings) => {
+    if (readOnlyRef.current) return;
     setSettings(next);
     if (typeof indexedDB !== "undefined") {
       void persistSettings(next).catch(() => undefined);
@@ -310,11 +313,13 @@ export function WorkflowTab({
           }
           pendingRecomputeRef.current = true;
           hydratedRef.current = true;
+          setHydrated(true);
           setHydrationVersion((v) => v + 1);
           return;
         }
       }
       hydratedRef.current = true;
+      setHydrated(true);
       return;
     }
     let cancelled = false;
@@ -369,16 +374,20 @@ export function WorkflowTab({
       }
 
       try {
-        const stored = await storageRef.current.loadWorkflow();
-        // Only apply stored workflow when no URL workflow was applied and no
-        // explicit initialGraph prop was provided.
-        if (!cancelled && !urlWorkflowApplied && initialGraph === undefined && stored && typeof stored === "object") {
-          skipNextAutosaveRef.current = true;
-          editor.replaceGraph(stored as WorkflowGraph);
+        if (!urlWorkflowApplied && initialGraph === undefined) {
+          const stored = await storageRef.current.loadWorkflow();
+          // Only apply stored workflow when no URL workflow was applied and no
+          // explicit initialGraph prop was provided.
+          if (!cancelled && stored && typeof stored === "object") {
+            skipNextAutosaveRef.current = true;
+            editor.replaceGraph(stored as WorkflowGraph);
+          }
         }
       } catch (error) {
-        loadFailed = true;
-        if (!cancelled) {
+        // Corrupt/migraton-failed stored workflow only blocks when we actually
+        // needed it. A valid shared URL or explicit initialGraph takes precedence.
+        if (!cancelled && !urlWorkflowApplied && initialGraph === undefined) {
+          loadFailed = true;
           const err = error as { code?: string; message?: string };
           const code = err?.code ?? STORAGE_ERROR.STORAGE_CORRUPT;
           setRecoveryError(`[${code}] ${(err?.message ?? "Failed to load workflow")}`);
@@ -392,19 +401,29 @@ export function WorkflowTab({
         }
       }
       try {
-        const inputs = urlWorkflowApplied ? urlInputs : await storageRef.current.listInputs();
-        if (!cancelled && Array.isArray(inputs)) {
+        if (urlWorkflowApplied) {
+          // Shared URL is authoritative for this session; stale persisted inputs
+          // must not leak into exports/shares/reloads.
+          inputAutosaveRef.current.cancel();
+          if (!readOnlyRef.current && typeof indexedDB !== "undefined") {
+            try {
+              await storageRef.current.clearInputs();
+            } catch {
+              // ignore; best-effort to avoid stale-input leakage
+            }
+          }
           const map: Record<string, unknown> = {};
-          for (let i = 0; i < inputs.length; i++) {
-            const input = inputs[i] as any;
+          for (let i = 0; i < urlInputs.length; i++) {
+            const input = urlInputs[i] as any;
             if (!input || typeof input !== "object") continue;
             const id = typeof input.inputId === "string" ? input.inputId : `input-${i + 1}`;
             map[id] = input;
           }
-          setRestoredRawInputs(map);
-          restoredInputsAppliedRef.current = true;
-          // If inputs came from a shared URL, persist them so reload can restore them (only when not read-only).
-          if (urlWorkflowApplied && urlInputs.length > 0 && !readOnlyRef.current) {
+          if (!cancelled) {
+            setRestoredRawInputs(map);
+            restoredInputsAppliedRef.current = true;
+          }
+          if (urlInputs.length > 0 && !readOnlyRef.current && typeof indexedDB !== "undefined") {
             for (const [inputId, value] of Object.entries(map)) {
               const rec = value as Record<string, unknown>;
               const bytes = rec.bytes ?? rec.data ?? rec.buffer;
@@ -422,8 +441,21 @@ export function WorkflowTab({
               }
             }
           }
-        } else if (!cancelled) {
-          restoredInputsAppliedRef.current = true;
+        } else {
+          const inputs = await storageRef.current.listInputs();
+          if (!cancelled && Array.isArray(inputs)) {
+            const map: Record<string, unknown> = {};
+            for (let i = 0; i < inputs.length; i++) {
+              const input = inputs[i] as any;
+              if (!input || typeof input !== "object") continue;
+              const id = typeof input.inputId === "string" ? input.inputId : `input-${i + 1}`;
+              map[id] = input;
+            }
+            setRestoredRawInputs(map);
+            restoredInputsAppliedRef.current = true;
+          } else if (!cancelled) {
+            restoredInputsAppliedRef.current = true;
+          }
         }
       } catch (error) {
         if (!cancelled) {
@@ -445,11 +477,13 @@ export function WorkflowTab({
         // If load failed due to corruption/migration, do NOT mark hydrated in a way that allows autosave overwrite.
         if (loadFailed) {
           hydratedRef.current = false;
+          setHydrated(false);
           // Prevent accidental overwrite from UI interactions, but keep Clear Data available.
           setReadOnly(true);
           readOnlyRef.current = true;
         } else {
           hydratedRef.current = true;
+          setHydrated(true);
           // Persist any rawInput prop that arrived before hydration completed.
           if (!readOnlyRef.current && rawInput !== undefined && rawInput !== null) {
             const rec = (rawInput && typeof rawInput === "object") ? (rawInput as Record<string, unknown>) : null;
@@ -583,8 +617,13 @@ export function WorkflowTab({
     if (!confirmed) return;
     try {
       const workflow = applyTemplate(templateId);
+      // Cancel pending autosaves so stale workflow/inputs cannot leak after replacement.
+      autosaveRef.current.cancel();
+      inputAutosaveRef.current.cancel();
+      skipNextAutosaveRef.current = false;
       editor.replaceGraph(workflow as WorkflowGraph);
       setRestoredRawInputs({});
+      restoredInputsAppliedRef.current = true;
       setShareUrl("");
       setShareError(null);
       editor.invalidateAll();
@@ -628,6 +667,9 @@ export function WorkflowTab({
 
   const onImportFile = async (file: File | null) => {
     if (!file || readOnly) return;
+    // Cancel pending autosaves so stale values cannot race with import persistence.
+    autosaveRef.current.cancel();
+    inputAutosaveRef.current.cancel();
     const prevGraph = editor.graph;
     const prevInputs = restoredRawInputs;
     let prevStoredInputs: unknown[] = [];
@@ -717,6 +759,7 @@ export function WorkflowTab({
     } catch (error) {
       // Ensure no partial autosave commits a mixed import.
       autosaveRef.current.cancel();
+      inputAutosaveRef.current.cancel();
       skipNextAutosaveRef.current = false;
       // Keep previous in-memory state; do not apply partial import.
       setRestoredRawInputs(prevInputs);
@@ -755,13 +798,18 @@ export function WorkflowTab({
       : false;
     if (!confirmed) return;
     try {
+      // Cancel pending autosaves so they cannot resurrect cleared data.
+      autosaveRef.current.cancel();
+      inputAutosaveRef.current.cancel();
       await storageRef.current.clearData();
       // Also clear legacy localStorage settings so stale values do not resurrect after clear.
       if (typeof localStorage !== "undefined") {
         try { localStorage.removeItem(SETTINGS_STORAGE_KEY); } catch { /* ignore */ }
       }
+      skipNextAutosaveRef.current = true;
       editor.replaceGraph({ nodes: [], edges: [] } as WorkflowGraph);
       setRestoredRawInputs({});
+      restoredInputsAppliedRef.current = true;
       setSettings({ ...DEFAULT_ENGINE_SETTINGS });
       setRecoveryError(null);
       setRecoveryRaw(null);
@@ -770,6 +818,7 @@ export function WorkflowTab({
       setReadOnly(false);
       readOnlyRef.current = false;
       hydratedRef.current = true;
+      setHydrated(true);
       broadcastSave({ cleared: true });
     } catch (error) {
       const err = error as { message?: string; code?: string };
@@ -794,6 +843,14 @@ export function WorkflowTab({
       ? `${sampleSeries.label ?? "series"} (${sampleSeries.values.length} samples)`
       : "no dataset loaded");
   const resolvedWorkflowName = workflowName ?? sampleSeries?.label ?? "workflow";
+  const shareFragmentTooLarge = useMemo(() => {
+    try {
+      const fragment = encodeWorkflowToFragment(editor.graph);
+      return fragment.length > WORKFLOW_URL_FRAGMENT_MAX_CHARS;
+    } catch (error) {
+      return (error as { code?: string })?.code === STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE;
+    }
+  }, [editor.graph]);
   return (
     <ReactFlowProvider>
       {multiTabConflict ? (
@@ -858,14 +915,14 @@ export function WorkflowTab({
             value={templateId}
             onChange={(e) => setTemplateId(e.target.value)}
             className="rounded border border-slate-300 bg-white px-1 py-1 text-[11px]"
-            disabled={readOnly}
+            disabled={readOnly || !hydrated}
           >
             {listTemplates().map((t) => (
               <option key={t.id} value={t.id}>{t.name}</option>
             ))}
           </select>
         </label>
-        <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-50" onClick={onApplyTemplate} disabled={readOnly}>
+        <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-50" onClick={onApplyTemplate} disabled={readOnly || !hydrated}>
           Replace with template
         </button>
         <label className="flex items-center gap-1 self-end rounded border border-slate-200 bg-white px-2 py-1 text-[10px] text-slate-700">
@@ -874,11 +931,11 @@ export function WorkflowTab({
             type="checkbox"
             checked={exportEmbedInput}
             onChange={(e) => setExportEmbedInput(e.target.checked)}
-            disabled={readOnly}
+            disabled={readOnly || !hydrated}
           />
           <span>Include input</span>
         </label>
-        <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-50" onClick={() => void onExport(exportEmbedInput)} disabled={readOnly}>
+        <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-50" onClick={() => void onExport(exportEmbedInput)} disabled={readOnly || !hydrated}>
           Export workflow
         </button>
         <label className="flex flex-col gap-0.5">
@@ -887,20 +944,21 @@ export function WorkflowTab({
             aria-label="Import workflow JSON"
             type="file"
             accept="application/json,.json"
-            disabled={readOnly}
+            disabled={readOnly || !hydrated}
             onChange={(e) => { void onImportFile(e.target.files?.[0] ?? null); e.target.value = ""; }}
             className="text-[10px]"
           />
         </label>
-        <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-50" onClick={() => onShare(false)} disabled={readOnly}>
+        <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-50" onClick={() => onShare(false)} disabled={readOnly || !hydrated || shareFragmentTooLarge} title={shareFragmentTooLarge ? "Workflow is too large to share as a URL" : undefined}>
           Share link
         </button>
-        <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-50" onClick={() => onShare(true)} disabled={readOnly}>
+        <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-50" onClick={() => onShare(true)} disabled={readOnly || !hydrated || shareFragmentTooLarge} title={shareFragmentTooLarge ? "Workflow is too large to share as a URL" : undefined}>
           Share link with input
         </button>
         <button type="button" className="rounded border border-red-300 bg-white px-2 py-1 text-red-700 disabled:opacity-50" onClick={() => void onClearData()} disabled={multiTabConflict}>
           Clear data
         </button>
+        {shareFragmentTooLarge ? <div role="status" className="w-full text-amber-700">[{STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE}] Workflow is too large to share as a URL (limit {WORKFLOW_URL_FRAGMENT_MAX_CHARS} chars). Link generation is disabled.</div> : null}
         {shareError ? <div role="alert" className="w-full text-red-700">{shareError}</div> : null}
         {shareUrl ? (
           <label className="flex w-full flex-col gap-0.5">

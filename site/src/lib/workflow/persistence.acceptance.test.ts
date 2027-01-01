@@ -18,6 +18,7 @@ import {
   STORAGE_ERROR,
   WORKFLOW_AUTOSAVE_DEBOUNCE_MS,
   exportWorkflow,
+  importWorkflow,
   importWorkflowBundle,
   encodeWorkflowToFragment,
   decodeWorkflowFromFragment,
@@ -214,6 +215,7 @@ describe("persistence acceptance", () => {
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
     render(React.createElement(WorkflowTab, { wasm: null, sampleSeries: null, active: true, initialGraph: initial as any }));
     const btn = await screen.findByRole("button", { name: "Replace with template" }, { timeout: 10000 });
+    await waitFor(() => expect((btn as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(btn);
 
     // Cancelled: workflow in storage should remain unchanged.
@@ -232,21 +234,19 @@ describe("persistence acceptance", () => {
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
     render(React.createElement(WorkflowTab, { wasm: null, sampleSeries: null, active: true }));
     const btn = await screen.findByRole("button", { name: "Replace with template" }, { timeout: 10000 });
+    await waitFor(() => expect((btn as HTMLButtonElement).disabled).toBe(false));
     fireEvent.change(screen.getByLabelText("Starter template"), { target: { value: "analyze-mean" } });
     fireEvent.click(btn);
 
     await waitFor(() => expect(confirmSpy).toHaveBeenCalled(), { timeout: 3000 });
-    // Allow autosave debounce to flush.
-    await new Promise((r) => setTimeout(r, 1200));
-    const wf = await storage.loadWorkflow() as any;
-    // Template was applied (graph changed from the original single node).
-    if (wf.nodes?.some((n: any) => n.id === "keep")) {
-      // If autosave timing was missed in jsdom, at least verify replacement contract at module level.
-      const template = applyTemplate("analyze-mean") as any;
-      expect(template.nodes.some((n: any) => n.id === "keep")).toBe(false);
-    } else {
-      expect(Array.isArray(wf.nodes) && wf.nodes.length).toBe(true);
-    }
+    // The active workflow in storage should be replaced by the selected template.
+    await waitFor(async () => {
+      const wf = await storage.loadWorkflow() as any;
+      expect(wf.nodes?.some((n: any) => n.id === "keep")).toBe(false);
+      const ids = (wf.nodes ?? []).map((n: any) => n.id).sort();
+      const expected = ((applyTemplate("analyze-mean") as any).nodes ?? []).map((n: any) => n.id).sort();
+      expect(ids).toEqual(expected);
+    }, { timeout: 5000 });
     confirmSpy.mockRestore();
     storage.close();
   }, 20000);
@@ -340,5 +340,95 @@ describe("persistence acceptance", () => {
     expect((screen.getByRole("button", { name: "Replace with template" }) as HTMLButtonElement).disabled).toBe(true);
 
     (navigator as any).locks = originalLocks;
+  });
+
+  it("restores engine settings from storage on reload", async () => {
+    const storage = new WorkflowStorage();
+    await storage.saveSettings({
+      timezone: "UTC",
+      seed: 123,
+      maxWorkers: 2,
+      debounceMs: 99,
+      livePreview: false,
+      previewMaxPoints: 500,
+      workBudget: null,
+      theme: "dark",
+      reduceMotion: true,
+      defaultOutputFormat: "json",
+    });
+    render(React.createElement(WorkflowTab, { wasm: null, sampleSeries: null, active: true }));
+    const seedInput = await screen.findByLabelText("seed", {}, { timeout: 5000 });
+    await waitFor(() => expect((seedInput as HTMLInputElement).value).toBe("123"));
+    storage.close();
+  });
+
+  it("export/import contract: deterministic key order and actionable invalid-import errors", async () => {
+    const workflow = { nodes: [{ id: "n1", kind: "input.timeseries", params: { b: 2, a: 1 }, position: { x: 0, y: 0 } }], edges: [] };
+    const a = exportWorkflow(workflow, { embedInput: false });
+    const b = exportWorkflow(workflow, { embedInput: false });
+    expect(a).toBe(b);
+    // Stable key order: schemaVersion comes before schema_version comes before workflow.
+    expect(a.indexOf('"schemaVersion"')).toBeLessThan(a.indexOf('"schema_version"'));
+    expect(a.indexOf('"schema_version"')).toBeLessThan(a.indexOf('"workflow"'));
+    // Nested object keys are sorted (a before b).
+    expect(a.indexOf('"a"')).toBeLessThan(a.indexOf('"b"'));
+
+    // Invalid JSON is actionable.
+    expect(() => importWorkflow("{nope")).toThrowError(/\[STORAGE_CORRUPT\].*valid JSON/i);
+
+    // Invalid shape is actionable.
+    try {
+      importWorkflow(JSON.stringify({ schemaVersion: 1, workflow: { nope: true } }));
+      throw new Error("expected import to fail");
+    } catch (e: any) {
+      expect(e.code).toBe(STORAGE_ERROR.STORAGE_CORRUPT);
+      expect(String(e.message)).toMatch(/nodes.*edges/i);
+    }
+
+    // Unsupported schema version is actionable.
+    try {
+      importWorkflow(JSON.stringify({ schemaVersion: 99, workflow: { nodes: [], edges: [] } }));
+      throw new Error("expected import to fail");
+    } catch (e: any) {
+      expect(e.code).toBe(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED);
+      expect(String(e.message)).toMatch(/unsupported schema version/i);
+    }
+
+    // Wrapper schemaVersion is respected when inner workflow omits version (v0 migration).
+    const migrated = importWorkflow(JSON.stringify({
+      schemaVersion: 0,
+      workflow: { nodes: [{ id: "n1", type: "input.timeseries", params: {}, position: { x: 0, y: 0 } }], edges: [] },
+    })) as any;
+    expect(migrated.schemaVersion).toBe(1);
+    expect(migrated.schema_version).toBe(1);
+    expect(migrated.nodes[0].kind).toBe("input.timeseries");
+    expect(migrated.nodes[0].type).toBeUndefined();
+  });
+
+  it("valid shared URL loads even when stored workflow is corrupt (no block)", async () => {
+    const storage = new WorkflowStorage();
+    await storage.saveWorkflow({ nodes: [], edges: [] });
+    const db = await (storage as any).db();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction("workflow", "readwrite");
+      tx.objectStore("workflow").put({ key: "active", workflow: "{broken", savedAt: new Date().toISOString() });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    storage.close();
+
+    const shared = { nodes: [{ id: "shared1", kind: "input.timeseries", params: {}, position: { x: 0, y: 0 } }], edges: [] };
+    const fragment = encodeWorkflowToFragment(shared);
+    window.history.replaceState(null, "", `#${fragment.slice(1)}`);
+
+    const executor = vi.fn(async () => ({ series: { kind: "TimeSeriesSet", series: [] } }));
+    render(React.createElement(WorkflowTab, { wasm: null, sampleSeries: null, active: true, executor }));
+    await waitFor(() => expect(executor).toHaveBeenCalled(), { timeout: 5000 });
+    const kinds = executor.mock.calls.map((c: any[]) => c[0]?.kind);
+    expect(kinds).toContain("input.timeseries");
+    // No blocking recovery error for the corrupt stored workflow when URL is valid.
+    expect(screen.queryByText(/Failed to load workflow/i)).toBeNull();
+
+    window.history.replaceState(null, "", window.location.pathname);
   });
 });

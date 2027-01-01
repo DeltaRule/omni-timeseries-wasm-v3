@@ -1269,7 +1269,28 @@ export function importWorkflow(input: unknown): unknown {
   }
   let migrated: unknown;
   try {
-    migrated = migrateWorkflowIfNeeded(workflow);
+    if (obj.workflow !== undefined && workflow && typeof workflow === "object" && !Array.isArray(workflow)) {
+      const inner = workflow as Record<string, unknown>;
+      const innerVersion = inner.schemaVersion ?? inner.schema_version;
+      const wrapperVersion = obj.schemaVersion ?? obj.schema_version;
+      if (innerVersion === undefined && wrapperVersion !== undefined) {
+        const wv = typeof wrapperVersion === "number" ? wrapperVersion : Number(wrapperVersion);
+        if (Number.isInteger(wv) && wv === 0) {
+          // Respect wrapper schemaVersion when the wrapped payload omits it (legacy v0).
+          migrated = migrateWorkflowIfNeeded({
+            ...(inner as Record<string, unknown>),
+            schemaVersion: 0,
+            schema_version: 0,
+          });
+        } else {
+          migrated = migrateWorkflowIfNeeded(workflow);
+        }
+      } else {
+        migrated = migrateWorkflowIfNeeded(workflow);
+      }
+    } else {
+      migrated = migrateWorkflowIfNeeded(workflow);
+    }
   } catch (error) {
     if (error instanceof WorkflowStorageError) throw error;
     throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, (error as Error)?.message ?? "migration failed");
