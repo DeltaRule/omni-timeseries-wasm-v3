@@ -10,6 +10,7 @@ import { createLocalExecutor, type SampleSeries } from "@/lib/workflow/executors
 import type { NodeExecutor } from "@/lib/workflow/runtime";
 import { useReducedMotion } from "@/lib/workflow/use-reduced-motion";
 import { DEFAULT_ENGINE_SETTINGS, type EngineSettings, type WorkflowGraph } from "@/lib/workflow/types";
+import { WorkflowStorage, createAutosave } from "@/lib/workflow/persistence";
 import { useWorkflowEditor } from "@/lib/workflow/use-workflow-editor";
 import type { TimeSeriesWasm } from "@/lib/wasm";
 
@@ -176,6 +177,27 @@ export function WorkflowTab({
   );
   const executor = executorOverride ?? localExecutor;
   const editor = useWorkflowEditor({ executor, initialGraph });
+  // Persist the active workflow locally and restore on mount (session outputs
+  // are never persisted, so a reload recomputes fresh results).
+  const storageRef = useRef(new WorkflowStorage());
+  const autosaveRef = useRef(createAutosave((value) => {
+    void storageRef.current.saveWorkflow(value).catch(() => undefined);
+  }));
+  useEffect(() => {
+    if (typeof indexedDB === "undefined") return;
+    let cancelled = false;
+    storageRef.current.loadWorkflow().then((stored) => {
+      if (cancelled || !stored || typeof stored !== "object") return;
+      editor.replaceGraph(stored as WorkflowGraph);
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (typeof indexedDB === "undefined") return;
+    autosaveRef.current.schedule(editor.graph);
+    return () => { void autosaveRef.current.flush(); };
+  }, [editor.graph]);
   useWorkflowShortcuts(editor, active, shortcutScopeRef);
   // A new dataset or WASM module invalidates every cached node output: a
   // success from the previous data source must not be reused as fresh.
