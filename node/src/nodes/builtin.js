@@ -5150,13 +5150,6 @@ function predictNode(context) {
 // Analysis / output nodes (ticket 11f74345)
 // ---------------------------------------------------------------------------
 
-function ensureSeriesSetLocal(value, context) {
-  if (value && Array.isArray(value.series)) return value;
-  // allow direct array
-  if (Array.isArray(value)) return { kind: 'TimeSeriesSet', series: value };
-  throw nodeFailed(context, 'expected a TimeSeriesSet payload');
-}
-
 function analyzeStatsNode(context) {
   const input = ensureSeriesSet(context.inputs.data ?? context.inputs.series ?? context.inputs.input, context);
   const params = context.params || {};
@@ -5344,6 +5337,9 @@ function evaluateBacktestNode(context) {
   const params = context.params || {};
   const actualInput = context.inputs.actual ?? context.inputs.data ?? context.inputs.series;
   const predictedInput = context.inputs.predicted ?? null;
+  if (actualInput === undefined || actualInput === null) {
+    throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, 'Backtest requires an actual input dataset/series', {});
+  }
   const actualColumn = params.actualColumn || null;
   const predictedColumn = params.predictedColumn || null;
   if (actualColumn && predictedColumn && String(actualColumn) === String(predictedColumn)) {
@@ -5576,7 +5572,20 @@ function decomposeNode(context) {
       if (!stlFn) {
         throw nodeFailCode(context, ERROR_CODES.WASM_EXPORT_NOT_FOUND, 'STL decomposition requires the WASM export stl_decompose_series to be available');
       }
-      const ts = BigInt64Array.from((s.timestamps_ms ?? []).map((t) => BigInt(t)));
+      const rawTs = Array.isArray(s.timestamps_ms) ? s.timestamps_ms : (Array.isArray(s.timestamps) ? s.timestamps : []);
+      const sanitizedTs = Array.from({ length: n }, (_, i) => {
+        const t = rawTs[i];
+        if (t === null || t === undefined) return BigInt(i + 1);
+        if (typeof t === 'bigint') return t;
+        const num = Number(t);
+        if (!Number.isFinite(num)) return BigInt(i + 1);
+        try { return BigInt(Math.trunc(num)); } catch { return BigInt(i + 1); }
+      });
+      let tsArr = sanitizedTs;
+      for (let i = 1; i < tsArr.length; i++) {
+        if (!(tsArr[i] > tsArr[i - 1])) { tsArr = Array.from({ length: n }, (_, j) => BigInt(j + 1)); break; }
+      }
+      const ts = BigInt64Array.from(tsArr);
       const vs = Float64Array.from(vals.map((v) => (v === null || !Number.isFinite(v) ? Number.NaN : v)));
       // returns flat [seasonal(n), trend(n), resid(n)] (additive)
       const flat = Array.from(stlFn(ts, vs, period, 0, 0, 0, false, 2, 0), (x) => Number(x));
@@ -5906,6 +5915,9 @@ function chartNode(context) {
     } else if ((resolvedXColumn === 'time' || resolvedXColumn === 'timestamp') && available.includes('name') && available.includes('value')) {
       // Metrics rows are normalized to {name,value}; default x is not present.
       resolvedXColumn = 'name';
+    } else if ((resolvedXColumn === 'time' || resolvedXColumn === 'timestamp') && available.includes('key')) {
+      // Predict-style metrics rows keyed by series key.
+      resolvedXColumn = 'key';
     } else {
       throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `chart x column not found: ${xColumn}`, { column: xColumn, available });
     }

@@ -1651,7 +1651,20 @@ function curatedExecutor(
           if (typeof stlFn !== "function") {
             throw nodeError(NODE_ERROR.WASM_EXPORT_NOT_FOUND, "STL decomposition requires the WASM export stl_decompose_series to be available");
           }
-          const ts = BigInt64Array.from((e.timestamps_ms ?? []).map((t: unknown) => BigInt(t as any)));
+          const rawTs = Array.isArray(e.timestamps_ms) ? e.timestamps_ms : (Array.isArray(e.timestamps) ? e.timestamps : []);
+          const sanitizedTs = Array.from({ length: n }, (_, i) => {
+            const t = rawTs[i];
+            if (t === null || t === undefined) return BigInt(i + 1);
+            if (typeof t === "bigint") return t;
+            const num = Number(t);
+            if (!Number.isFinite(num)) return BigInt(i + 1);
+            try { return BigInt(Math.trunc(num)); } catch { return BigInt(i + 1); }
+          });
+          let tsArr = sanitizedTs;
+          for (let i = 1; i < tsArr.length; i++) {
+            if (!(tsArr[i] > tsArr[i - 1])) { tsArr = Array.from({ length: n }, (_, j) => BigInt(j + 1)); break; }
+          }
+          const ts = BigInt64Array.from(tsArr);
           const vs = Float64Array.from(vals.map((v) => (v === null || !Number.isFinite(v) ? Number.NaN : (v as number))));
           // stl_decompose_series(timestamps, values, period, seasonal, trend, low_pass, robust, inner_iter, outer_iter)
           // returns flat [seasonal(n), trend(n), resid(n)] (additive decomposition).
@@ -2254,6 +2267,7 @@ function curatedExecutor(
       const status = {
         kind: "AssertStatus",
         passed: result.passed,
+        ok: result.passed,
         failures: result.failures,
         assertionCount: assertions.length,
         logLevel,

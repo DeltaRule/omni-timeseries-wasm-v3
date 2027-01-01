@@ -359,18 +359,22 @@ function toI64Array(values, name) {
       throw new Error(`raw WASM argument "${name}"[${i}] is missing; integer arrays do not support null/undefined`);
     }
     if (typeof v === 'bigint') return v;
+    if (typeof v === 'number' && Number.isFinite(v)) return BigInt(Math.trunc(v));
+    if (typeof v === 'string' && /^-?\d+$/.test(v.trim())) return BigInt(v.trim());
+    if (typeof v === 'boolean') return BigInt(v ? 1 : 0);
     const n = Number(v);
-    if (!Number.isFinite(n) || !Number.isInteger(n)) throw new Error(`raw WASM argument "${name}"[${i}] must be an integer timestamp`);
-    return BigInt(n);
+    if (Number.isFinite(n)) return BigInt(Math.trunc(n));
+    throw new Error(`raw WASM argument "${name}"[${i}] must be an integer`);
   }));
 }
 function toF64Array(values, name) {
   return Float64Array.from((Array.from(values ?? [])).map((v, i) => {
     if (v === null || v === undefined) return Number.NaN;
-    const n = typeof v === 'bigint' ? Number(v) : Number(v);
-    if (Number.isNaN(n)) return Number.NaN;
-    if (!Number.isFinite(n)) throw new Error(`raw WASM argument "${name}"[${i}] must be a finite number`);
-    return n;
+    if (typeof v === 'bigint') return Number(v);
+    if (typeof v === 'number') return v;
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : Number.NaN;
   }));
 }
 function toU32Array(values, name) {
@@ -378,11 +382,12 @@ function toU32Array(values, name) {
     if (v === null || v === undefined) {
       throw new Error(`raw WASM argument "${name}"[${i}] is missing; unsigned integer arrays do not support null/undefined`);
     }
-    const n = Number(v);
-    if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > 0xffffffff) {
+    const n = (typeof v === 'boolean') ? (v ? 1 : 0) : Number(v);
+    const t = Math.trunc(n);
+    if (!Number.isFinite(t) || t < 0 || t > 0xffffffff) {
       throw new Error(`raw WASM argument "${name}"[${i}] must be an unsigned 32-bit integer`);
     }
-    return n;
+    return t;
   }));
 }
 function toBoolArray(values) { return Array.from(values ?? []).map((v) => Boolean(v)); }
@@ -585,6 +590,14 @@ function selectArrayColumn(payload, columnName, compact, explicit = false) {
   return payload;
 }
 
+function formatRawValue(value) {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'object' && !(value instanceof Uint8Array)) {
+    try { return JSON.stringify(value); } catch { return value; }
+  }
+  return value;
+}
+
 export function rawArgument(rustType, value, name, optional, columnSelector, explicitSelector = false) {
   if (value === undefined || value === null) {
     if (optional) return undefined;
@@ -611,7 +624,7 @@ export function rawArgument(rustType, value, name, optional, columnSelector, exp
     case 'i32': case 'u32': case 'usize': { const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new RawWasmNodeError('NODE_FAILED', `${name} must be a number`); return Math.trunc(n); }
     case 'i64': case 'u64': { if (typeof value === 'bigint') return value; const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new RawWasmNodeError('NODE_FAILED', `${name} must be a number`); return BigInt(Math.trunc(n)); }
     case 'f64': { const n = Number(asScalarNumber(value)); if (!Number.isFinite(n)) throw new RawWasmNodeError('NODE_FAILED', `${name} must be a number`); return n; }
-    case '&str': case 'String': return String(value);
+    case '&str': case 'String': return String(formatRawValue(value));
     case 'JsValue': return value;
     default: return value;
   }
