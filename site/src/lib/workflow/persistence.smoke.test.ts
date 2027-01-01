@@ -7,6 +7,7 @@ import {
   migrateWorkflowIfNeeded,
   exportWorkflow,
   importWorkflow,
+  importWorkflowBundle,
   replaceWithTemplate,
   getTemplate,
   acquireWorkflowLock,
@@ -54,6 +55,14 @@ describe("persistence smoke", () => {
     const json = exportWorkflow(w);
     const imp = importWorkflow(json);
     expect(imp).toEqual(w);
+  });
+  it("import rejects invalid embedded input bytes", () => {
+    const json = JSON.stringify({
+      schemaVersion: 1,
+      workflow: { nodes: [], edges: [] },
+      inputs: [{ inputId: "a", fileName: "a.csv", format: "text/csv", bytes: "!!!not-base64!!!" }],
+    });
+    expect(() => importWorkflowBundle(json)).toThrow();
   });
   it("templates", () => {
     expect(getTemplate("exog-weather-chain").id).toBe("exog-weather-chain");

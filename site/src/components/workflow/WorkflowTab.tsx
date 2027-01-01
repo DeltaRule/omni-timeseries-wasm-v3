@@ -12,6 +12,7 @@ import { useReducedMotion } from "@/lib/workflow/use-reduced-motion";
 import { DEFAULT_ENGINE_SETTINGS, type EngineSettings, type WorkflowGraph } from "@/lib/workflow/types";
 import {
   WorkflowStorage,
+  WorkflowStorageError,
   createAutosave,
   acquireWorkflowLock,
   createBroadcastChannel,
@@ -183,6 +184,7 @@ export function WorkflowTab({
   const [multiTabConflict, setMultiTabConflict] = useState(false);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const [recoveryRaw, setRecoveryRaw] = useState<string | null>(null);
+  const [persistenceError, setPersistenceError] = useState<string | null>(null);
   const [shareUrl, setShareUrl] = useState<string>("");
   const [shareError, setShareError] = useState<string | null>(null);
   const [templateId, setTemplateId] = useState<string>(listTemplates()[0]?.id ?? "");
@@ -210,7 +212,12 @@ export function WorkflowTab({
     if (readOnlyRef.current) return;
     setSettings(next);
     if (typeof indexedDB !== "undefined") {
-      void persistSettings(next).catch(() => undefined);
+      void persistSettings(next)
+        .then(() => setPersistenceError(null))
+        .catch((error: unknown) => {
+          const err = error as { code?: string; message?: string };
+          setPersistenceError(`[${err?.code ?? STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED}] Settings persistence failed: ${err?.message ?? "could not persist settings"}`);
+        });
     }
     if (typeof localStorage !== "undefined") {
       try { localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
@@ -225,14 +232,19 @@ export function WorkflowTab({
   // Persist the active workflow locally and restore on mount (session outputs
   // are never persisted, so a reload recomputes fresh results).
   const storageRef = useRef(new WorkflowStorage());
+  const persistenceErrorSetterRef = useRef<(value: string | null) => void>(() => undefined);
+  persistenceErrorSetterRef.current = setPersistenceError;
   const autosaveRef = useRef(createAutosave((value) => {
     return (async () => {
       if (readOnlyRef.current || !hydratedRef.current) return;
       try {
         await storageRef.current.saveWorkflow(value);
         broadcastSave({ at: new Date().toISOString() });
-      } catch {
-        // ignore
+        persistenceErrorSetterRef.current(null);
+      } catch (error) {
+        const err = error as { code?: string; message?: string };
+        const code = err?.code ?? STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED;
+        persistenceErrorSetterRef.current(`[${code}] Workflow autosave failed: ${err?.message ?? "could not persist workflow"}`);
       }
     })();
   }));
@@ -247,13 +259,20 @@ export function WorkflowTab({
           const bytes = rec.bytes ?? rec.data ?? rec.buffer;
           const fileName = (rec.fileName ?? rec.name ?? inputId) as string;
           const format = (rec.format ?? rec.mediaType ?? "application/octet-stream") as string;
-          if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === '[object ArrayBuffer]') {
-            await storageRef.current.saveInput({ inputId, fileName, format, bytes });
+          if (!(bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === "[object ArrayBuffer]")) {
+            throw new WorkflowStorageError(
+              STORAGE_ERROR.STORAGE_CORRUPT,
+              `Input "${inputId}" has invalid bytes and cannot be persisted`,
+            );
           }
+          await storageRef.current.saveInput({ inputId, fileName, format, bytes: bytes as ArrayBuffer | ArrayBufferView });
         }
         broadcastSave({ at: new Date().toISOString(), kind: "input" });
-      } catch {
-        // ignore
+        persistenceErrorSetterRef.current(null);
+      } catch (error) {
+        const err = error as { code?: string; message?: string };
+        const code = err?.code ?? STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED;
+        persistenceErrorSetterRef.current(`[${code}] Input autosave failed: ${err?.message ?? "could not persist input"}`);
       }
     })();
   }));
@@ -369,8 +388,9 @@ export function WorkflowTab({
             if (!readOnlyRef.current) {
               try {
                 await storageRef.current.saveWorkflow(parsed.workflow);
-              } catch {
-                // ignore persistence errors; in-memory load still works
+              } catch (error) {
+                const err = error as { code?: string; message?: string };
+                setPersistenceError(`[${err?.code ?? STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED}] Shared workflow could not be persisted: ${err?.message ?? "storage error"}`);
               }
             }
           }
@@ -446,16 +466,23 @@ export function WorkflowTab({
               for (const [inputId, value] of Object.entries(sharedMap)) {
                 const rec = value as Record<string, unknown>;
                 const bytes = rec.bytes ?? rec.data ?? rec.buffer;
-                if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === "[object ArrayBuffer]") {
-                  try {
-                    await storageRef.current.saveInput({
-                      inputId,
-                      fileName: typeof rec.fileName === "string" ? rec.fileName : inputId,
-                      format: typeof rec.format === "string" ? rec.format : "application/octet-stream",
-                      bytes: bytes as ArrayBuffer | ArrayBufferView,
-                    });
-                  } catch {
-                    // ignore persistence errors for shared inputs
+                if (!(bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === "[object ArrayBuffer]")) {
+                  if (!cancelled) {
+                    setPersistenceError(`[${STORAGE_ERROR.STORAGE_CORRUPT}] Shared input "${inputId}" has invalid bytes and cannot be persisted`);
+                  }
+                  continue;
+                }
+                try {
+                  await storageRef.current.saveInput({
+                    inputId,
+                    fileName: typeof rec.fileName === "string" ? rec.fileName : inputId,
+                    format: typeof rec.format === "string" ? rec.format : "application/octet-stream",
+                    bytes: bytes as ArrayBuffer | ArrayBufferView,
+                  });
+                } catch (error) {
+                  const err = error as { code?: string; message?: string };
+                  if (!cancelled) {
+                    setPersistenceError(`[${err?.code ?? STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED}] Shared input persistence failed: ${err?.message ?? "could not persist input"}`);
                   }
                 }
               }
@@ -816,9 +843,26 @@ export function WorkflowTab({
       const nextMap: Record<string, unknown> = {};
       for (let i = 0; i < importedInputs.length; i++) {
         const item = importedInputs[i] as any;
-        if (!item || typeof item !== "object") continue;
-        const id = typeof item.inputId === "string" ? item.inputId : `input-${i + 1}`;
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          throw new WorkflowStorageError(
+            STORAGE_ERROR.STORAGE_CORRUPT,
+            `Imported embedded input ${i + 1} is invalid: expected an input record object`,
+          );
+        }
+        const id = typeof item.inputId === "string" && item.inputId ? item.inputId : `input-${i + 1}`;
         nextMap[id] = item;
+      }
+
+      // Validate embedded inputs before mutating storage or in-memory state.
+      for (const [inputId, value] of Object.entries(nextMap)) {
+        const rec = value as Record<string, unknown>;
+        const bytes = rec.bytes ?? rec.data ?? rec.buffer;
+        if (!(bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === "[object ArrayBuffer]")) {
+          throw new WorkflowStorageError(
+            STORAGE_ERROR.STORAGE_CORRUPT,
+            `Imported embedded input "${inputId}" is missing valid bytes and cannot be persisted`,
+          );
+        }
       }
 
       // Persist before committing in-memory state so a mid-import failure cannot
@@ -828,15 +872,13 @@ export function WorkflowTab({
           await storageRef.current.clearInputs();
           for (const [inputId, value] of Object.entries(nextMap)) {
             const rec = value as Record<string, unknown>;
-            const bytes = rec.bytes ?? rec.data ?? rec.buffer;
-            if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === "[object ArrayBuffer]") {
-              await storageRef.current.saveInput({
-                inputId,
-                fileName: typeof rec.fileName === "string" ? rec.fileName : inputId,
-                format: typeof rec.format === "string" ? rec.format : "application/octet-stream",
-                bytes: bytes as ArrayBuffer | ArrayBufferView,
-              });
-            }
+            const bytes = rec.bytes ?? rec.data ?? rec.buffer as ArrayBuffer | ArrayBufferView;
+            await storageRef.current.saveInput({
+              inputId,
+              fileName: typeof rec.fileName === "string" ? rec.fileName : inputId,
+              format: typeof rec.format === "string" ? rec.format : "application/octet-stream",
+              bytes,
+            });
           }
           await storageRef.current.saveWorkflow(workflow);
         } catch (persistError) {
@@ -1009,6 +1051,12 @@ export function WorkflowTab({
               Reset storage
             </button>
           </div>
+        </div>
+      ) : null}
+      {persistenceError ? (
+        <div role="alert" className="mb-2 rounded border border-red-300 bg-red-50 px-2 py-1.5 text-[11px] text-red-900">
+          <div className="font-semibold">Persistence error</div>
+          <div className="break-words">{persistenceError}</div>
         </div>
       ) : null}
       <div className="mb-2 flex flex-wrap items-end gap-2 rounded border border-slate-200 bg-slate-50 p-2 text-[11px]">

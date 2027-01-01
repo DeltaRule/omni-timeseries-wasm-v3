@@ -19,6 +19,39 @@ describe("idb storage", () => {
     await expect(storage.saveInput("i", "f", "text/plain", big)).rejects.toThrow(/INPUT_TOO_LARGE/);
   });
 
+  it("loadInput enforces size-cap/corruption guard like listInputs", async () => {
+    // Mismatched sizeBytes should be rejected by loadInput (corruption guard).
+    const storage2 = new WorkflowStorage({ dbName: "test-" + Math.random() });
+    const db2 = await storage2.db();
+    const tx2 = db2.transaction("inputs", "readwrite");
+    tx2.objectStore("inputs").put({
+      inputId: "bad",
+      fileName: "bad.bin",
+      format: "application/octet-stream",
+      bytes: new ArrayBuffer(10),
+      sizeBytes: 999, // mismatch
+      savedAt: new Date().toISOString(),
+    });
+    await new Promise<void>((res, rej) => { tx2.oncomplete = () => res(); tx2.onerror = () => rej(tx2.error); });
+    await expect(storage2.loadInput("bad")).rejects.toThrow(/STORAGE_CORRUPT/);
+
+    // Also over-cap record should be rejected by loadInput (same guard as listInputs).
+    const storage3 = new WorkflowStorage({ dbName: "test-" + Math.random(), inputCapBytes: 5 });
+    const db3 = await storage3.db();
+    const tx3 = db3.transaction("inputs", "readwrite");
+    tx3.objectStore("inputs").put({
+      inputId: "over",
+      fileName: "over.bin",
+      format: "application/octet-stream",
+      bytes: new ArrayBuffer(10),
+      sizeBytes: 10,
+      savedAt: new Date().toISOString(),
+    });
+    await new Promise<void>((res, rej) => { tx3.oncomplete = () => res(); tx3.onerror = () => rej(tx3.error); });
+    await expect(storage3.loadInput("over")).rejects.toThrow(/STORAGE_CORRUPT/);
+    await expect(storage3.listInputs()).rejects.toThrow(/STORAGE_CORRUPT/);
+  });
+
   it("clear data", async () => {
     await storage.saveWorkflow({ nodes: [{id:'n1'}], edges: [] });
     await storage.saveSettings({ timezone: "UTC" });

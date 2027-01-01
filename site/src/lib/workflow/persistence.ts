@@ -405,18 +405,31 @@ export class WorkflowStorage {
     const result = await requestToPromise<StoredInputRecord | undefined>(store.get(inputId));
     await transactionComplete(tx).catch(() => undefined);
     if (result === undefined || result === null) return null;
+    if (typeof result !== "object" || Array.isArray(result)) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+    }
+    const rec = result as unknown as Record<string, unknown>;
+    const bytesVal = rec.bytes;
+    const isAb = isArrayBufferLike(bytesVal);
+    const isView = isArrayBufferViewLike(bytesVal);
+    const bytesLen = isAb
+      ? (bytesVal as ArrayBuffer).byteLength
+      : isView
+        ? (bytesVal as ArrayBufferView).byteLength
+        : -1;
+    const cap = this.options.inputCapBytes ?? WORKFLOW_INPUT_CAP_BYTES;
     if (
-      typeof result !== "object" ||
-      Array.isArray(result) ||
-      result.inputId !== inputId ||
-      typeof result.fileName !== "string" ||
-      typeof result.format !== "string" ||
-      (!(isArrayBufferLike(result.bytes)) && !isArrayBufferViewLike(result.bytes)) ||
-      typeof result.sizeBytes !== "number" ||
-      !Number.isFinite(result.sizeBytes) ||
-      !Number.isInteger(result.sizeBytes) ||
-      result.sizeBytes < 0 ||
-      result.sizeBytes !== (isArrayBufferLike(result.bytes) ? (result.bytes as ArrayBuffer).byteLength : (result.bytes as ArrayBufferView).byteLength)
+      rec.inputId !== inputId ||
+      typeof rec.fileName !== "string" ||
+      typeof rec.format !== "string" ||
+      (!isAb && !isView) ||
+      typeof rec.sizeBytes !== "number" ||
+      !Number.isFinite(rec.sizeBytes) ||
+      !Number.isInteger(rec.sizeBytes) ||
+      rec.sizeBytes < 0 ||
+      rec.sizeBytes !== bytesLen ||
+      rec.sizeBytes > cap ||
+      typeof rec.savedAt !== "string"
     ) {
       throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
     }
@@ -1179,15 +1192,23 @@ function decodeEmbeddedInputValue(value: unknown): unknown {
   if (typeof value === "object") {
     const out: Record<string, unknown> = { ...(value as Record<string, unknown>) };
     for (const key of ["bytes", "data"]) {
-      if (typeof out[key] === "string") {
+      const v = out[key];
+      if (typeof v === "string") {
+        let bytes: Uint8Array;
         try {
-          const bytes = fromBase64Url(out[key] as string);
-          // Keep as base64 string? Decode to ArrayBuffer for runtime use.
-          const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-          out[key] = ab;
-        } catch {
-          // leave as-is
+          bytes = fromBase64Url(v);
+        } catch (error) {
+          throw coded(
+            STORAGE_ERROR.STORAGE_CORRUPT,
+            `embedded input ${key} is not valid base64-encoded bytes: ${(error as Error)?.message ?? "decode failed"}`,
+          );
         }
+        out[key] = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      } else if (v !== undefined && v !== null && !isArrayBufferLike(v) && !isArrayBufferViewLike(v)) {
+        throw coded(
+          STORAGE_ERROR.STORAGE_CORRUPT,
+          `embedded input ${key} has invalid type ${Object.prototype.toString.call(v)}; expected base64 string or binary bytes`,
+        );
       }
     }
     return out;
