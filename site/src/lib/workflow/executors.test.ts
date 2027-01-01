@@ -65,7 +65,7 @@ describe("raw WASM argument mapping", () => {
     ).toThrow(/Table, TimeSeriesSet or Dataset/);
     expect(rawArgument("&[f64]", undefined, "values", true)).toBeUndefined();
     expect(() => rawArgument("&[f64]", undefined, "values", false)).toThrow(
-      /missing required input values/,
+      /missing required raw WASM argument "values"/,
     );
   });
 
@@ -81,12 +81,14 @@ describe("raw WASM argument mapping", () => {
         series: [{ timestamps_ms: [0, 1], values: [1, 2] }],
       },
     });
+    // A BigInt64Array (i64 timestamp vector) must not be duplicated as both
+    // timestamps and values — timestamps carry the data, values are indices.
     expect(
       rawOutput("TimeSeriesSet", "Result<Vec<i64>, JsValue>", BigInt64Array.from([7n, 8n])),
     ).toEqual({
       output: {
         kind: "TimeSeriesSet",
-        series: [{ timestamps_ms: [7n, 8n], values: [7, 8] }],
+        series: [{ timestamps_ms: [7, 8], values: [0, 1] }],
       },
     });
     expect(
@@ -225,7 +227,12 @@ describe("local executor", () => {
       { series: SERIES },
       context(getManifest("convert.timeseries_to_table") as NodeManifest),
     );
-    expect((table.table as { rows: unknown[] }).rows).toHaveLength(3);
+    const t = table.table as any;
+    const rowCount = t.row_count ?? t.rows?.length ?? 0;
+    expect(rowCount).toBe(3);
+    // Canonical columnar table shape
+    expect(Array.isArray(t.columns)).toBe(true);
+    expect(t.columns.map((c: any) => c.name)).toEqual(["timestamp", "series_id", "value"]);
 
     const key = await executor(
       node("meta.series_key", { labels: { b: "2", a: "1" } }),
@@ -278,6 +285,48 @@ describe("local executor", () => {
       (forecast.forecast as { mean: number[] }).mean,
     ).toHaveLength(2);
     expect(forecast.metrics).toBeDefined();
+  });
+
+  it("scores a forecast with evaluate.mae", async () => {
+    const executor = createLocalExecutor({});
+    const series = {
+      kind: "TimeSeriesSet",
+      series: [
+        {
+          timestamps_ms: [1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n],
+          values: [1, 2, 3, 4, 5, 6, 7, 8],
+        },
+      ],
+    };
+    const model = await executor(
+      node("model.ar", { order: 1 }),
+      { series },
+      context(getManifest("model.ar") as NodeManifest),
+    );
+    const forecast = await executor(
+      node("forecast.ar", { horizon: 2 }),
+      { series, model: model.model },
+      context(getManifest("forecast.ar") as NodeManifest),
+    );
+    const scored = await executor(
+      node("evaluate.mae", {}),
+      { forecast: forecast.forecast },
+      context(getManifest("evaluate.mae") as NodeManifest),
+    );
+    expect((scored.metrics as { kind: string }).kind).toBe("Metrics");
+    expect((scored.metrics as any).values).toBeDefined();
+    expect(typeof (scored.metrics as any).values.mae).toBe("number");
+  });
+
+  it("summarises a metrics record with metrics.summary", async () => {
+    const executor = createLocalExecutor({});
+    const metrics = { kind: "Metrics", values: { mae: 1.5, rmse: 2, mape: 10 } };
+    const summary = await executor(
+      node("metrics.summary", {}),
+      { metrics },
+      context(getManifest("metrics.summary") as NodeManifest),
+    );
+    expect(summary).toEqual({ summary: { mae: 1.5, rmse: 2, mape: 10 } });
   });
 
   it("feeds column-oriented raw Table outputs into convert.table_to_json", async () => {

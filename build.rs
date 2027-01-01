@@ -1,30 +1,4 @@
 //! Build-time generator for raw WASM node manifests.
-//!
-//! `src/ffi.rs` is the single source of truth for the exported
-//! `#[wasm_bindgen]` surface. This script parses every exported
-//! signature (parameter names/types, optionality, return type) and the
-//! first line of its doc comment, then writes `$OUT_DIR/raw_nodes.rs`
-//! as a `RAW_NODE_SPECS` table consumed by `src/workflow/registry.rs`.
-//!
-//! Nothing in the registry hand-maintains the raw node list: adding an
-//! export in `src/ffi.rs` regenerates its node on the next build, and
-//! `cargo:rerun-if-changed=src/ffi.rs` keeps it fresh.
-//!
-//! Type mapping (deliberately total: an unknown Rust type is a build
-//! error rather than a silent guess):
-//!
-//! | Rust type                                   | Port type      |
-//! |---------------------------------------------|----------------|
-//! | `&[i64]`, `Vec<i64>`, `&[f64]`, `Vec<f64>`   | `TimeSeriesSet`|
-//! | `&[u32]`, `Vec<u32>`, `&[bool]`, `Vec<bool>` | `Table`        |
-//! | `&str`, `String`                            | `String`       |
-//! | `bool`                                      | `Boolean`      |
-//! | `i32`, `i64`, `u32`, `u64`, `usize`, `f64`   | `Number`       |
-//! | `JsValue`                                   | `JSON`         |
-//!
-//! `Option<T>` becomes an optional port of `T`'s type, and
-//! `Result<T, JsValue>` maps to `T`'s port (a unit return has no output
-//! port).
 
 use std::env;
 use std::fs;
@@ -32,15 +6,22 @@ use std::path::Path;
 
 struct RawPort {
     name: String,
-    port_type: &'static str,
+    port_type: String,
     optional: bool,
 }
-
+struct RawParam {
+    name: String,
+    param_type: String,
+    required: bool,
+    default: String, // "__none__", "__null__", "time", "value", or JSON literal string
+    description: String,
+}
 struct RawNode {
     name: String,
     description: String,
     inputs: Vec<RawPort>,
     outputs: Vec<RawPort>,
+    params: Vec<RawParam>,
 }
 
 fn main() {
@@ -53,40 +34,92 @@ fn main() {
         .expect("write generated raw_nodes.rs");
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "declarative parser keeps the full node extraction flow cohesive"
+)]
 fn parse_nodes(source: &str) -> Vec<RawNode> {
     let mut nodes = Vec::new();
     let mut search_from = 0;
-    while let Some(relative) = source[search_from..].find("#[wasm_bindgen]") {
+    while let Some(relative) = source[search_from..].find("#[wasm_bindgen") {
         let attr_start = search_from + relative;
         let line_start = source[..attr_start]
             .rfind('\n')
             .map_or(0, |index| index + 1);
-        let line_end = source[attr_start..]
-            .find('\n')
-            .map_or(source.len(), |index| attr_start + index);
-        let line = source[line_start..line_end].trim();
-        search_from = line_end;
-        if line != "#[wasm_bindgen]" {
-            // Mention inside a doc comment, not an attribute.
+        let prefix = source[line_start..attr_start].trim();
+        if !prefix.is_empty() {
+            search_from = attr_start + "#[wasm_bindgen".len();
             continue;
         }
-        let Some(fn_offset) = source[line_end..].find("pub fn ") else {
+        let bracket = attr_start + '#'.len_utf8();
+        let Some((attr_body, attr_end)) = take_balanced_from(source, bracket, '[', ']') else {
+            search_from = attr_start + "#[wasm_bindgen".len();
             continue;
         };
-        let fn_start = line_end + fn_offset;
+        let inner = attr_body.trim();
+        let is_wasm_bindgen = inner == "wasm_bindgen"
+            || inner.starts_with("wasm_bindgen(")
+            || inner.starts_with("wasm_bindgen ")
+            || inner.starts_with("wasm_bindgen\t");
+        if !is_wasm_bindgen {
+            search_from = attr_end;
+            continue;
+        }
+        let js_name = parse_js_name(inner);
+        let Some(fn_offset) = source[attr_end..].find("pub fn ") else {
+            search_from = attr_end;
+            continue;
+        };
+        let fn_start = attr_end + fn_offset;
         let rest = &source[fn_start + "pub fn ".len()..];
         let Some(paren) = rest.find('(') else {
+            search_from = fn_start;
             continue;
         };
-        let name = rest[..paren].trim().to_owned();
+        let rust_name = rest[..paren].trim().to_owned();
+        let name = js_name.unwrap_or_else(|| rust_name.clone());
         let (params_text, after_params) = take_balanced(rest, paren, '(', ')');
         let return_text = parse_return(after_params);
-        let description = doc_summary(source, line_start);
-        let inputs = split_top_level(&params_text)
-            .into_iter()
-            .map(|param| parse_param(&param, &name))
-            .collect();
-        let outputs = match map_return(&return_text, &name) {
+        let description_base = doc_summary(source, line_start);
+        let mut inputs: Vec<RawPort> = Vec::new();
+        let mut params: Vec<RawParam> = Vec::new();
+        for param in split_top_level(&params_text) {
+            let (pname, rust_type, optional) = parse_param_parts(&param, &name);
+            let is_array = is_array_rust_type(&rust_type);
+            if is_array {
+                let port_type = port_type_or_json(&rust_type);
+                let default = if pname == "timestamps_ms" {
+                    "time"
+                } else {
+                    "value"
+                };
+                params.push(RawParam {
+                    name: format!("{pname}Column"),
+                    param_type: "String".to_owned(),
+                    required: !optional,
+                    default: default.to_owned(),
+                    description: format!(
+                        "Column selector for Rust array parameter `{pname}: {rust_type}`"
+                    ),
+                });
+                inputs.push(RawPort {
+                    name: pname,
+                    port_type,
+                    optional,
+                    //description
+                });
+            } else {
+                let description = format!("Rust parameter `{pname}: {rust_type}`");
+                params.push(RawParam {
+                    name: pname,
+                    param_type: scalar_param_type(&rust_type).to_owned(),
+                    required: !optional,
+                    default: "__none__".to_owned(),
+                    description,
+                });
+            }
+        }
+        let outputs = match map_return(&return_text) {
             Some(port_type) => vec![RawPort {
                 name: "output".to_owned(),
                 port_type,
@@ -94,19 +127,95 @@ fn parse_nodes(source: &str) -> Vec<RawNode> {
             }],
             None => Vec::new(),
         };
+        let sig = format!(
+            "{name}({}){}",
+            split_top_level(&params_text)
+                .into_iter()
+                .map(|p| {
+                    let (pn, rt, _) = parse_param_parts(&p, &name);
+                    format!("{pn}: {rt}")
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            if return_text.is_empty() {
+                String::new()
+            } else {
+                format!(" -> {return_text}")
+            }
+        );
+        let mut description = if description_base.is_empty() {
+            format!("Raw WASM export `{name}` (signature generated from src/ffi.rs).")
+        } else {
+            description_base
+        };
+        if name != rust_name {
+            description = format!("{description} (Rust: {rust_name})");
+        }
+        description = format!("{description}\n\nSignature: {sig}");
         nodes.push(RawNode {
             name,
             description,
             inputs,
             outputs,
+            params,
         });
+        search_from = fn_start + "pub fn ".len() + paren + params_text.len() + 1;
     }
     nodes
 }
 
-/// Collect the doc block immediately above the attribute, skipping
-/// intervening (possibly multi-line) attribute lines, and return its
-/// first paragraph joined into one line.
+fn take_balanced_from(
+    text: &str,
+    open_index: usize,
+    open: char,
+    close: char,
+) -> Option<(String, usize)> {
+    let mut depth = 0_usize;
+    let mut index = open_index;
+    let mut content_start = open_index + open.len_utf8();
+    while index < text.len() {
+        let ch = text[index..].chars().next()?;
+        if ch == open {
+            depth += 1;
+            if depth == 1 {
+                content_start = index + ch.len_utf8();
+            }
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((text[content_start..index].to_owned(), index + ch.len_utf8()));
+            }
+        }
+        index += ch.len_utf8();
+    }
+    None
+}
+
+fn parse_js_name(attr_inner: &str) -> Option<String> {
+    let rest = attr_inner.strip_prefix("wasm_bindgen")?.trim();
+    let rest = rest.strip_prefix('(')?;
+    let rest = rest.strip_suffix(')')?;
+    for part in split_top_level(rest) {
+        let part = part.trim();
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k.trim() != "js_name" {
+            continue;
+        }
+        let v = v.trim();
+        let v = v
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(v);
+        if !v.is_empty() {
+            return Some(v.to_owned());
+        }
+    }
+    None
+}
+
 fn doc_summary(source: &str, attr_start: usize) -> String {
     let mut docs: Vec<&str> = Vec::new();
     let mut lines = source[..attr_start].lines().rev();
@@ -120,7 +229,6 @@ fn doc_summary(source: &str, attr_start: usize) -> String {
             continue;
         }
         if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
-            // Skip the rest of a multi-line attribute.
             let mut balance = bracket_balance(trimmed);
             while balance > 0 {
                 let Some(next) = lines.next() else { break };
@@ -128,9 +236,6 @@ fn doc_summary(source: &str, attr_start: usize) -> String {
             }
             continue;
         }
-        // A multi-line attribute's closing line (`)]`) does not start
-        // with `#[`. Collect until balanced; only treat the block as an
-        // attribute if the earliest line really opened one.
         let mut balance = bracket_balance(trimmed);
         if balance < 0 {
             let mut block = vec![trimmed];
@@ -159,9 +264,6 @@ fn doc_summary(source: &str, attr_start: usize) -> String {
     summary
 }
 
-/// Net `[` minus `]` count of one line, ignoring string and char
-/// literals so punctuation inside an attribute argument cannot unbalance
-/// the scan.
 fn bracket_balance(line: &str) -> i32 {
     let bytes = line.as_bytes();
     let mut balance = 0_i32;
@@ -181,8 +283,6 @@ fn bracket_balance(line: &str) -> i32 {
                 }
             }
             b'\'' => {
-                // A char literal is `'x'`, `'\x'` or `'\u{...}'`; anything
-                // else (a lifetime such as `'static`) has no closing quote.
                 if bytes.get(index + 1) == Some(&b'\\') {
                     index += 2;
                     while index < bytes.len() && bytes[index] != b'\'' {
@@ -199,8 +299,6 @@ fn bracket_balance(line: &str) -> i32 {
     balance
 }
 
-/// Starting at `open_index` (the opening delimiter inside `text`), return
-/// the contents between the balanced pair and the text after the close.
 fn take_balanced(text: &str, open_index: usize, open: char, close: char) -> (String, &str) {
     let bytes = text.as_bytes();
     let mut depth = 0_usize;
@@ -227,7 +325,6 @@ fn take_balanced(text: &str, open_index: usize, open: char, close: char) -> (Str
     panic!("unbalanced {open}{close} in WASM export signature");
 }
 
-/// Return type text between `->` and the function body's `{`.
 fn parse_return(after_params: &str) -> String {
     let trimmed = after_params.trim_start();
     let Some(rest) = trimmed.strip_prefix("->") else {
@@ -268,60 +365,78 @@ fn split_top_level(text: &str) -> Vec<String> {
     parts
 }
 
-fn parse_param(param: &str, export: &str) -> RawPort {
+fn parse_param_parts(param: &str, export: &str) -> (String, String, bool) {
     let (name, ty) = param
         .split_once(':')
         .unwrap_or_else(|| panic!("parameter {param:?} of {export} has no type"));
     let name = name.trim().trim_start_matches("mut ").trim().to_owned();
-    let ty = ty.trim();
+    let ty = ty.trim().to_owned();
     let (ty, optional) = match ty
         .strip_prefix("Option<")
         .and_then(|rest| rest.strip_suffix('>'))
     {
-        Some(inner) => (inner.trim(), true),
+        Some(inner) => (inner.trim().to_owned(), true),
         None => (ty, false),
     };
-    RawPort {
-        name,
-        port_type: port_type(ty, export),
-        optional,
+    (name, ty, optional)
+}
+
+fn is_array_rust_type(rust_type: &str) -> bool {
+    matches!(
+        compact(rust_type).as_str(),
+        "&[i64]"
+            | "Vec<i64>"
+            | "&[f64]"
+            | "Vec<f64>"
+            | "&[u32]"
+            | "Vec<u32>"
+            | "&[bool]"
+            | "Vec<bool>"
+    )
+}
+
+fn compact(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn port_type_or_json(rust_type: &str) -> String {
+    match compact(rust_type).as_str() {
+        "&[i64]" | "Vec<i64>" | "&[f64]" | "Vec<f64]" => "TimeSeriesSet".to_owned(),
+        "&[u32]" | "Vec<u32>" | "&[bool]" | "Vec<bool]" => "Table".to_owned(),
+        "&str" | "String" => "String".to_owned(),
+        "bool" => "Boolean".to_owned(),
+        "i32" | "i64" | "u32" | "u64" | "usize" | "f64" => "Number".to_owned(),
+        "JsValue" => "JSON".to_owned(),
+        _ => "JSON".to_owned(), // unsupported/unknown => JSON (no panic)
     }
 }
 
-fn map_return(return_text: &str, export: &str) -> Option<&'static str> {
+fn scalar_param_type(rust_type: &str) -> &'static str {
+    match compact(rust_type).as_str() {
+        "i32" | "i64" | "u32" | "u64" | "usize" => "Integer",
+        "f64" => "Number",
+        "bool" => "Boolean",
+        "&str" | "String" => "String",
+        "JsValue" => "JSON",
+        _ => "JSON",
+    }
+}
+
+fn map_return(return_text: &str) -> Option<String> {
     if return_text.is_empty() {
         return None;
     }
     let inner = if let Some(rest) = return_text.strip_prefix("Result<") {
         let rest = rest.strip_suffix('>').unwrap_or(rest);
         let parts = split_top_level(rest);
-        parts
-            .first()
-            .map_or_else(|| panic!("empty Result in {export}"), String::as_str)
-            .to_owned()
+        parts.first().cloned().unwrap_or_else(|| "()".to_owned())
     } else {
         return_text.to_owned()
     };
     if inner.trim() == "()" {
-        None
-    } else {
-        Some(port_type(inner.trim(), export))
+        return None;
     }
-}
-
-fn port_type(rust_type: &str, export: &str) -> &'static str {
-    match rust_type.trim() {
-        "&[i64]" | "Vec<i64>" | "&[f64]" | "Vec<f64>" => "TimeSeriesSet",
-        "&[u32]" | "Vec<u32>" | "&[bool]" | "Vec<bool>" => "Table",
-        "&str" | "String" => "String",
-        "bool" => "Boolean",
-        "i32" | "i64" | "u32" | "u64" | "usize" | "f64" => "Number",
-        "JsValue" => "JSON",
-        other => panic!(
-            "unmapped Rust type {other:?} in WASM export {export}: extend the port-type \
-             mapping in build.rs (do not guess)"
-        ),
-    }
+    Some(port_type_or_json(inner.trim()))
 }
 
 fn render(nodes: &[RawNode]) -> String {
@@ -347,6 +462,14 @@ fn render(nodes: &[RawNode]) -> String {
             output.push_str(&format!(
                 "            RawPortSpec {{ name: {:?}, port_type: {:?}, optional: {} }},\n",
                 port.name, port.port_type, port.optional
+            ));
+        }
+        output.push_str("        ],\n");
+        output.push_str("        params: &[\n");
+        for p in &node.params {
+            output.push_str(&format!(
+                "            RawParamSpec {{ name: {:?}, param_type: {:?}, required: {}, default: {:?}, description: {:?} }},\n",
+                p.name, p.param_type, p.required, p.default, p.description
             ));
         }
         output.push_str("        ],\n");

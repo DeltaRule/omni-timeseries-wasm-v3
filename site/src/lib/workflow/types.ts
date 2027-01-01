@@ -11,7 +11,10 @@ export const PORT_TYPES = [
   "String",
   "JSON",
   "Forecast",
+  "Residuals",
   "Metrics",
+  "Analysis",
+  "Chart",
   "Boolean",
   "Error",
 ] as const;
@@ -92,6 +95,9 @@ export interface NodeManifest {
   dynamicInputs?: DynamicPortSpec[];
   /** Dynamic output port templates (e.g. split out:col:*). */
   dynamicOutputs?: DynamicPortSpec[];
+  /** Work-budget / cancellation metadata (required for raw WASM nodes). */
+  workBudget?: { kind: string; [key: string]: unknown };
+  cancellation?: { kind: string; [key: string]: unknown };
 }
 
 /** JSON-safe parameter/document value. */
@@ -154,6 +160,38 @@ export type NodeState = (typeof NODE_STATES)[number];
 
 /** Exactly the documented edge colours. */
 export const EDGE_COLORS = ["grey", "red", "blue", "amber", "green"] as const;
+
+/** Node-level execution/validation error codes (ticket contract). */
+export const NODE_ERROR = {
+  STATS_UNSUPPORTED: "STATS_UNSUPPORTED",
+  BACKTEST_MISMATCH: "BACKTEST_MISMATCH",
+  DECOMPOSE_INVALID_PERIOD: "DECOMPOSE_INVALID_PERIOD",
+  ANOMALY_THRESHOLD_INVALID: "ANOMALY_THRESHOLD_INVALID",
+  CHART_COLUMN_MISSING: "CHART_COLUMN_MISSING",
+  DOWNLOAD_FORMAT_INVALID: "DOWNLOAD_FORMAT_INVALID",
+  ASSERTION_FAILED: "ASSERTION_FAILED",
+  RAW_NODE_GENERATION_FAILED: "RAW_NODE_GENERATION_FAILED",
+  WASM_EXPORT_NOT_FOUND: "WASM_EXPORT_NOT_FOUND",
+} as const;
+
+export type NodeErrorCode = (typeof NODE_ERROR)[keyof typeof NODE_ERROR];
+
+export class NodeExecutionError extends Error {
+  readonly code: NodeErrorCode | string;
+  constructor(code: NodeErrorCode | string, message: string) {
+    super(`[${code}] ${message}`);
+    this.name = "NodeExecutionError";
+    this.code = code;
+  }
+}
+
+export function nodeError(code: NodeErrorCode | string, message: string): NodeExecutionError {
+  return new NodeExecutionError(code, message);
+}
+
+export function isNodeExecutionError(error: unknown): error is NodeExecutionError {
+  return error instanceof NodeExecutionError;
+}
 
 export type EdgeColor = (typeof EDGE_COLORS)[number];
 

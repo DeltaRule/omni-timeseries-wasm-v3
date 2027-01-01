@@ -225,22 +225,6 @@ export const CURATED_MANIFESTS: readonly NodeManifest[] = Object.freeze([
     [],
   ),
   curated(
-    "output.download",
-    "Output",
-    "Terminal output: a JSON document offered for download.",
-    [port("json", "JSON", "Document to download")],
-    [],
-    [
-      param(
-        "filename",
-        "String",
-        true,
-        undefined,
-        "Suggested download filename",
-      ),
-    ],
-  ),
-  curated(
     "meta.constant",
     "Meta",
     "Emit a constant JSON value.",
@@ -501,6 +485,102 @@ export const CURATED_MANIFESTS: readonly NodeManifest[] = Object.freeze([
       ],
     },
   ),
+  curated(
+    "analyze.stats",
+    "Evaluation",
+    "Analyze a time series and emit summary statistics plus an analysis payload.",
+    [port("data", "TimeSeriesSet", "Input time series set")],
+    [port("summary", "Table", "Summary statistics table"), port("analysis", "Analysis", "Analysis payload")],
+    [
+      param("columns", "JSON", false, "all-numeric", 'Columns to analyze ("all-numeric" or array)'),
+      param("stats", "JSON", false, ["mean","median","std","min","max","sum","count","missing","quantiles"], "Statistics to compute"),
+      param("quantiles", "JSON", false, [0.25, 0.5, 0.75], "Quantiles to compute"),
+      param("perSeries", "Boolean", false, true, "Include per-series analysis"),
+      param("groupBySeries", "Boolean", false, true, "Group results by series"),
+    ],
+  ),
+  curated(
+    "evaluate.backtest",
+    "Evaluation",
+    "Evaluate predictions against actuals (backtest).",
+    [port("actual", "TimeSeriesSet", "Actual values"), port("predicted", "TimeSeriesSet", "Predicted values", true)],
+    [port("metrics", "Metrics", "Evaluation metrics"), port("residuals", "Residuals", "Residuals")],
+    [
+      param("actualColumn", "String", false, null, "Actual column name"),
+      param("predictedColumn", "String", false, null, "Predicted column name"),
+      param("metrics", "JSON", false, ["mae","rmse","mape","smape","bias","r2"], "Metrics to compute"),
+      param("evaluation", "Enum(holdout|in_sample)", false, "in_sample", "Evaluation mode"),
+    ],
+  ),
+  curated(
+    "transform.decompose",
+    "Transform",
+    "Decompose a series into trend, seasonal and residual components.",
+    [port("data", "TimeSeriesSet", "Input time series set")],
+    [port("data", "TimeSeriesSet", "Series with decomposed components")],
+    [
+      param("targetColumn", "String", false, null, "Target column"),
+      param("method", "Enum(additive|multiplicative)", false, "additive", "Decomposition method"),
+      param("period", "Number", true, null, "Seasonal period"),
+      param("model", "Enum(classical|stl)", false, "classical", "Decomposition model"),
+    ],
+  ),
+  curated(
+    "transform.anomaly",
+    "Transform",
+    "Detect anomalies in a series.",
+    [port("data", "TimeSeriesSet", "Input time series set")],
+    [port("data", "TimeSeriesSet", "Series with anomaly flags and scores")],
+    [
+      param("targetColumn", "String", false, null, "Target column"),
+      param("method", "Enum(zscore|iqr|rolling)", false, "zscore", "Anomaly method"),
+      param("threshold", "Number", false, 3, "Anomaly threshold"),
+      param("window", "JSON", false, null, "Rolling window size"),
+    ],
+  ),
+  curated(
+    "output.chart",
+    "Output",
+    "Render a chart specification from a payload.",
+    [port("data", "JSON", "Input data (TimeSeriesSet, Forecast, Residuals or Metrics)")],
+    [port("chart", "Chart", "Chart specification")],
+    [
+      param("chartType", "Enum(line|bar|area|area-band|multi)", false, "line", "Chart type"),
+      param("xColumn", "String", false, "time", "X column"),
+      param("yColumns", "JSON", false, [], "Y columns"),
+      param("lowerColumn", "JSON", false, null, "Lower bound column"),
+      param("upperColumn", "JSON", false, null, "Upper bound column"),
+      param("yScale", "Enum(linear|log)", false, "linear", "Y scale"),
+      param("legend", "Boolean", false, true, "Show legend"),
+    ],
+  ),
+  curated(
+    "download",
+    "Output",
+    "Offer a payload for download. Browser triggers explicit download only; CLI writes automatically.",
+    [
+      port("data", "JSON", "Payload to download (Table/TimeSeriesSet/Forecast/Residuals/Metrics/Analysis/JSON/Chart)", true),
+      port("json", "JSON", "Legacy JSON input (alias for data)", true),
+    ],
+    [port("download", "JSON", "Download payload (content + metadata)")],
+    [
+      param("format", "Enum(csv|tsv|json)", false, "json", "Download format"),
+      param("fileName", "String", false, "download", "File name"),
+      param("filename", "String", false, undefined, "Legacy filename alias"),
+      param("includeMetadata", "Boolean", false, true, "Include metadata"),
+    ],
+  ),
+  curated(
+    "meta.assert",
+    "Meta",
+    "Assert conditions on a payload and emit status.",
+    [port("data", "JSON", "Payload to validate")],
+    [port("status", "JSON", "Validation status"), port("data", "JSON", "Passthrough data", true)],
+    [
+      param("assertions", "JSON", false, [], "Assertions to check"),
+      param("logLevel", "Enum(info|warn|error)", false, "info", "Log level"),
+    ],
+  ),
 ]);
 
 /** Every palette entry: curated semantic nodes first, Advanced raw last. */
@@ -513,8 +593,31 @@ export const CATALOG_BY_NAME: ReadonlyMap<string, NodeManifest> = new Map(
   NODE_CATALOG.map((manifest) => [manifest.name, manifest]),
 );
 
+const SITE_ALIASES = new Map<string, string>([
+  ["analyze", "analyze.stats"],
+  ["stats", "analyze.stats"],
+  ["analysis", "analyze.stats"],
+  ["backtest", "evaluate.backtest"],
+  ["evaluate", "evaluate.backtest"],
+  ["decompose", "transform.decompose"],
+  ["anomaly", "transform.anomaly"],
+  ["anomaly.detect", "transform.anomaly"],
+  ["chart", "output.chart"],
+  ["download", "download"],
+  ["output.download", "download"],
+  ["assert", "meta.assert"],
+  ["validate", "meta.assert"],
+  ["log", "meta.assert"],
+]);
+
 export function getManifest(name: string): NodeManifest | undefined {
-  return CATALOG_BY_NAME.get(name);
+  const direct = CATALOG_BY_NAME.get(name);
+  if (direct) return direct;
+  const aliased = SITE_ALIASES.get(name);
+  if (aliased) {
+    return CATALOG_BY_NAME.get(aliased);
+  }
+  return undefined;
 }
 
 /** Category display order: semantic groups, then Advanced. */

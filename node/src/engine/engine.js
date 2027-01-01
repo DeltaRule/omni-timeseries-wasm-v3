@@ -76,6 +76,7 @@ const PASSTHROUGH_CODES = new Set([
   'CUSTOM_NODE_INVALID',
   'WORKFLOW_INVALID',
   'NODE_EXECUTION_FAILED',
+  'NODE_FAILED',
   'WORKER_FAILED',
   // Ticket-specified core data node error codes must surface unchanged.
   'TIME_COLUMN_MISSING',
@@ -112,6 +113,16 @@ const PASSTHROUGH_CODES = new Set([
   'SMAPE_UNDEFINED',
   'PARTIAL_OUTPUT',
   'PARAMS_INVALID',
+  // Ticket 11f74345 analysis/output/raw node error codes
+  'STATS_UNSUPPORTED',
+  'BACKTEST_MISMATCH',
+  'DECOMPOSE_INVALID_PERIOD',
+  'ANOMALY_THRESHOLD_INVALID',
+  'CHART_COLUMN_MISSING',
+  'DOWNLOAD_FORMAT_INVALID',
+  'ASSERTION_FAILED',
+  'RAW_NODE_GENERATION_FAILED',
+  'WASM_EXPORT_NOT_FOUND',
 ]);
 
 // Foundation codes raised while decoding an --input value (CSV/TSV/JSON

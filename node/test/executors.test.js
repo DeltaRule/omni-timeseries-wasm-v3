@@ -191,7 +191,7 @@ test('meta.series_key canonicalises and percent-encodes labels', async () => {
     { backend: 'inline' },
   );
   assert.equal(invalid.status, 'error');
-  assert.equal(invalid.errors[0].code, 'NODE_EXECUTION_FAILED');
+  assert.equal(invalid.errors[0].code, 'NODE_FAILED');
   assert.match(invalid.errors[0].message, /labels must be an object/);
 });
 
@@ -262,4 +262,26 @@ test('output.table and output.dataset record their sinks', async () => {
   assert.equal(datasetResult.sinks[0].nodeId, 'o0');
   assert.equal(datasetResult.sinks[0].nodeType, 'output.dataset');
   assert.equal(datasetResult.sinks[0].value.kind, 'Dataset');
+});
+
+test('metrics.summary renders a metrics record as JSON', async () => {
+  const result = await run(
+    workflow(
+      [
+        { id: 'i0', kind: 'input.timeseries', params: {}, position: null },
+        { id: 'f0', kind: 'forecast.ar', params: { horizon: 2 }, position: null },
+        { id: 's0', kind: 'metrics.summary', params: {}, position: null },
+      ],
+      [
+        edge('e0', 'i0', 'series', 'f0', 'series'),
+        edge('e1', 'f0', 'metrics', 's0', 'metrics'),
+      ],
+    ),
+    { raw0: MULTI_SERIES_CSV },
+  );
+  const summary = result.outputs.s0.summary;
+  assert.equal(typeof summary, 'object');
+  assert.notEqual(summary, null);
+  // metrics.summary clones the metrics record verbatim.
+  assert.deepEqual(summary, result.outputs.f0.metrics);
 });

@@ -182,6 +182,18 @@ function readSettings(file) {
   return value;
 }
 
+const PRESERVED_NODE_CODES = new Set([
+  'STATS_UNSUPPORTED',
+  'BACKTEST_MISMATCH',
+  'DECOMPOSE_INVALID_PERIOD',
+  'ANOMALY_THRESHOLD_INVALID',
+  'CHART_COLUMN_MISSING',
+  'DOWNLOAD_FORMAT_INVALID',
+  'ASSERTION_FAILED',
+  'RAW_NODE_GENERATION_FAILED',
+  'WASM_EXPORT_NOT_FOUND',
+]);
+
 function cliCodeFor(code) {
   if (code === 'WORKER_FAILED' || code === 'WORKER_CRASHED' || code === 'WORKER_CANCELLED') return ERROR_CODES.WORKER_FAILED;
   if (code === 'NODE_FAILED' || code === 'NODE_EXECUTION_FAILED') return ERROR_CODES.NODE_EXECUTION_FAILED;
@@ -196,6 +208,8 @@ function cliCodeFor(code) {
   ) {
     return code;
   }
+  // Preserve ticket-specified node error codes so CLI surfaces exact failures.
+  if (PRESERVED_NODE_CODES.has(code)) return code;
   return ERROR_CODES.WORKFLOW_INVALID;
 }
 
@@ -289,12 +303,47 @@ function validateFormat(flags) {
   return requested;
 }
 
+function isDownloadPayload(value) {
+  return !!(value && typeof value === 'object' && !Array.isArray(value) && value.kind === 'Download' && typeof value.content === 'string');
+}
+
+function writeDownloadPayload(outDir, sink, written) {
+  const v = sink.value;
+  const format = ['csv', 'tsv', 'json'].includes(String(v.format).toLowerCase()) ? String(v.format).toLowerCase() : 'json';
+  const baseName = typeof v.fileName === 'string' && v.fileName.trim() ? v.fileName.trim() : (typeof v.filename === 'string' && v.filename.trim() ? v.filename.trim() : 'download');
+  const ext = formatExtension(format);
+  const lower = baseName.toLowerCase();
+  const fileName = lower.endsWith(`.${ext}`) ? baseName : `${baseName}.${ext}`;
+  const file = outputPath(outDir, sink.nodeId, fileName);
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, v.content, 'utf8');
+  } catch (error) {
+    throw new WorkflowError(ERROR_CODES.OUTPUT_WRITE_ERROR, `cannot write ${file}: ${error.message}`, {
+      path: file,
+    });
+  }
+  written.push({ nodeId: sink.nodeId, port: 'download', format, file });
+}
+
 function writeOutputs(result, flags) {
   const outDir = path.resolve(flags.out ?? 'omni-out');
   const selector = flags.port;
   const requested = validateFormat(flags);
   const written = [];
+  const sinkDownloadNodeIds = new Set();
+  if (!selector) {
+    for (const sink of result.sinks) {
+      if (isDownloadPayload(sink.value)) sinkDownloadNodeIds.add(sink.nodeId);
+    }
+  }
   for (const item of selectPorts(result, selector)) {
+    // A Download node may emit via sink (CLI auto-write with fileName/format)
+    // and also expose the same payload as an output port. When the sink was
+    // written, skip the generic port file to avoid double-writing.
+    if (!selector && sinkDownloadNodeIds.has(item.nodeId) && isDownloadPayload(item.value)) {
+      continue;
+    }
     const formats =
       requested === 'all'
         ? ['csv', 'tsv', 'json']
@@ -322,16 +371,20 @@ function writeOutputs(result, flags) {
   }
   if (!selector) {
     for (const sink of result.sinks) {
-      const file = outputPath(outDir, sink.nodeId, 'value.json');
-      try {
-        mkdirSync(path.dirname(file), { recursive: true });
-        writeFileSync(file, `${canonicalJson(sink.value)}\n`, 'utf8');
-      } catch (error) {
-        throw new WorkflowError(ERROR_CODES.OUTPUT_WRITE_ERROR, `cannot write ${file}: ${error.message}`, {
-          path: file,
-        });
+      if (isDownloadPayload(sink.value)) {
+        writeDownloadPayload(outDir, sink, written);
+      } else {
+        const file = outputPath(outDir, sink.nodeId, 'value.json');
+        try {
+          mkdirSync(path.dirname(file), { recursive: true });
+          writeFileSync(file, `${canonicalJson(sink.value)}\n`, 'utf8');
+        } catch (error) {
+          throw new WorkflowError(ERROR_CODES.OUTPUT_WRITE_ERROR, `cannot write ${file}: ${error.message}`, {
+            path: file,
+          });
+        }
+        written.push({ nodeId: sink.nodeId, port: 'value', format: 'json', file });
       }
-      written.push({ nodeId: sink.nodeId, port: 'value', format: 'json', file });
     }
   }
   return written;

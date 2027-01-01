@@ -17,6 +17,7 @@ export const PORT_TYPES = Object.freeze([
   'Residuals',
   'Metrics',
   'Analysis',
+  'Chart',
   'Boolean',
   'Error',
 ]);
@@ -33,7 +34,7 @@ export function portTypeAccepts(input, output) {
   if (input === 'TimeSeriesSet') {
     return output === 'Forecast';
   }
-  if (input === 'JSON') return output === 'Metrics';
+  if (input === 'JSON') return output !== 'Error';
   return false;
 }
 

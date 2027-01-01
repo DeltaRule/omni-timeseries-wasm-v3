@@ -39,8 +39,14 @@ pub(crate) enum PortType {
     Json,
     /// A forecast result (point forecasts, intervals, metrics).
     Forecast,
+    /// Residuals / fitted-vs-actual diagnostic payload.
+    Residuals,
     /// Evaluation metrics (errors, accuracy measures).
     Metrics,
+    /// Analysis payload (summary stats / diagnostics).
+    Analysis,
+    /// Chart specification payload.
+    Chart,
     /// A boolean flag.
     Boolean,
     /// A structured error payload, emitted by a node's optional `error`
@@ -51,7 +57,7 @@ pub(crate) enum PortType {
 impl PortType {
     /// Every port type, in declaration order. Used by the registry and
     /// by the exhaustive compatibility-matrix test.
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Table,
         Self::Dataset,
         Self::TimeSeriesSet,
@@ -59,7 +65,10 @@ impl PortType {
         Self::String,
         Self::Json,
         Self::Forecast,
+        Self::Residuals,
         Self::Metrics,
+        Self::Analysis,
+        Self::Chart,
         Self::Boolean,
         Self::Error,
     ];
@@ -74,7 +83,10 @@ impl PortType {
             Self::String => "String",
             Self::Json => "JSON",
             Self::Forecast => "Forecast",
+            Self::Residuals => "Residuals",
             Self::Metrics => "Metrics",
+            Self::Analysis => "Analysis",
+            Self::Chart => "Chart",
             Self::Boolean => "Boolean",
             Self::Error => "Error",
         }
@@ -95,7 +107,7 @@ impl PortType {
         match self {
             Self::Table => matches!(output, Self::TimeSeriesSet | Self::Dataset | Self::Forecast),
             Self::TimeSeriesSet => matches!(output, Self::Forecast),
-            Self::Json => matches!(output, Self::Metrics),
+            Self::Json => output != Self::Error,
             _ => false,
         }
     }
@@ -145,7 +157,7 @@ mod tests {
                             PortType::TimeSeriesSet | PortType::Dataset | PortType::Forecast
                         ))
                     || (input == PortType::TimeSeriesSet && output == PortType::Forecast)
-                    || (input == PortType::Json && output == PortType::Metrics);
+                    || (input == PortType::Json && output != PortType::Error);
                 assert_eq!(
                     input.accepts(output),
                     expected,
@@ -165,7 +177,6 @@ mod tests {
         assert!(!PortType::TimeSeriesSet.accepts(PortType::Number));
         assert!(!PortType::Dataset.accepts(PortType::TimeSeriesSet));
         assert!(!PortType::TimeSeriesSet.accepts(PortType::Dataset));
-        assert!(!PortType::Json.accepts(PortType::Table));
     }
 
     #[test]

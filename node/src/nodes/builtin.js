@@ -624,6 +624,14 @@ const ERROR_CONSTANT_FORECAST = 'CONSTANT_FORECAST';
 const ERROR_PARTIAL_OUTPUT = 'PARTIAL_OUTPUT';
 const ERROR_PARAMS_INVALID = 'PARAMS_INVALID';
 
+const ERROR_STATS_UNSUPPORTED = 'STATS_UNSUPPORTED';
+const ERROR_BACKTEST_MISMATCH = 'BACKTEST_MISMATCH';
+const ERROR_DECOMPOSE_INVALID_PERIOD = 'DECOMPOSE_INVALID_PERIOD';
+const ERROR_ANOMALY_THRESHOLD_INVALID = 'ANOMALY_THRESHOLD_INVALID';
+const ERROR_CHART_COLUMN_MISSING = 'CHART_COLUMN_MISSING';
+const ERROR_DOWNLOAD_FORMAT_INVALID = 'DOWNLOAD_FORMAT_INVALID';
+const ERROR_ASSERTION_FAILED = 'ASSERTION_FAILED';
+
 function nodeFailCode(context, code, message, details = {}) {
   return new WorkflowError(code, `${context.node.kind}: ${message}`, {
     nodeId: context.node.id,
@@ -5137,6 +5145,1101 @@ function predictNode(context) {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Analysis / output nodes (ticket 11f74345)
+// ---------------------------------------------------------------------------
+
+function analyzeStatsNode(context) {
+  const input = ensureSeriesSet(context.inputs.data ?? context.inputs.series ?? context.inputs.input, context);
+  const params = context.params || {};
+  const columnsParam = params.columns ?? 'all-numeric';
+  const statsList = Array.isArray(params.stats) ? params.stats : ['mean','median','std','min','max','sum','count','missing','quantiles'];
+  const quantiles = Array.isArray(params.quantiles) && params.quantiles.length ? params.quantiles : [0.25, 0.5, 0.75];
+  for (const q of quantiles) {
+    const n = typeof q === 'number' ? q : (typeof q === 'string' && q.trim() !== '' ? Number(q) : NaN);
+    if (!Number.isFinite(n) || n < 0 || n > 1) {
+      throw nodeFailCode(context, ERROR_STATS_UNSUPPORTED, `Invalid quantile: ${String(q)}`, { quantile: q });
+    }
+  }
+  const perSeriesFlag = params.perSeries !== false;
+  const groupBySeries = params.groupBySeries !== false;
+
+  const supportedStats = new Set(['mean','median','std','min','max','sum','count','missing','quantiles']);
+  for (const st of statsList) {
+    if (!supportedStats.has(String(st))) {
+      throw nodeFailCode(context, ERROR_STATS_UNSUPPORTED, `Unsupported statistic: ${String(st)}`, { stat: st });
+    }
+  }
+
+  const summaryRows = [];
+  const perSeries = [];
+
+  const resolveColumnsForSeries = (s) => {
+    const colName = s?.metadata?.source_column || 'value';
+    let colsToAnalyze = [];
+    if (columnsParam === 'all-numeric' || columnsParam === 'all' || columnsParam === null || columnsParam === undefined) {
+      colsToAnalyze = [colName];
+      if (s.date_features && typeof s.date_features === 'object') {
+        for (const [fname, arr] of Object.entries(s.date_features)) {
+          if (Array.isArray(arr)) colsToAnalyze.push(fname);
+        }
+      }
+    } else if (Array.isArray(columnsParam)) {
+      colsToAnalyze = columnsParam.map(String);
+      for (const c of colsToAnalyze) {
+        const exists = c === colName || c === 'value' || (s.date_features && Array.isArray(s.date_features[c]));
+        if (!exists) {
+          throw nodeFailCode(context, ERROR_STATS_UNSUPPORTED, `Unsupported/non-numeric column selection: ${c}`, { column: c });
+        }
+      }
+      if (colsToAnalyze.length === 0) colsToAnalyze = [colName];
+    } else if (typeof columnsParam === 'string') {
+      const exists = columnsParam === colName || columnsParam === 'value' || (s.date_features && Array.isArray(s.date_features[columnsParam]));
+      if (!exists) {
+        throw nodeFailCode(context, ERROR_STATS_UNSUPPORTED, `Unsupported/non-numeric column selection: ${columnsParam}`, { column: columnsParam });
+      }
+      colsToAnalyze = [columnsParam];
+    } else {
+      throw nodeFailCode(context, ERROR_STATS_UNSUPPORTED, 'columns must be "all-numeric" or an array of column names', { columns: columnsParam });
+    }
+    return { colName, colsToAnalyze };
+  };
+
+  const getColumnValues = (s, col, colName) => {
+    if (col === colName || col === 'value') return (s.values || []).slice();
+    if (s.date_features && Array.isArray(s.date_features[col])) return s.date_features[col].slice();
+    return [];
+  };
+
+  const computeForValues = (arr) => {
+    const nums = arr.map(sampleNumber).filter((v) => v !== null && Number.isFinite(v));
+    const missing = arr.length - nums.length;
+    const compute = (name) => {
+      if (nums.length === 0 && name !== 'sum' && name !== 'count' && name !== 'missing') return null;
+      if (name === 'mean') return nums.reduce((a,b)=>a+b,0)/nums.length;
+      if (name === 'median') {
+        const sorted = nums.slice().sort((a,b)=>a-b);
+        const mid = Math.floor(sorted.length/2);
+        return sorted.length % 2 ? sorted[mid] : (sorted[mid-1]+sorted[mid])/2;
+      }
+      if (name === 'std') {
+        const m = nums.reduce((a,b)=>a+b,0)/nums.length;
+        return Math.sqrt(nums.reduce((a,b)=>a+(b-m)**2,0)/nums.length);
+      }
+      if (name === 'min') return Math.min(...nums);
+      if (name === 'max') return Math.max(...nums);
+      if (name === 'sum') return nums.reduce((a,b)=>a+b,0);
+      if (name === 'count') return nums.length;
+      if (name === 'missing') return missing;
+      return null;
+    };
+    return { nums, compute };
+  };
+
+  const pushStatsRows = (seriesKey, col, arr) => {
+    const { nums, compute } = computeForValues(arr);
+    for (const st of statsList) {
+      if (st === 'quantiles') {
+        for (const q of quantiles) {
+          const sorted = nums.slice().sort((a,b)=>a-b);
+          let val = null;
+          if (sorted.length) {
+            const idx = (sorted.length - 1) * Number(q);
+            const lo = Math.floor(idx);
+            const hi = Math.ceil(idx);
+            val = sorted[lo] + (sorted[hi]-sorted[lo])*(idx-lo);
+          }
+          summaryRows.push([seriesKey, col, `q${q}`, val]);
+        }
+      } else {
+        summaryRows.push([seriesKey, col, st, compute(st)]);
+      }
+    }
+  };
+
+  if (groupBySeries) {
+    for (const s of (input.series || [])) {
+      const key = seriesKeyOf(s);
+      const { colName, colsToAnalyze } = resolveColumnsForSeries(s);
+      for (const col of colsToAnalyze) {
+        pushStatsRows(key, col, getColumnValues(s, col, colName));
+      }
+    }
+  } else {
+    // Aggregate across all series: one row set per column labeled "all" (no per-series duplication).
+    const aggregated = new Map(); // col -> values[]
+    for (const s of (input.series || [])) {
+      const { colName, colsToAnalyze } = resolveColumnsForSeries(s);
+      for (const col of colsToAnalyze) {
+        if (!aggregated.has(col)) aggregated.set(col, []);
+        aggregated.get(col).push(...getColumnValues(s, col, colName));
+      }
+    }
+    for (const [col, arr] of aggregated.entries()) {
+      pushStatsRows('all', col, arr);
+    }
+  }
+
+  for (const s of (input.series || [])) {
+    const key = seriesKeyOf(s);
+    const colName = s?.metadata?.source_column || 'value';
+    if (perSeriesFlag) {
+      const vals = (s.values || []).map(sampleNumber).filter((v) => v !== null && Number.isFinite(v));
+      const mean = vals.length ? vals.reduce((a,b)=>a+b,0)/vals.length : null;
+      const std = vals.length ? Math.sqrt(vals.reduce((a,b)=>a+(b-mean)**2,0)/vals.length) : null;
+      let lastValue = null;
+      const arr = s.values || [];
+      for (let i = arr.length - 1; i >= 0; i--) {
+        const v = sampleNumber(arr[i]);
+        if (v !== null && Number.isFinite(v)) { lastValue = v; break; }
+      }
+      // simple linear trend slope over original index basis (missing values skipped, positions preserved)
+      let trendSlope = null;
+      {
+        const pts = [];
+        for (let i = 0; i < arr.length; i++) {
+          const v = sampleNumber(arr[i]);
+          if (v !== null && Number.isFinite(v)) pts.push({ x: i, y: v });
+        }
+        if (pts.length >= 2) {
+          const n = pts.length;
+          const meanX = pts.reduce((a, p) => a + p.x, 0) / n;
+          const meanY = pts.reduce((a, p) => a + p.y, 0) / n;
+          let num = 0;
+          let den = 0;
+          for (const p of pts) { num += (p.x - meanX) * (p.y - meanY); den += (p.x - meanX) * (p.x - meanX); }
+          trendSlope = den === 0 ? 0 : num / den;
+        }
+      }
+      perSeries.push({
+        seriesKey: key,
+        column: colName,
+        history: { mean, std, lastValue },
+        forecast: { mean: null },
+        trend: { slope: trendSlope },
+        model: null,
+        params: {},
+      });
+    }
+  }
+
+  const summaryTable = tableFromRowsObjects(['seriesKey','column','stat','value'], summaryRows);
+  const analysisPayload = {
+    kind: 'Analysis',
+    perSeries: perSeriesFlag ? perSeries : [],
+    groupBySeries,
+  };
+  return { summary: summaryTable, analysis: analysisPayload };
+}
+
+function evaluateBacktestNode(context) {
+  const params = context.params || {};
+  const actualInput = context.inputs.actual ?? context.inputs.data ?? context.inputs.series;
+  const predictedInput = context.inputs.predicted ?? null;
+  if (actualInput === undefined || actualInput === null) {
+    throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, 'Backtest requires an actual input dataset/series', {});
+  }
+  const actualColumn = params.actualColumn || null;
+  const predictedColumn = params.predictedColumn || null;
+  if (actualColumn && predictedColumn && String(actualColumn) === String(predictedColumn)) {
+    throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, 'Actual and predicted columns must be different', { actualColumn, predictedColumn });
+  }
+  const metricsSel = Array.isArray(params.metrics) ? params.metrics.map((m) => String(m).toLowerCase()) : ['mae','rmse','mape','smape','bias','r2'];
+  const evaluationRaw = params.evaluation ?? 'in_sample';
+  const evaluation = String(evaluationRaw);
+  if (evaluation !== 'holdout' && evaluation !== 'in_sample') {
+    throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, `Unsupported evaluation mode: ${evaluation}`, { evaluation: evaluationRaw });
+  }
+
+  const resolveSeriesValues = (set, column, fallbackNames) => {
+    const list = (set?.series || []);
+    if (column) {
+      const m = list.find((s) => seriesKeyOf(s) === column || (s?.metadata?.source_column === column));
+      if (m) {
+        return {
+          values: (m.values || []).map(sampleNumber).map((v) => (v === null ? NaN : v)),
+          ref: { kind: 'series', series: m, column: (m?.metadata?.source_column || seriesKeyOf(m) || 'value') },
+        };
+      }
+      // allow selecting by "value" when single series
+      if (column === 'value' && list.length === 1) {
+        return {
+          values: (list[0].values || []).map(sampleNumber).map((v) => (v === null ? NaN : v)),
+          ref: { kind: 'series', series: list[0], column: 'value' },
+        };
+      }
+      // allow selecting a date_feature column on a single series
+      if (list.length === 1) {
+        const s = list[0];
+        const df = s?.date_features && typeof s.date_features === 'object' ? s.date_features : null;
+        if (df && Object.prototype.hasOwnProperty.call(df, column)) {
+          return {
+            values: (df[column] || []).map(sampleNumber).map((v) => (v === null ? NaN : v)),
+            ref: { kind: 'date_feature', series: s, column },
+          };
+        }
+      }
+      throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, `Column "${column}" not found`, { column });
+    }
+    for (const name of fallbackNames) {
+      const m = list.find((s) => seriesKeyOf(s) === name);
+      if (m) {
+        return {
+          values: (m.values || []).map(sampleNumber).map((v) => (v === null ? NaN : v)),
+          ref: { kind: 'series', series: m, column: (m?.metadata?.source_column || seriesKeyOf(m) || 'value') },
+        };
+      }
+    }
+    return null;
+  };
+
+  const sameRef = (a, b) => {
+    if (!a || !b) return false;
+    if (a.kind !== b.kind) return false;
+    if (a.series !== b.series) return false;
+    return String(a.column) === String(b.column);
+  };
+
+  let actualResolved = null;
+  let predictedResolved = null;
+
+  if (predictedInput !== null && predictedInput !== undefined) {
+    const actualSet = ensureSeriesSet(actualInput, context);
+    const predictedSet = ensureSeriesSet(predictedInput, context);
+    actualResolved = resolveSeriesValues(actualSet, actualColumn, ['actual','y','target','truth']);
+    predictedResolved = resolveSeriesValues(predictedSet, predictedColumn, ['predicted','forecast','yhat','pred']);
+    if (!actualResolved) {
+      const s = actualSet.series?.[0];
+      actualResolved = s ? { values: (s.values || []).map(sampleNumber).map((v)=>v===null?NaN:v), ref: { kind:'series', series:s, column:(s?.metadata?.source_column||'value') } } : null;
+    }
+    if (!predictedResolved) {
+      const s = predictedSet.series?.[0];
+      predictedResolved = s ? { values: (s.values || []).map(sampleNumber).map((v)=>v===null?NaN:v), ref: { kind:'series', series:s, column:(s?.metadata?.source_column||'value') } } : null;
+    }
+  } else {
+    const set = ensureSeriesSet(actualInput, context);
+    const list = set.series || [];
+    const a = resolveSeriesValues(set, actualColumn, ['actual','y','target','truth']);
+    const p = resolveSeriesValues(set, predictedColumn, ['predicted','forecast','yhat','pred']);
+    if (a && p) {
+      actualResolved = a; predictedResolved = p;
+    } else if (list.length === 2) {
+      const s0 = list[0];
+      const s1 = list[1];
+      const s0Resolved = { values: (s0.values || []).map(sampleNumber).map((v)=>v===null?NaN:v), ref: { kind:'series', series:s0, column:(s0?.metadata?.source_column||seriesKeyOf(s0)||'value') } };
+      const s1Resolved = { values: (s1.values || []).map(sampleNumber).map((v)=>v===null?NaN:v), ref: { kind:'series', series:s1, column:(s1?.metadata?.source_column||seriesKeyOf(s1)||'value') } };
+      if (actualColumn && !predictedColumn) {
+        actualResolved = resolveSeriesValues(set, actualColumn, []);
+        const actualSeries = actualResolved?.ref?.series;
+        const predSeries = list.find((s) => s !== actualSeries) || s1;
+        predictedResolved = { values: (predSeries.values || []).map(sampleNumber).map((v)=>v===null?NaN:v), ref: { kind:'series', series:predSeries, column:(predSeries?.metadata?.source_column||seriesKeyOf(predSeries)||'value') } };
+      } else if (!actualColumn && predictedColumn) {
+        predictedResolved = resolveSeriesValues(set, predictedColumn, []);
+        const predSeries = predictedResolved?.ref?.series;
+        const actSeries = list.find((s) => s !== predSeries) || s0;
+        actualResolved = { values: (actSeries.values || []).map(sampleNumber).map((v)=>v===null?NaN:v), ref: { kind:'series', series:actSeries, column:(actSeries?.metadata?.source_column||seriesKeyOf(actSeries)||'value') } };
+      } else {
+        actualResolved = actualColumn ? resolveSeriesValues(set, actualColumn, []) : s0Resolved;
+        predictedResolved = predictedColumn ? resolveSeriesValues(set, predictedColumn, []) : s1Resolved;
+      }
+    } else if (list.length === 1 && actualColumn && predictedColumn) {
+      actualResolved = resolveSeriesValues(set, actualColumn, []);
+      predictedResolved = resolveSeriesValues(set, predictedColumn, []);
+    } else {
+      throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, 'Backtest requires predicted input or a dataset containing both actual and predicted columns/series', {});
+    }
+  }
+
+  if (!actualResolved || !predictedResolved) {
+    throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, 'Backtest requires actual and predicted series', {});
+  }
+  if (sameRef(actualResolved.ref, predictedResolved.ref)) {
+    throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, 'Actual and predicted columns must resolve to different series/columns', { actualColumn, predictedColumn });
+  }
+  const actualValues = actualResolved.values;
+  const predictedValues = predictedResolved.values;
+  if (actualValues.length !== predictedValues.length) {
+    throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, `Actual/predicted length mismatch (${actualValues.length} vs ${predictedValues.length})`, { actual: actualValues.length, predicted: predictedValues.length });
+  }
+
+  const actual = actualValues;
+  const predicted = predictedValues;
+  const n = actual.length;
+  const pairs = [];
+  for (let i = 0; i < n; i++) {
+    const a = actual[i]; const p = predicted[i];
+    if (Number.isFinite(a) && Number.isFinite(p)) pairs.push({ a, p, i });
+  }
+  const m = pairs.length;
+  const err = pairs.map((x) => x.a - x.p);
+  const abs = err.map((e) => Math.abs(e));
+  const mae = m ? abs.reduce((s,v)=>s+v,0)/m : null;
+  const rmse = m ? Math.sqrt(err.reduce((s,e)=>s+e*e,0)/m) : null;
+  const bias = m ? err.reduce((s,e)=>s+e,0)/m : null;
+  const warnings = [];
+  let mape = null;
+  let smape = null;
+  if (m) {
+    const mapePairs = pairs.filter((x) => x.a !== 0);
+    if (mapePairs.length !== pairs.length) {
+      mape = null;
+      warnings.push('MAPE undefined for zero actual values; returned null');
+    } else {
+      mape = (mapePairs.reduce((s,x)=>s+Math.abs((x.a-x.p)/x.a),0)/mapePairs.length) * 100;
+    }
+    const smapeDenZero = pairs.some((x) => (Math.abs(x.a)+Math.abs(x.p)) === 0);
+    if (smapeDenZero) {
+      smape = null;
+      warnings.push('sMAPE undefined when |actual|+|predicted| is zero; returned null');
+    } else {
+      smape = (pairs.reduce((s,x)=>s + (Math.abs(x.a-x.p)/((Math.abs(x.a)+Math.abs(x.p))/2)),0)/pairs.length) * 100;
+    }
+  }
+  let r2 = null;
+  if (m) {
+    const meanA = pairs.reduce((s,x)=>s+x.a,0)/m;
+    const sst = pairs.reduce((s,x)=>s+(x.a-meanA)**2,0);
+    const sse = err.reduce((s,e)=>s+e*e,0);
+    r2 = sst === 0 ? (sse === 0 ? 1 : 0) : 1 - sse/sst;
+  }
+
+  const all = { mae, rmse, mape, smape, bias, r2 };
+  const values = {};
+  for (const name of metricsSel) {
+    if (!(name in all)) {
+      throw nodeFailCode(context, ERROR_BACKTEST_MISMATCH, `Unsupported metric: ${name}`, { metric: name });
+    }
+    values[name] = all[name];
+  }
+
+  const residualValues = actual.map((a, i) => {
+    const p = predicted[i];
+    return (Number.isFinite(a) && Number.isFinite(p)) ? (a - p) : null;
+  });
+
+  const metricsPayload = {
+    kind: 'Metrics',
+    values,
+    warnings,
+    evaluation,
+    actualColumn,
+    predictedColumn,
+  };
+  const residualsPayload = {
+    kind: 'Residuals',
+    values: residualValues,
+    actual: actual.map((v)=>Number.isFinite(v)?v:null),
+    predicted: predicted.map((v)=>Number.isFinite(v)?v:null),
+  };
+  return { metrics: metricsPayload, residuals: residualsPayload };
+}
+
+function decomposeNode(context) {
+  const input = ensureSeriesSet(context.inputs.data ?? context.inputs.series ?? context.inputs.input, context);
+  const params = context.params || {};
+  const explicitTarget = params.targetColumn == null || params.targetColumn === '' ? null : String(params.targetColumn);
+  const method = params.method || 'additive';
+  const period = Number(params.period);
+  const model = params.model || 'classical';
+  if (method !== 'additive' && method !== 'multiplicative') {
+    throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, `unsupported decomposition method "${method}"`, { method });
+  }
+  if (model !== 'classical' && model !== 'stl') {
+    throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, `unsupported decomposition model "${model}"`, { model });
+  }
+  if (!Number.isFinite(period) || !Number.isInteger(period) || period < 2) {
+    throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, 'invalid period', { period: params.period });
+  }
+  const out = cloneSeriesSet(input);
+  for (const s of (out.series || [])) {
+    const colName = s?.metadata?.source_column || 'value';
+    const targetColumn = explicitTarget || colName || 'value';
+    const hasDateFeature = !!(s.date_features && Object.prototype.hasOwnProperty.call(s.date_features, targetColumn));
+    const matchesSource = colName === targetColumn;
+    const matchesValueAlias = targetColumn === 'value' && Array.isArray(s.values);
+    if (!matchesSource && !hasDateFeature && !matchesValueAlias) {
+      throw nodeFailCode(context, ERROR_COLUMN_MISSING, `target column "${targetColumn}" not found in series`, { targetColumn, series: seriesKeyOf(s), available: [colName, ...Object.keys((s.date_features && typeof s.date_features === 'object') ? s.date_features : {})] });
+    }
+    const arr = (matchesSource || matchesValueAlias) ? (s.values || []).slice() : (s.date_features?.[targetColumn] || []).slice();
+    const vals = arr.map(sampleNumber);
+    const n = vals.length;
+    if (period > Math.floor(n / 2)) {
+      throw nodeFailCode(context, ERROR_DECOMPOSE_INVALID_PERIOD, 'period too large for series length', { period, n });
+    }
+    const trend = new Array(n).fill(null);
+    const seasonal = new Array(n).fill(null);
+    const residual = new Array(n).fill(null);
+
+    if (model === 'stl') {
+      const stlFn = core && typeof core.stl_decompose_series === 'function' ? core.stl_decompose_series : null;
+      if (!stlFn) {
+        throw nodeFailCode(context, ERROR_CODES.WASM_EXPORT_NOT_FOUND, 'STL decomposition requires the WASM export stl_decompose_series to be available');
+      }
+      const rawTs = Array.isArray(s.timestamps_ms) ? s.timestamps_ms : (Array.isArray(s.timestamps) ? s.timestamps : []);
+      const sanitizedTs = Array.from({ length: n }, (_, i) => {
+        const t = rawTs[i];
+        if (t === null || t === undefined) return BigInt(i + 1);
+        if (typeof t === 'bigint') return t;
+        const num = Number(t);
+        if (!Number.isFinite(num)) return BigInt(i + 1);
+        try { return BigInt(Math.trunc(num)); } catch { return BigInt(i + 1); }
+      });
+      let tsArr = sanitizedTs;
+      for (let i = 1; i < tsArr.length; i++) {
+        if (!(tsArr[i] > tsArr[i - 1])) { tsArr = Array.from({ length: n }, (_, j) => BigInt(j + 1)); break; }
+      }
+      const ts = BigInt64Array.from(tsArr);
+      const vs = Float64Array.from(vals.map((v) => (v === null || !Number.isFinite(v) ? Number.NaN : v)));
+      // returns flat [seasonal(n), trend(n), resid(n)] (additive)
+      const flat = Array.from(stlFn(ts, vs, period, 0, 0, 0, false, 2, 0), (x) => Number(x));
+      const sea = flat.slice(0, n);
+      const tr = flat.slice(n, 2 * n);
+      const res = flat.slice(2 * n, 3 * n);
+      if (method === 'multiplicative') {
+        for (let i = 0; i < n; i++) {
+          trend[i] = Number.isFinite(tr[i]) ? tr[i] : null;
+          const sAdd = Number.isFinite(sea[i]) ? sea[i] : null;
+          const tv = trend[i];
+          const vv = vals[i];
+          if (tv === null || sAdd === null || !Number.isFinite(tv) || tv === 0) {
+            seasonal[i] = null;
+            residual[i] = null;
+          } else {
+            const sMul = 1 + sAdd / tv;
+            seasonal[i] = sMul;
+            residual[i] = (vv !== null && Number.isFinite(vv) && (tv * sMul !== 0)) ? vv / (tv * sMul) : null;
+          }
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          trend[i] = Number.isFinite(tr[i]) ? tr[i] : null;
+          seasonal[i] = Number.isFinite(sea[i]) ? sea[i] : null;
+          residual[i] = Number.isFinite(res[i]) ? res[i] : null;
+        }
+      }
+    } else {
+      // classical decomposition: centered moving average trend (2xP for even period, P for odd period)
+      if (period % 2 === 1) {
+        const half = Math.floor(period / 2);
+        for (let i = 0; i < n; i++) {
+          const s0 = i - half;
+          const e0 = i + half;
+          if (s0 < 0 || e0 >= n) continue;
+          let sum = 0, ok = true;
+          for (let j = s0; j <= e0; j++) {
+            const v = vals[j];
+            if (v === null || !Number.isFinite(v)) { ok = false; break; }
+            sum += v;
+          }
+          if (ok) trend[i] = sum / period;
+        }
+      } else {
+        const half = period / 2;
+        for (let i = 0; i < n; i++) {
+          const s1 = i - half;
+          const e1 = s1 + period - 1;
+          const s2 = s1 + 1;
+          const e2 = s2 + period - 1;
+          if (s1 < 0 || e2 >= n) continue;
+          let sum1 = 0, ok1 = true;
+          for (let j = s1; j <= e1; j++) {
+            const v = vals[j];
+            if (v === null || !Number.isFinite(v)) { ok1 = false; break; }
+            sum1 += v;
+          }
+          let sum2 = 0, ok2 = true;
+          for (let j = s2; j <= e2; j++) {
+            const v = vals[j];
+            if (v === null || !Number.isFinite(v)) { ok2 = false; break; }
+            sum2 += v;
+          }
+          if (ok1 && ok2) trend[i] = (sum1 / period + sum2 / period) / 2;
+        }
+      }
+      // seasonal component: average by position modulo period
+      const seasonAvg = new Array(period).fill(0);
+      const seasonCount = new Array(period).fill(0);
+      for (let i = 0; i < n; i++) {
+        if (trend[i] === null) continue;
+        const idx = i % period;
+        const v = vals[i];
+        if (v === null || !Number.isFinite(v)) continue;
+        const detrended = method === 'multiplicative' ? (trend[i] !== 0 ? v / trend[i] : null) : (v - trend[i]);
+        if (detrended === null || !Number.isFinite(detrended)) continue;
+        seasonAvg[idx] += detrended;
+        seasonCount[idx]++;
+      }
+      for (let k = 0; k < period; k++) {
+        if (seasonCount[k] > 0) seasonAvg[k] /= seasonCount[k];
+      }
+      // normalize seasonal (additive: mean 0; multiplicative: mean 1)
+      if (method === 'additive') {
+        const m = seasonAvg.reduce((a,b)=>a+b,0)/period;
+        for (let k=0;k<period;k++) seasonAvg[k] -= m;
+      } else {
+        const m = seasonAvg.reduce((a,b)=>a+b,0)/period;
+        if (m !== 0) for (let k=0;k<period;k++) seasonAvg[k] /= m;
+      }
+      for (let i = 0; i < n; i++) {
+        seasonal[i] = seasonAvg[i % period];
+        const t = trend[i];
+        const se = seasonal[i];
+        const v = vals[i];
+        if (t === null || se === null || v === null || !Number.isFinite(v)) { residual[i] = null; continue; }
+        if (method === 'multiplicative') {
+          residual[i] = (t * se !== 0) ? v / (t * se) : null;
+        } else {
+          residual[i] = v - t - se;
+        }
+      }
+    }
+
+    if (!s.date_features) s.date_features = {};
+    s.date_features[`${targetColumn}_trend`] = trend.map(sampleJson);
+    s.date_features[`${targetColumn}_seasonal`] = seasonal.map(sampleJson);
+    s.date_features[`${targetColumn}_residual`] = residual.map(sampleJson);
+  }
+  return { data: out };
+}
+
+function anomalyNode(context) {
+  const input = ensureSeriesSet(context.inputs.data ?? context.inputs.series ?? context.inputs.input, context);
+  const params = context.params || {};
+  const explicitTarget = params.targetColumn == null || params.targetColumn === '' ? null : String(params.targetColumn);
+  const method = params.method || 'zscore';
+  const threshold = Number(params.threshold ?? 3);
+  if (!Number.isFinite(threshold) || threshold <= 0) {
+    throw nodeFailCode(context, ERROR_ANOMALY_THRESHOLD_INVALID, 'threshold must be > 0', { threshold: params.threshold });
+  }
+  const windowRaw = params.window;
+  const window = windowRaw === null || windowRaw === undefined || windowRaw === '' ? null : Number(windowRaw);
+  if (window !== null && (!Number.isFinite(window) || !Number.isInteger(window) || window <= 0)) {
+    throw nodeFailCode(context, ERROR_ANOMALY_THRESHOLD_INVALID, 'window must be a positive integer when provided', { window: params.window });
+  }
+  const out = cloneSeriesSet(input);
+  for (const s of (out.series || [])) {
+    const colName = s?.metadata?.source_column || 'value';
+    const targetColumn = explicitTarget || colName || 'value';
+    const hasDateFeature = !!(s.date_features && Object.prototype.hasOwnProperty.call(s.date_features, targetColumn));
+    const matchesSource = colName === targetColumn;
+    const matchesValueAlias = targetColumn === 'value' && Array.isArray(s.values);
+    if (!matchesSource && !hasDateFeature && !matchesValueAlias) {
+      throw nodeFailCode(context, ERROR_COLUMN_MISSING, `target column "${targetColumn}" not found in series`, { targetColumn, series: seriesKeyOf(s), available: [colName, ...Object.keys((s.date_features && typeof s.date_features === 'object') ? s.date_features : {})] });
+    }
+    const arr = (matchesSource || matchesValueAlias) ? (s.values || []).slice() : (s.date_features?.[targetColumn] || []).slice();
+    const vals = arr.map(sampleNumber);
+    const n = vals.length;
+    const score = new Array(n).fill(null);
+    const flag = new Array(n).fill(false);
+    if (method === 'zscore') {
+      const nums = vals.filter((v) => v !== null && Number.isFinite(v));
+      const mean = nums.length ? nums.reduce((a,b)=>a+b,0)/nums.length : 0;
+      const std = nums.length ? Math.sqrt(nums.reduce((a,b)=>a+(b-mean)**2,0)/nums.length) : 0;
+      for (let i = 0; i < n; i++) {
+        const v = vals[i];
+        if (v === null || !Number.isFinite(v)) { score[i]=null; flag[i]=false; continue; }
+        const z = std === 0 ? 0 : (v-mean)/std;
+        score[i] = z;
+        flag[i] = Math.abs(z) > threshold;
+      }
+    } else if (method === 'iqr') {
+      const nums = vals.filter((v) => v !== null && Number.isFinite(v)).slice().sort((a,b)=>a-b);
+      const q = (p) => { if (!nums.length) return 0; const idx=(nums.length-1)*p; const lo=Math.floor(idx), hi=Math.ceil(idx); return nums[lo]+(nums[hi]-nums[lo])*(idx-lo); };
+      const q1 = q(0.25), q3 = q(0.75), iqr = q3-q1;
+      const lower = q1 - threshold*iqr;
+      const upper = q3 + threshold*iqr;
+      for (let i = 0; i < n; i++) {
+        const v = vals[i];
+        if (v === null || !Number.isFinite(v)) { score[i]=null; flag[i]=false; continue; }
+        score[i] = v < lower ? (lower-v) : (v > upper ? v-upper : 0);
+        flag[i] = v < lower || v > upper;
+      }
+    } else if (method === 'rolling') {
+      const w = window ?? 5;
+      for (let i = 0; i < n; i++) {
+        const start = Math.max(0, i - w + 1);
+        const windowVals = [];
+        for (let j = start; j <= i; j++) {
+          const v = vals[j];
+          if (v !== null && Number.isFinite(v)) windowVals.push(v);
+        }
+        const mean = windowVals.length ? windowVals.reduce((a,b)=>a+b,0)/windowVals.length : 0;
+        const std = windowVals.length ? Math.sqrt(windowVals.reduce((a,b)=>a+(b-mean)**2,0)/windowVals.length) : 0;
+        const v = vals[i];
+        if (v === null || !Number.isFinite(v)) { score[i]=null; flag[i]=false; continue; }
+        const z = std === 0 ? 0 : (v-mean)/std;
+        score[i] = z;
+        flag[i] = Math.abs(z) > threshold;
+      }
+    } else {
+      throw nodeFailCode(context, ERROR_PARAMS_INVALID, `unsupported anomaly method "${method}"`, { method });
+    }
+    if (!s.date_features) s.date_features = {};
+    s.date_features[`${targetColumn}_anomaly`] = flag.map((b) => (b ? 1 : 0));
+    s.date_features[`${targetColumn}_anomaly_score`] = score.map(sampleJson);
+  }
+  return { data: out };
+}
+
+function chartNode(context) {
+  const input = context.inputs.data ?? context.inputs.series ?? context.inputs.forecast ?? context.inputs.metrics ?? context.inputs.residuals;
+  const params = context.params || {};
+  const chartType = params.chartType || 'line';
+  const xColumn = params.xColumn || 'time';
+  const yColumns = Array.isArray(params.yColumns) ? params.yColumns.map(String) : [];
+  const lowerColumn = params.lowerColumn ?? null;
+  const upperColumn = params.upperColumn ?? null;
+  const yScale = params.yScale || 'linear';
+  const legend = params.legend !== false;
+
+  // Determine available columns and build rows for validation.
+  let available = [];
+  let rows = [];
+  const rec = (input && typeof input === 'object' && !Array.isArray(input)) ? input : null;
+  if (rec && Array.isArray(rec.series)) {
+    for (let si = 0; si < rec.series.length; si++) {
+      const s = rec.series[si];
+      const name = s?.metadata?.source_column || s?.metadata?.name || 'value';
+      const sk = seriesKeyOf(s) || `series-${si}`;
+      available.push('time', 'timestamp', 'value', 'series', name, sk);
+      for (const k of ['lower', 'upper', 'fitted', 'actual']) {
+        if (Array.isArray(s?.[k])) available.push(k);
+      }
+      if (s?.date_features && typeof s.date_features === 'object' && !Array.isArray(s.date_features)) {
+        for (const k of Object.keys(s.date_features)) available.push(k);
+      }
+      const ts = s.timestamps_ms || s.timestamps || [];
+      const vals = s.values || s.mean || [];
+      const n = Math.max(ts.length, vals.length);
+      for (let i = 0; i < n; i++) {
+        const row = { time: ts[i], timestamp: ts[i], value: vals[i], series: sk };
+        row[name] = vals[i];
+        row[sk] = vals[i];
+        if (Array.isArray(s.lower)) row.lower = s.lower[i];
+        if (Array.isArray(s.upper)) row.upper = s.upper[i];
+        if (Array.isArray(s.fitted)) row.fitted = s.fitted[i];
+        if (Array.isArray(s.actual)) row.actual = s.actual[i];
+        if (s?.date_features && typeof s.date_features === 'object' && !Array.isArray(s.date_features)) {
+          for (const [k, arr] of Object.entries(s.date_features)) {
+            if (Array.isArray(arr)) row[k] = arr[i];
+          }
+        }
+        rows.push(row);
+      }
+    }
+  } else if (rec && Array.isArray(rec.rows)) {
+    rows = rec.rows;
+    available = rows.length ? Object.keys(rows[0]) : [];
+  } else if (rec && Array.isArray(rec.columns)) {
+    const cols = rec.columns;
+    available = cols.map((c) => c.name);
+    const len = cols.reduce((m,c)=>Math.max(m,(c.values||[]).length),0);
+    rows = Array.from({length:len}, (_,i)=>{ const r={}; for(const c of cols){ r[c.name]=c.values?.[i]; } return r; });
+  } else if (rec && (rec.kind === 'Metrics' || (rec.values && typeof rec.values === 'object' && !Array.isArray(rec.values)))) {
+    // Metrics-like payload
+    const valuesObj = (rec.values && typeof rec.values === 'object' && !Array.isArray(rec.values)) ? rec.values : null;
+    if (valuesObj) {
+      // Rows are normalized to {name,value}; expose that schema for validation.
+      available = ['name', 'value'];
+      rows = Object.entries(valuesObj).map(([k, v]) => ({ name: k, value: v }));
+      if (yColumns.length === 0) {
+        const spec = { kind: 'Chart', chartType, xColumn: 'name', yColumns: ['value'], lowerColumn, upperColumn, yScale, legend, rows, data: input, sourceKind: rec.kind ?? 'Metrics' };
+        return { chart: spec };
+      }
+    } else if (Array.isArray(rec.series)) {
+      // Predict-style Metrics (per-series rows, no values map)
+      rows = rec.series.map((m) => {
+        if (!m || typeof m !== 'object' || Array.isArray(m)) return { value: m };
+        const r = {};
+        for (const [k, v] of Object.entries(m)) r[k] = (v && typeof v === 'object' && !Array.isArray(v)) ? JSON.stringify(v) : v;
+        return r;
+      });
+      available = rows.length ? Object.keys(rows[0]) : [];
+      if (yColumns.length === 0) {
+        const preferred = ['mae','rmse','mape','smape','bias','r2'].filter((k) => available.includes(k));
+        const y = preferred.length ? [preferred[0]] : available.filter((k) => k !== 'key' && k !== 'name').slice(0, 1);
+        const x = available.includes('key') ? 'key' : (available.includes('name') ? 'name' : (xColumn || 'name'));
+        const spec = { kind: 'Chart', chartType: chartType || 'bar', xColumn: x, yColumns: y.length ? y : ['value'], lowerColumn, upperColumn, yScale, legend, rows, data: input, sourceKind: rec.kind ?? 'Metrics' };
+        return { chart: spec };
+      }
+    } else {
+      // Fallback: scalar fields only
+      const scalarEntries = Object.entries(rec).filter(([k, v]) => k !== 'kind' && k !== 'series' && k !== 'warnings' && (v === null || v === undefined || typeof v !== 'object'));
+      available = ['name', 'value'];
+      rows = scalarEntries.map(([k, v]) => ({ name: k, value: v }));
+      if (yColumns.length === 0) {
+        const spec = { kind: 'Chart', chartType, xColumn: 'name', yColumns: ['value'], lowerColumn, upperColumn, yScale, legend, rows, data: input, sourceKind: rec.kind ?? 'Metrics' };
+        return { chart: spec };
+      }
+    }
+  } else if (rec && Array.isArray(rec.mean)) {
+    // Forecast-like flat payload
+    const mean = rec.mean;
+    const ts = Array.isArray(rec.timestamps) ? rec.timestamps : mean.map((_,i)=>i);
+    available = ['time', 'mean'];
+    if (Array.isArray(rec.fitted)) available.push('fitted');
+    if (Array.isArray(rec.actual)) available.push('actual');
+    if (Array.isArray(rec.lower)) available.push('lower');
+    if (Array.isArray(rec.upper)) available.push('upper');
+    rows = mean.map((v, i) => {
+      const row = { time: ts[i], mean: v };
+      if (Array.isArray(rec.fitted)) row.fitted = rec.fitted[i];
+      if (Array.isArray(rec.actual)) row.actual = rec.actual[i];
+      if (Array.isArray(rec.lower)) row.lower = rec.lower[i];
+      if (Array.isArray(rec.upper)) row.upper = rec.upper[i];
+      return row;
+    });
+  } else if (rec && Array.isArray(rec.values) && Array.isArray(rec.actual) && Array.isArray(rec.predicted)) {
+    // Residuals-like payload
+    available = ['index','residual','actual','predicted'];
+    const n = Math.max(rec.values.length, rec.actual.length, rec.predicted.length);
+    rows = Array.from({length:n}, (_,i)=>({ index:i, residual: rec.values[i], actual: rec.actual[i], predicted: rec.predicted[i] }));
+  } else if (Array.isArray(input)) {
+    rows = input;
+    available = rows.length && typeof rows[0] === 'object' ? Object.keys(rows[0]) : [];
+  } else if (rec) {
+    rows = [rec];
+    available = Object.keys(rec);
+  }
+
+  available = Array.from(new Set(available));
+  const requestedCols = [...yColumns, ...(lowerColumn ? [lowerColumn] : []), ...(upperColumn ? [upperColumn] : [])];
+  for (const col of requestedCols) {
+    if (col === 'value' && available.includes('value')) continue;
+    if (available.length > 0 && !available.includes(col)) {
+      throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `chart column not found: ${col}`, { column: col, available });
+    }
+  }
+  let resolvedXColumn = xColumn;
+  if (available.length > 0 && !available.includes(resolvedXColumn)) {
+    const timeAlias = (resolvedXColumn === 'time' && available.includes('timestamp')) || (resolvedXColumn === 'timestamp' && available.includes('time'));
+    if (timeAlias) {
+      // keep alias as requested
+    } else if ((resolvedXColumn === 'time' || resolvedXColumn === 'timestamp') && available.includes('name') && available.includes('value')) {
+      // Metrics rows are normalized to {name,value}; default x is not present.
+      resolvedXColumn = 'name';
+    } else if ((resolvedXColumn === 'time' || resolvedXColumn === 'timestamp') && available.includes('key')) {
+      // Predict-style metrics rows keyed by series key.
+      resolvedXColumn = 'key';
+    } else {
+      throw nodeFailCode(context, ERROR_CHART_COLUMN_MISSING, `chart x column not found: ${xColumn}`, { column: xColumn, available });
+    }
+  }
+
+  const finalY = yColumns.length ? yColumns : (available.includes('value') ? ['value'] : available.filter((c)=>c!=='time'&&c!=='timestamp'&&c!=='name'&&c!=='index'&&c!=='series').slice(0,1));
+  const spec = {
+    kind: 'Chart',
+    chartType,
+    xColumn: resolvedXColumn,
+    yColumns: finalY,
+    lowerColumn,
+    upperColumn,
+    yScale,
+    legend,
+    rows,
+    data: input,
+  };
+  return { chart: spec };
+}
+
+function downloadNode(context) {
+  const params = context.params || {};
+  const format = String(params.format || 'json').toLowerCase();
+  if (!['csv','tsv','json'].includes(format)) {
+    throw nodeFailCode(context, ERROR_DOWNLOAD_FORMAT_INVALID, `unsupported download format "${format}"`, { format });
+  }
+  const explicitLegacyName = (typeof params.filename === 'string' && params.filename.trim() !== '') ? params.filename : null;
+  const canonicalName = (typeof params.fileName === 'string' && params.fileName.trim() !== '') ? params.fileName : null;
+  // Prefer canonical fileName when explicitly set to a non-default value; otherwise honor legacy filename.
+  const fileName = String(
+    (canonicalName && canonicalName !== 'download') ? canonicalName
+      : (explicitLegacyName || canonicalName || 'download')
+  );
+  const includeMetadata = params.includeMetadata !== false;
+  const data = context.inputs.data ?? context.inputs.series ?? context.inputs.table ?? context.inputs.json ?? context.inputs.input;
+
+  let content;
+  let mime;
+  const jsonSafe = (value) => {
+    const ancestors = [];
+    return JSON.parse(JSON.stringify(value, function (_k, v) {
+      if (typeof v === 'bigint') {
+        const n = Number(v);
+        return Number.isSafeInteger(n) ? n : v.toString();
+      }
+      if (v && typeof v === 'object') {
+        if (v instanceof BigInt64Array) return Array.from(v, (x) => { const n = Number(x); return Number.isSafeInteger(n) ? n : x.toString(); });
+        if (v instanceof Float64Array || v instanceof Uint32Array || v instanceof Int32Array || v instanceof Uint8Array) return Array.from(v);
+        // Cycle-safe: detect true circular references without breaking shared refs.
+        while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) ancestors.pop();
+        if (ancestors.includes(v)) return '[Circular]';
+        ancestors.push(v);
+      }
+      if (typeof v === 'number' && !Number.isFinite(v)) return null;
+      return v;
+    }));
+  };
+  const stripMetadataDeep = (value, seen = new WeakSet()) => {
+    if (Array.isArray(value)) return value.map((v) => stripMetadataDeep(v, seen));
+    if (!value || typeof value !== 'object') return value;
+    if (value instanceof BigInt64Array || value instanceof Float64Array || value instanceof Uint32Array || value instanceof Int32Array || value instanceof Uint8Array) return value;
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k === 'metadata' || k === 'meta') continue;
+      out[k] = stripMetadataDeep(v, seen);
+    }
+    seen.delete(value);
+    return out;
+  };
+
+  if (format === 'json') {
+    let payload;
+    if (includeMetadata) {
+      payload = data;
+    } else if (data && typeof data === 'object' && Array.isArray(data.rows)) {
+      payload = data.rows.map((r) => {
+        if (!r || typeof r !== 'object' || Array.isArray(r)) return r;
+        const out = {};
+        for (const [k, v] of Object.entries(r)) { if (k !== 'metadata' && k !== 'meta') out[k] = v; }
+        return out;
+      });
+    } else {
+      payload = stripMetadataDeep(data);
+    }
+    content = JSON.stringify(jsonSafe(payload ?? null), null, 2);
+    mime = 'application/json';
+  } else {
+    const delim = format === 'tsv' ? '\t' : ',';
+    const stripRowMeta = (r) => {
+      if (includeMetadata || !r || typeof r !== 'object' || Array.isArray(r)) return r;
+      const out = {};
+      for (const [k, v] of Object.entries(r)) { if (k !== 'metadata' && k !== 'meta') out[k] = v; }
+      return out;
+    };
+    const isPlainObject = (v) => v && typeof v === 'object' && !Array.isArray(v);
+    const flattenSeriesList = (seriesList) => {
+      const outRows = [];
+      const dateFeatureKeys = [];
+      const seen = new Set();
+      const pointKeys = ['value', 'mean', 'lower', 'upper', 'fitted', 'actual', 'residual', 'forecast'];
+      for (const s of seriesList) {
+        const df = s?.date_features && typeof s.date_features === 'object' && !Array.isArray(s.date_features) ? s.date_features : null;
+        if (!df) continue;
+        for (const k of Object.keys(df)) { if (!seen.has(k)) { seen.add(k); dateFeatureKeys.push(k); } }
+      }
+      for (let si = 0; si < seriesList.length; si++) {
+        const s = seriesList[si] || {};
+        const ts = Array.isArray(s.timestamps_ms) ? s.timestamps_ms : (Array.isArray(s.timestamps) ? s.timestamps : []);
+        const df = s?.date_features && typeof s.date_features === 'object' && !Array.isArray(s.date_features) ? s.date_features : null;
+        let n = ts.length;
+        for (const k of pointKeys) if (Array.isArray(s[k])) n = Math.max(n, s[k].length);
+        for (const k of dateFeatureKeys) if (Array.isArray(df?.[k])) n = Math.max(n, df[k].length);
+        const sid = seriesKeyOf(s)
+          || (typeof s?.name === 'string' && s.name)
+          || (typeof s?.metadata?.series_key === 'string' && s.metadata.series_key)
+          || (typeof s?.metadata?.source_column === 'string' && s.metadata.source_column)
+          || (typeof s?.metadata?.id === 'string' && s.metadata.id)
+          || `series-${si}`;
+        for (let i = 0; i < n; i++) {
+          const row = { timestamp: ts[i] };
+          if (includeMetadata) row.series_id = sid;
+          for (const k of pointKeys) {
+            if (Array.isArray(s[k])) row[k] = s[k][i];
+          }
+          if (!('value' in row) && Array.isArray(s.values)) row.value = s.values[i];
+          for (const k of dateFeatureKeys) {
+            row[k] = Array.isArray(df?.[k]) ? df[k][i] : undefined;
+          }
+          outRows.push(row);
+        }
+      }
+      return outRows;
+    };
+    let rows = [];
+    if (isPlainObject(data) && Array.isArray(data.rows)) {
+      rows = data.rows.map(stripRowMeta);
+    } else if (isPlainObject(data) && Array.isArray(data.columns) && (data.kind === 'Table' || !data.series)) {
+      const cols = data.columns;
+      const len = cols.reduce((m,c)=>Math.max(m,(Array.isArray(c?.values)?c.values.length:0)),0);
+      for (let i=0;i<len;i++){ const row={}; for(const c of cols){ row[c.name]=c.values?.[i]; } rows.push(row); }
+    } else if (isPlainObject(data) && data.kind === 'Metrics' && Array.isArray(data.series)) {
+      // Predict-style Metrics: one row per series (top-level scalars are per-series in series[]).
+      rows = data.series.map((m) => {
+        if (!m || typeof m !== 'object' || Array.isArray(m)) return { value: m };
+        const r = {};
+        for (const [k, v] of Object.entries(m)) {
+          if (!includeMetadata && (k === 'metadata' || k === 'meta')) continue;
+          r[k] = (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date)) ? JSON.stringify(jsonSafe(v)) : (Array.isArray(v) ? JSON.stringify(jsonSafe(v)) : v);
+        }
+        return r;
+      });
+    } else if (isPlainObject(data) && Array.isArray(data.series)) {
+      rows = flattenSeriesList(data.series);
+    } else if (isPlainObject(data) && Array.isArray(data.mean)) {
+      const mean = data.mean;
+      const ts = Array.isArray(data.timestamps) ? data.timestamps : mean.map((_,i)=>i);
+      const n = Math.max(mean.length, ts.length,
+        Array.isArray(data.lower) ? data.lower.length : 0,
+        Array.isArray(data.upper) ? data.upper.length : 0,
+        Array.isArray(data.fitted) ? data.fitted.length : 0,
+        Array.isArray(data.actual) ? data.actual.length : 0);
+      for (let i = 0; i < n; i++) {
+        const row = { time: ts[i], mean: mean[i] };
+        if (Array.isArray(data.lower)) row.lower = data.lower[i];
+        if (Array.isArray(data.upper)) row.upper = data.upper[i];
+        if (Array.isArray(data.fitted)) row.fitted = data.fitted[i];
+        if (Array.isArray(data.actual)) row.actual = data.actual[i];
+        rows.push(row);
+      }
+    } else if (isPlainObject(data) && Array.isArray(data.values) && Array.isArray(data.actual) && Array.isArray(data.predicted)) {
+      const n = Math.max(data.values.length, data.actual.length, data.predicted.length);
+      for (let i = 0; i < n; i++) rows.push({ index: i, actual: data.actual[i], predicted: data.predicted[i], residual: data.values[i] });
+    } else if (isPlainObject(data) && (data.kind === 'Metrics' || (isPlainObject(data.values) && !Array.isArray(data.series) && !Array.isArray(data.rows) && !Array.isArray(data.mean) && !Array.isArray(data.columns)))) {
+      const values = isPlainObject(data.values) ? data.values : Object.fromEntries(Object.entries(data).filter(([k]) => k !== 'kind'));
+      for (const [name, value] of Object.entries(values)) rows.push({ name, value });
+      if (rows.length === 0 && isPlainObject(data.values)) for (const [name, value] of Object.entries(data.values)) rows.push({ name, value });
+    } else if (isPlainObject(data) && data.kind === 'Analysis') {
+      const per = Array.isArray(data.perSeries) ? data.perSeries : [];
+      for (const item of per) {
+        if (!isPlainObject(item)) continue;
+        const base = { seriesKey: item.seriesKey ?? null };
+        const stats = isPlainObject(item.stats) ? item.stats : null;
+        if (stats) {
+          for (const [k, v] of Object.entries(stats)) rows.push({ ...base, field: k, value: (v && typeof v === 'object') ? JSON.stringify(jsonSafe(v)) : v });
+        } else {
+          rows.push({ ...base, ...stripRowMeta(item) });
+        }
+      }
+      if (rows.length === 0) rows.push({ kind: 'Analysis', groupBySeries: data.groupBySeries ?? null, seriesCount: per.length });
+    } else if (isPlainObject(data) && data.kind === 'Chart' && Array.isArray(data.rows)) {
+      rows = data.rows.map(stripRowMeta);
+    } else if (Array.isArray(data)) {
+      rows = data.map(stripRowMeta);
+    } else if (isPlainObject(data) && Array.isArray(data.columns)) {
+      const cols = data.columns;
+      const len = cols.reduce((m,c)=>Math.max(m,(Array.isArray(c?.values)?c.values.length:0)),0);
+      for (let i=0;i<len;i++){ const row={}; for(const c of cols){ row[c.name]=c.values?.[i]; } rows.push(row); }
+    } else if (isPlainObject(data)) {
+      const entries = Object.entries(includeMetadata ? data : stripRowMeta(data));
+      const scalarOnly = entries.every(([,v]) => v === null || v === undefined || (typeof v !== 'object'));
+      if (scalarOnly) {
+        rows = [Object.fromEntries(entries)];
+      } else {
+        rows = entries.map(([key, value]) => ({ key, value: (value && typeof value === 'object') ? JSON.stringify(jsonSafe(value)) : value }));
+      }
+    } else {
+      rows = [{ value: data }];
+    }
+    const headers = rows.length ? Array.from(rows.reduce((set, r) => { if (r && typeof r === 'object' && !Array.isArray(r)) for (const k of Object.keys(r)) set.add(k); return set; }, new Set())) : [];
+    const escape = (v) => {
+      if (v && typeof v === 'object' && !(v instanceof Date)) {
+        const str = JSON.stringify(jsonSafe(v));
+        return (str.includes(delim) || str.includes('"') || str.includes('\n')) ? `"${str.replace(/"/g,'""')}"` : str;
+      }
+      const str = v === null || v === undefined ? '' : String(v);
+      return (str.includes(delim) || str.includes('"') || str.includes('\n')) ? `"${str.replace(/"/g,'""')}"` : str;
+    };
+    content = [headers.join(delim), ...rows.map((r)=>headers.map((h)=>escape((r || {})[h])).join(delim))].join('\n');
+    mime = format === 'tsv' ? 'text/tab-separated-values' : 'text/csv';
+  }
+
+  const download = { kind: 'Download', format, fileName, mime, content, includeMetadata };
+  // CLI writes the sink payload automatically; browser triggers explicit download via UI.
+  context.sink?.(download);
+  return { download };
+}
+
+function assertNode(context) {
+  const input = context.inputs.data ?? context.inputs.input ?? context.inputs.series ?? context.inputs.value;
+  const params = context.params || {};
+  let assertions = [];
+  if (params.assertions === undefined || params.assertions === null) {
+    assertions = [];
+  } else if (!Array.isArray(params.assertions)) {
+    throw nodeFailCode(context, ERROR_ASSERTION_FAILED, 'assertions must be an array', { assertions: params.assertions });
+  } else {
+    assertions = params.assertions;
+  }
+  for (const a of assertions) {
+    if (!a || typeof a !== 'object' || Array.isArray(a)) {
+      throw nodeFailCode(context, ERROR_ASSERTION_FAILED, 'each assertion must be an object', { assertion: a });
+    }
+  }
+  const logLevel = String(params.logLevel || 'info');
+
+  const getColumnValues = (col) => {
+    const vals = [];
+    if (input && Array.isArray(input.series)) {
+      for (const s of input.series) {
+        const sourceCol = s?.metadata?.source_column;
+        const sk = seriesKeyOf(s);
+        const valueMatched =
+          sourceCol === col ||
+          col === 'value' ||
+          col === 'values' ||
+          sk === col;
+        if (valueMatched) {
+          vals.push(...(s.values || []));
+        } else if (s?.date_features && Array.isArray(s.date_features[col])) {
+          vals.push(...s.date_features[col]);
+        }
+      }
+    } else if (input && Array.isArray(input.columns)) {
+      const c = input.columns.find((x) => x?.name === col);
+      if (c && Array.isArray(c.values)) vals.push(...c.values);
+    } else if (input && Array.isArray(input.rows)) {
+      for (const row of input.rows) {
+        if (row && Object.prototype.hasOwnProperty.call(row, col)) vals.push(row[col]);
+      }
+    } else if (input && typeof input === 'object' && input !== null && Object.prototype.hasOwnProperty.call(input, col)) {
+      const v = input[col];
+      if (Array.isArray(v)) vals.push(...v); else vals.push(v);
+    }
+    return vals;
+  };
+
+  const failures = [];
+  for (const a of assertions) {
+    if (!a || typeof a !== 'object') {
+      throw nodeFailCode(context, ERROR_ASSERTION_FAILED, 'each assertion must be an object', { assertion: a });
+    }
+    const col = String(a.column ?? '');
+    const op = String(a.operator ?? '');
+    const value = a.value;
+    const vals = getColumnValues(col);
+    if (vals.length === 0) {
+      failures.push(`Assertion failed: column "${col}" not found or empty for operator ${op}`);
+      continue;
+    }
+    const checkOne = (v) => {
+      switch (op) {
+        case 'notNull': return v !== null && v !== undefined && !(typeof v === 'number' && Number.isNaN(v));
+        case 'min': return typeof v === 'number' && Number.isFinite(v) && Number.isFinite(Number(value)) && v >= Number(value);
+        case 'max': return typeof v === 'number' && Number.isFinite(v) && Number.isFinite(Number(value)) && v <= Number(value);
+        case 'equals': return v === value || String(v) === String(value);
+        default:
+          throw nodeFailCode(context, ERROR_ASSERTION_FAILED, `Unsupported assertion operator: ${op}`, { operator: op });
+      }
+    };
+    for (let i = 0; i < vals.length; i++) {
+      if (!checkOne(vals[i])) {
+        failures.push(`Assertion failed: ${col}[${i}] ${op} ${value !== undefined ? String(value) : ''} (got ${String(vals[i])})`);
+        break;
+      }
+    }
+  }
+
+  const passed = failures.length === 0;
+  const status = { kind: 'AssertStatus', passed, ok: passed, failures, assertionCount: assertions.length, logLevel };
+  if (!passed) {
+    throw nodeFailCode(context, ERROR_ASSERTION_FAILED, failures[0] || 'Assertion failed', { failures });
+  }
+  return { status, data: input };
+}
+
 const EXECUTORS = {
   'input.timeseries': inputTimeseries,
   'input.dataset': inputDataset,
@@ -5155,7 +6258,7 @@ const EXECUTORS = {
   'convert.table_to_json': tableToJson,
   'output.table': (context) => sink(context, 'table'),
   'output.dataset': (context) => sink(context, 'dataset'),
-  'output.download': (context) => sink(context, 'json'),
+  'output.download': downloadNode,
   'meta.constant': constant,
   'meta.series_key': seriesKey,
 
@@ -5176,6 +6279,29 @@ const EXECUTORS = {
   'transform.group_by_key': groupByKeyNode,
   'transform.temporal_split': temporalSplitNode,
   'transform.merge': mergeNode,
+
+  // Analysis / output nodes (ticket 11f74345)
+  'analyze.stats': analyzeStatsNode,
+  'analyze': analyzeStatsNode,
+  'stats.analyze': analyzeStatsNode,
+  'analysis.stats': analyzeStatsNode,
+  'evaluate.backtest': evaluateBacktestNode,
+  'backtest': evaluateBacktestNode,
+  'evaluate': evaluateBacktestNode,
+  'transform.decompose': decomposeNode,
+  'decompose': decomposeNode,
+  'transform.anomaly': anomalyNode,
+  'anomaly': anomalyNode,
+  'anomaly.detect': anomalyNode,
+  'output.chart': chartNode,
+  'chart': chartNode,
+  'download': downloadNode,
+  'meta.assert': assertNode,
+  'assert': assertNode,
+  'validate': assertNode,
+  'log': assertNode,
+  'assert.validate': assertNode,
+  'assert.validate.log': assertNode,
 };
 
 for (const [name, executor] of Object.entries(EXECUTORS)) {

@@ -7,6 +7,8 @@ import { validateId, validatePortName } from './ids.js';
 import { isPortType } from './ports.js';
 import { ERROR_CODES, WorkflowError } from './errors.js';
 
+import { rawWasmManifests as _rawWasmManifests, executeRawWasmNode as _executeRawWasmNode, setRawWasmModule as _setRawWasmModule, getRawWasmModule as _getRawWasmModule } from './nodes/raw-wasm.js';
+
 export const NODE_CATEGORIES = Object.freeze([
   'Input',
   'Clean',
@@ -16,7 +18,7 @@ export const NODE_CATEGORIES = Object.freeze([
   'Forecast',
   'Evaluation',
   'Output',
-  'RawWasm',
+  'Advanced',
   'Meta',
   'Custom',
 ]);
@@ -280,16 +282,7 @@ export const BUILTIN_MANIFESTS = Object.freeze([
     unbounded,
     noCancellation('terminal sinks do not compute'),
   ),
-  curated(
-    'output.download',
-    'Output',
-    'Terminal output: a JSON document offered for download.',
-    [port('json', 'JSON', 'Document to download')],
-    [],
-    [param('filename', 'String', true, undefined, 'Suggested download filename')],
-    unbounded,
-    noCancellation('terminal sinks do not compute'),
-  ),
+
   curated(
     'meta.constant',
     'Meta',
@@ -575,6 +568,116 @@ export const BUILTIN_MANIFESTS = Object.freeze([
       ],
     },
   ),
+  curated(
+    'analyze.stats',
+    'Evaluation',
+    'Analyze a time series and emit summary statistics plus an analysis payload.',
+    [port('data', 'TimeSeriesSet', 'Input time series set')],
+    [port('summary', 'Table', 'Summary statistics table'), port('analysis', 'Analysis', 'Analysis payload')],
+    [
+      param('columns', 'JSON', false, 'all-numeric', 'Columns to analyze ("all-numeric" or array)'),
+      param('stats', 'JSON', false, ['mean','median','std','min','max','sum','count','missing','quantiles'], 'Statistics to compute'),
+      param('quantiles', 'JSON', false, [0.25, 0.5, 0.75], 'Quantiles to compute'),
+      param('perSeries', 'Boolean', false, true, 'Include per-series analysis'),
+      param('groupBySeries', 'Boolean', false, true, 'Group results by series'),
+    ],
+    crateLimits,
+    computeCancellation,
+  ),
+  curated(
+    'evaluate.backtest',
+    'Evaluation',
+    'Evaluate predictions against actuals (backtest).',
+    [port('actual', 'TimeSeriesSet', 'Actual values'), port('predicted', 'TimeSeriesSet', 'Predicted values', true)],
+    [port('metrics', 'Metrics', 'Evaluation metrics'), port('residuals', 'Residuals', 'Residuals')],
+    [
+      param('actualColumn', 'String', false, null, 'Actual column name'),
+      param('predictedColumn', 'String', false, null, 'Predicted column name'),
+      param('metrics', 'JSON', false, ['mae','rmse','mape','smape','bias','r2'], 'Metrics to compute'),
+      param('evaluation', 'Enum(holdout|in_sample)', false, 'in_sample', 'Evaluation mode'),
+    ],
+    crateLimits,
+    computeCancellation,
+  ),
+  curated(
+    'transform.decompose',
+    'Transform',
+    'Decompose a series into trend, seasonal and residual components.',
+    [port('data', 'TimeSeriesSet', 'Input time series set')],
+    [port('data', 'TimeSeriesSet', 'Series with decomposed components')],
+    [
+      param('targetColumn', 'String', false, null, 'Target column'),
+      param('method', 'Enum(additive|multiplicative)', false, 'additive', 'Decomposition method'),
+      param('period', 'Number', true, null, 'Seasonal period'),
+      param('model', 'Enum(classical|stl)', false, 'classical', 'Decomposition model'),
+    ],
+    crateLimits,
+    computeCancellation,
+  ),
+  curated(
+    'transform.anomaly',
+    'Transform',
+    'Detect anomalies in a series.',
+    [port('data', 'TimeSeriesSet', 'Input time series set')],
+    [port('data', 'TimeSeriesSet', 'Series with anomaly flags and scores')],
+    [
+      param('targetColumn', 'String', false, null, 'Target column'),
+      param('method', 'Enum(zscore|iqr|rolling)', false, 'zscore', 'Anomaly method'),
+      param('threshold', 'Number', false, 3, 'Anomaly threshold'),
+      param('window', 'JSON', false, null, 'Rolling window size'),
+    ],
+    crateLimits,
+    computeCancellation,
+  ),
+  curated(
+    'output.chart',
+    'Output',
+    'Render a chart specification from a payload.',
+    [port('data', 'JSON', 'Input data (TimeSeriesSet, Forecast, Residuals or Metrics)')],
+    [port('chart', 'Chart', 'Chart specification')],
+    [
+      param('chartType', 'Enum(line|bar|area|area-band|multi)', false, 'line', 'Chart type'),
+      param('xColumn', 'String', false, 'time', 'X column'),
+      param('yColumns', 'JSON', false, [], 'Y columns'),
+      param('lowerColumn', 'JSON', false, null, 'Lower bound column'),
+      param('upperColumn', 'JSON', false, null, 'Upper bound column'),
+      param('yScale', 'Enum(linear|log)', false, 'linear', 'Y scale'),
+      param('legend', 'Boolean', false, true, 'Show legend'),
+    ],
+    unbounded,
+    noCancellation('chart rendering is a bounded projection'),
+  ),
+  curated(
+    'download',
+    'Output',
+    'Offer a payload for download. Browser triggers explicit download only; CLI writes automatically.',
+    [
+      port('data', 'JSON', 'Payload to download (Table/TimeSeriesSet/Forecast/Residuals/Metrics/Analysis/JSON/Chart)', true),
+      port('json', 'JSON', 'Legacy JSON input (alias for data)', true),
+    ],
+    [port('download', 'JSON', 'Download payload (content + metadata)')],
+    [
+      param('format', 'Enum(csv|tsv|json)', false, 'json', 'Download format'),
+      param('fileName', 'String', false, 'download', 'File name'),
+      param('filename', 'String', false, undefined, 'Legacy filename alias'),
+      param('includeMetadata', 'Boolean', false, true, 'Include metadata'),
+    ],
+    unbounded,
+    noCancellation('download is a terminal sink'),
+  ),
+  curated(
+    'meta.assert',
+    'Meta',
+    'Assert conditions on a payload and emit status.',
+    [port('data', 'JSON', 'Payload to validate')],
+    [port('status', 'JSON', 'Validation status'), port('data', 'JSON', 'Passthrough data', true)],
+    [
+      param('assertions', 'JSON', false, [], 'Assertions to check'),
+      param('logLevel', 'Enum(info|warn|error)', false, 'info', 'Log level'),
+    ],
+    unbounded,
+    noCancellation('assertion check is a bounded scan'),
+  ),
 ]);
 
 function failManifest(name, message) {
@@ -659,6 +762,7 @@ export function validateManifest(manifest) {
         'source',
         'dynamicInputs',
         'dynamicOutputs',
+        'raw',
       ].includes(key)
     ) {
       throw failManifest(name, `unknown field ${key}`);
@@ -778,6 +882,50 @@ export function validateManifest(manifest) {
       throw failManifest(name, 'RawWasm source needs an export name');
     }
   }
+  if (manifest.source?.kind === 'RawWasm') {
+    if (manifest.category !== 'Advanced') {
+      throw failManifest(name, 'RawWasm node must be in Advanced category');
+    }
+    if (!manifest.raw || typeof manifest.raw !== 'object' || Array.isArray(manifest.raw)) {
+      throw failManifest(name, 'RawWasm node must include raw signature metadata');
+    }
+    if (!Array.isArray(manifest.raw.params)) {
+      throw failManifest(name, 'RawWasm raw.params must be an array');
+    }
+    const isArrayRustTypeLocal = (rustType) => {
+      const c = String(rustType ?? '').replace(/\s+/g, '');
+      return ['&[i64]', 'Vec<i64>', '&[f64]', 'Vec<f64>', '&[u32]', 'Vec<u32>', '&[bool]', 'Vec<bool>'].includes(c);
+    };
+    for (const rp of manifest.raw.params) {
+      if (!rp || typeof rp !== 'object' || Array.isArray(rp)) {
+        throw failManifest(name, 'RawWasm raw.params entries must be objects');
+      }
+      if (typeof rp.name !== 'string' || rp.name.trim() === '') {
+        throw failManifest(name, 'RawWasm raw param name must be a non-empty string');
+      }
+      if (typeof rp.rustType !== 'string' || rp.rustType.trim() === '') {
+        throw failManifest(name, `RawWasm raw param ${rp.name} rustType must be a non-empty string`);
+      }
+      if (typeof rp.optional !== 'boolean') {
+        throw failManifest(name, `RawWasm raw param ${rp.name} optional must be a boolean`);
+      }
+      if (isArrayRustTypeLocal(rp.rustType)) {
+        const selector = (manifest.params ?? []).find((p) => p && p.name === `${rp.name}Column`);
+        if (!selector) throw failManifest(name, `RawWasm array arg ${rp.name} missing ${rp.name}Column selector param`);
+        if (selector.type !== 'String') {
+          throw failManifest(name, `RawWasm array arg ${rp.name} selector param must be String`);
+        }
+        const input = (manifest.inputs ?? []).find((p) => p && p.name === rp.name);
+        if (!input) throw failManifest(name, `RawWasm array arg ${rp.name} missing input port`);
+      } else {
+        const param = (manifest.params ?? []).find((p) => p && p.name === rp.name);
+        if (!param) throw failManifest(name, `RawWasm scalar arg ${rp.name} missing node param`);
+      }
+    }
+    if (manifest.raw.returnType !== undefined && manifest.raw.returnType !== null && typeof manifest.raw.returnType !== 'string') {
+      throw failManifest(name, 'RawWasm raw.returnType must be a string, null, or undefined');
+    }
+  }
   return manifest;
 }
 
@@ -822,6 +970,50 @@ for (const manifest of BUILTIN_MANIFESTS) {
   if (!manifests.has(manifest.name)) manifests.set(manifest.name, new Map());
   manifests.get(manifest.name).set(version, manifest);
 }
+
+let _rawWasmModule = undefined;
+/** Configure the WASM module used by generated raw WASM export nodes. */
+export function setRawWasmModule(module) { _setRawWasmModule(module); _rawWasmModule = module; }
+/** Get the configured raw WASM module (if any). */
+export function getRawWasmModule() { return _getRawWasmModule(); }
+
+function registerRawWasmNodes() {
+  let raws = [];
+  try {
+    raws = _rawWasmManifests();
+  } catch (error) {
+    // Keep registry importable in realms where src/ffi.rs is unavailable.
+    if (error && error.code === 'RAW_WASM_FFI_UNAVAILABLE') return;
+    // Real generation failures must surface as RAW_NODE_GENERATION_FAILED.
+    throw error;
+  }
+  for (const manifest of raws) {
+    try {
+      validateManifest(manifest);
+    } catch (error) {
+      const message = error && error.message ? error.message : String(error);
+      throw new WorkflowError('RAW_NODE_GENERATION_FAILED', `failed to validate raw WASM node manifest ${manifest?.name ?? '?'}: ${message}`, {
+        name: manifest?.name,
+      });
+    }
+    const version = manifest.version ?? 1;
+    if (!manifests.has(manifest.name)) manifests.set(manifest.name, new Map());
+    const versions = manifests.get(manifest.name);
+    if (!versions.has(version)) {
+      versions.set(version, manifest);
+    }
+    const key = `${manifest.name}@${version}`;
+    if (!executors.has(key)) {
+      executors.set(key, (context) => {
+        const mod = _getRawWasmModule();
+        return _executeRawWasmNode(manifest, context.node, context.inputs, mod);
+      });
+    }
+  }
+}
+
+registerRawWasmNodes();
+
 
 // A manifest is a JSON document, but `default: undefined` is how a
 // required parameter with no default is spelled in JS (the built-in
@@ -903,7 +1095,8 @@ export function isCuratedExecutor(name, version) {
 
 /** Look up an executor. */
 export function getExecutor(name, version) {
-  return executors.get(`${name}@${version}`);
+  const canonical = NODE_ALIASES.get(name) || name;
+  return executors.get(`${canonical}@${version}`);
 }
 
 /** Whether a node type is implemented in the shared core. */
@@ -1006,13 +1199,50 @@ export function resolvePortSpec(manifest, direction, name) {
   return matchDynamicPort(dynamic, name);
 }
 
+const NODE_ALIASES = new Map([
+  ['analyze', 'analyze.stats'],
+  ['stats', 'analyze.stats'],
+  ['stats.analyze', 'analyze.stats'],
+  ['analysis', 'analyze.stats'],
+  ['analysis.stats', 'analyze.stats'],
+  ['analyze.stats', 'analyze.stats'],
+  ['backtest', 'evaluate.backtest'],
+  ['evaluate', 'evaluate.backtest'],
+  ['evaluate.backtest', 'evaluate.backtest'],
+  ['decompose', 'transform.decompose'],
+  ['transform.decompose', 'transform.decompose'],
+  ['anomaly.detect', 'transform.anomaly'],
+  ['anomaly', 'transform.anomaly'],
+  ['transform.anomaly', 'transform.anomaly'],
+  ['detect.anomalies', 'transform.anomaly'],
+  ['chart', 'output.chart'],
+  ['output.chart', 'output.chart'],
+  ['download', 'download'],
+  ['output.download', 'download'],
+  ['assert', 'meta.assert'],
+  ['validate', 'meta.assert'],
+  ['log', 'meta.assert'],
+  ['assert.validate', 'meta.assert'],
+  ['assert.validate.log', 'meta.assert'],
+  ['meta.assert', 'meta.assert'],
+]);
+
 /** One manifest by name; the highest version when `version` is omitted. */
 export function getNodeManifest(id, version) {
-  const versions = manifests.get(id);
+  let key = id;
+  if (!manifests.has(key) && NODE_ALIASES.has(key)) key = NODE_ALIASES.get(key);
+  const versions = manifests.get(key);
   if (!versions) return undefined;
-  if (version !== undefined) return versions.get(version);
+  const aliased = key !== id;
+  if (version !== undefined) {
+    const m = versions.get(version);
+    if (!m) return undefined;
+    return aliased ? { ...m, name: id } : m;
+  }
   const highest = Math.max(...versions.keys());
-  return versions.get(highest);
+  const m = versions.get(highest);
+  if (!m) return undefined;
+  return aliased ? { ...m, name: id } : m;
 }
 
 /** The registry facade (a manifest collection today). */

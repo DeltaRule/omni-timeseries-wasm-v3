@@ -30,12 +30,22 @@ pub(crate) struct RawPortSpec {
     pub(crate) optional: bool,
 }
 
+/// A raw parameter emitted by `build.rs`.
+pub(crate) struct RawParamSpec {
+    pub(crate) name: &'static str,
+    pub(crate) param_type: &'static str,
+    pub(crate) required: bool,
+    pub(crate) default: &'static str, // "__none__", "__null__", "time", "value"
+    pub(crate) description: &'static str,
+}
+
 /// A raw WASM export node emitted by `build.rs`.
 pub(crate) struct RawNodeSpec {
     pub(crate) name: &'static str,
     pub(crate) description: &'static str,
     pub(crate) inputs: &'static [RawPortSpec],
     pub(crate) outputs: &'static [RawPortSpec],
+    pub(crate) params: &'static [RawParamSpec],
 }
 
 include!(concat!(env!("OUT_DIR"), "/raw_nodes.rs"));
@@ -61,6 +71,8 @@ pub(crate) enum NodeCategory {
     Output,
     /// Auto-generated raw WASM exports.
     RawWasm,
+    /// Advanced / raw export nodes.
+    Advanced,
     /// Non-compute/meta nodes.
     Meta,
 }
@@ -78,6 +90,7 @@ impl NodeCategory {
             Self::Evaluation => "Evaluation",
             Self::Output => "Output",
             Self::RawWasm => "RawWasm",
+            Self::Advanced => "Advanced",
             Self::Meta => "Meta",
         }
     }
@@ -94,6 +107,7 @@ impl NodeCategory {
             Self::Evaluation,
             Self::Output,
             Self::RawWasm,
+            Self::Advanced,
             Self::Meta,
         ]
         .into_iter()
@@ -853,24 +867,53 @@ fn raw_manifest(spec: &RawNodeSpec) -> Result<NodeManifest, WorkflowError> {
     } else {
         spec.description.to_owned()
     };
+    let mut params: Vec<ParamSpec> = Vec::new();
+    for p in spec.params {
+        let ty = match p.param_type {
+            "Number" => ParamType::Number,
+            "Integer" => ParamType::Integer,
+            "String" => ParamType::String,
+            "Boolean" => ParamType::Boolean,
+            "JSON" => ParamType::Json,
+            other => {
+                return Err(fail(format!(
+                    "unknown raw param type {other:?} for {:?}",
+                    p.name
+                )))
+            }
+        };
+        let default = match p.default {
+            "__none__" => None,
+            "__null__" => Some(JsonValue::Null),
+            "time" => Some(JsonValue::from("time")),
+            "value" => Some(JsonValue::from("value")),
+            s => {
+                // best-effort: treat as string literal default
+                Some(JsonValue::from(s))
+            }
+        };
+        params.push(ParamSpec {
+            name: p.name.to_owned(),
+            ty,
+            required: p.required,
+            default,
+            description: p.description.to_owned(),
+        });
+    }
     Ok(NodeManifest {
         name: spec.name.to_owned(),
-        category: NodeCategory::RawWasm,
+        category: NodeCategory::Advanced, // ticket: raw nodes in Advanced category
         description,
         inputs: convert(spec.inputs, "input")?,
         outputs: convert(spec.outputs, "output")?,
-        params: Vec::new(),
+        params,
         work_budget: WorkBudget::CrateLimits {
-            notes: "bounded by input size and the crate's documented MAX_* work budgets; \
-                    see docs/api-reference.md"
-                .to_owned(),
+            notes: "bounded by the crate's documented MAX_* work budgets".to_owned(),
         },
         cancellation: CancellationSupport::Unsupported {
-            reason: "WASM exports are synchronous: a call runs to completion, so bound the \
-                     input instead of relying on mid-flight cancellation"
-                .to_owned(),
+            reason: "raw WASM calls run as a single synchronous FFI invocation; use the worker/runtime work-budget guard instead of mid-flight cancellation".to_owned(),
         },
-        docs_link: "docs/api-reference.md".to_owned(),
+        docs_link: "src/ffi.rs".to_owned(),
         source: NodeSource::RawWasm {
             export: spec.name.to_owned(),
         },
@@ -1001,7 +1044,8 @@ fn crate_limits() -> WorkBudget {
 fn curated_nodes() -> Vec<NodeManifest> {
     use NodeCategory::{Forecast, Input, Model, Output, Transform};
     use PortType::{
-        Dataset, Forecast as ForecastType, Json, Metrics, String, Table, TimeSeriesSet,
+        Analysis, Chart, Dataset, Forecast as ForecastType, Json, Metrics, Residuals, String,
+        Table, TimeSeriesSet,
     };
     vec![
         curated(
@@ -1148,9 +1192,9 @@ fn curated_nodes() -> Vec<NodeManifest> {
             vec![port("data", TimeSeriesSet, "Input time series set")],
             vec![
                 port("forecast", ForecastType, "Forecasts and intervals"),
-                port("residuals", Json, "Residuals"),
+                port("residuals", Residuals, "Residuals"),
                 port("metrics", Metrics, "Metrics"),
-                optional_port("analysis", Json, "Analysis"),
+                optional_port("analysis", Analysis, "Analysis"),
             ],
             vec![
                 param("targetColumn", ParamType::Json, true, None, "Target column"),
@@ -1178,9 +1222,9 @@ fn curated_nodes() -> Vec<NodeManifest> {
             vec![port("data", TimeSeriesSet, "Input time series set")],
             vec![
                 port("forecast", ForecastType, "Forecasts and intervals"),
-                port("residuals", Json, "Residuals"),
+                port("residuals", Residuals, "Residuals"),
                 port("metrics", Metrics, "Metrics"),
-                optional_port("analysis", Json, "Analysis"),
+                optional_port("analysis", Analysis, "Analysis"),
             ],
             vec![
                 param("targetColumn", ParamType::Json, true, None, "Target column"),
@@ -1286,20 +1330,20 @@ fn curated_nodes() -> Vec<NodeManifest> {
         curated(
             "output.download",
             Output,
-            "Terminal output: a JSON document offered for download.",
-            vec![port("json", Json, "Document to download")],
-            Vec::new(),
-            vec![param(
-                "filename",
-                ParamType::String,
-                true,
-                None,
-                "Suggested download filename",
-            )],
+            "Offer a payload for download. Browser triggers explicit download only; CLI writes automatically.",
+            vec![
+                optional_port("data", Json, "Payload to download (Table/TimeSeriesSet/Forecast/Residuals/Metrics/Analysis/JSON/Chart)"),
+                optional_port("json", Json, "Legacy JSON input (alias for data)"),
+            ],
+            vec![port("download", Json, "Download payload (content + metadata)")],
+            vec![
+                param("format", ParamType::Enum(vec!["csv".into(),"tsv".into(),"json".into()]), false, Some(JsonValue::from("json")), "Download format"),
+                param("fileName", ParamType::String, false, Some(JsonValue::from("download")), "File name"),
+                param("filename", ParamType::String, false, None, "Legacy filename alias"),
+                param("includeMetadata", ParamType::Boolean, false, Some(JsonValue::Bool(true)), "Include metadata"),
+            ],
             WorkBudget::Unbounded,
-            CancellationSupport::Unsupported {
-                reason: "terminal sinks do not compute".to_owned(),
-            },
+            CancellationSupport::Unsupported { reason: "download is a terminal sink".to_owned() },
         ),
         curated(
             "meta.constant",
@@ -2013,6 +2057,128 @@ fn curated_nodes() -> Vec<NodeManifest> {
             vec![dyn_port("in_", TimeSeriesSet, true, "Additional merge inputs (in_0, in_1, ..., in_N)")],
             vec![],
         ),
+        curated(
+            "analyze.stats",
+            NodeCategory::Evaluation,
+            "Analyze a time series and emit summary statistics plus an analysis payload.",
+            vec![port("data", TimeSeriesSet, "Input time series set")],
+            vec![
+                port("summary", Table, "Summary statistics table"),
+                port("analysis", Analysis, "Analysis payload"),
+            ],
+            vec![
+                param("columns", ParamType::Json, false, Some(JsonValue::from("all-numeric")), "Columns to analyze"),
+                param("stats", ParamType::Json, false, Some(JsonValue::Array(vec![JsonValue::from("mean"),JsonValue::from("median"),JsonValue::from("std"),JsonValue::from("min"),JsonValue::from("max"),JsonValue::from("sum"),JsonValue::from("count"),JsonValue::from("missing"),JsonValue::from("quantiles")])), "Statistics to compute"),
+                param("quantiles", ParamType::Json, false, Some(JsonValue::Array(vec![JsonValue::from(0.25_f64),JsonValue::from(0.5_f64),JsonValue::from(0.75_f64)])), "Quantiles to compute"),
+                param("perSeries", ParamType::Boolean, false, Some(JsonValue::Bool(true)), "Include per-series analysis"),
+                param("groupBySeries", ParamType::Boolean, false, Some(JsonValue::Bool(true)), "Group results by series"),
+            ],
+            WorkBudget::CrateLimits { notes: "bounded by crate limits".to_owned() },
+            compute_cancellation(),
+        ),
+        curated(
+            "evaluate.backtest",
+            NodeCategory::Evaluation,
+            "Evaluate predictions against actuals (backtest).",
+            vec![
+                port("actual", TimeSeriesSet, "Actual values"),
+                optional_port("predicted", TimeSeriesSet, "Predicted values"),
+            ],
+            vec![
+                port("metrics", Metrics, "Evaluation metrics"),
+                port("residuals", Residuals, "Residuals"),
+            ],
+            vec![
+                param("actualColumn", ParamType::String, false, None, "Actual column name"),
+                param("predictedColumn", ParamType::String, false, None, "Predicted column name"),
+                param("metrics", ParamType::Json, false, Some(JsonValue::Array(vec![JsonValue::from("mae"),JsonValue::from("rmse"),JsonValue::from("mape"),JsonValue::from("smape"),JsonValue::from("bias"),JsonValue::from("r2")])), "Metrics to compute"),
+                param("evaluation", ParamType::Enum(vec!["holdout".into(),"in_sample".into()]), false, Some(JsonValue::from("in_sample")), "Evaluation mode"),
+            ],
+            WorkBudget::CrateLimits { notes: "bounded by crate limits".to_owned() },
+            compute_cancellation(),
+        ),
+        curated(
+            "transform.decompose",
+            Transform,
+            "Decompose a series into trend, seasonal and residual components.",
+            vec![port("data", TimeSeriesSet, "Input time series set")],
+            vec![port("data", TimeSeriesSet, "Series with decomposed components")],
+            vec![
+                param("targetColumn", ParamType::String, false, None, "Target column"),
+                param("method", ParamType::Enum(vec!["additive".into(),"multiplicative".into()]), false, Some(JsonValue::from("additive")), "Decomposition method"),
+                param("period", ParamType::Number, true, None, "Seasonal period"),
+                param("model", ParamType::Enum(vec!["classical".into(),"stl".into()]), false, Some(JsonValue::from("classical")), "Decomposition model"),
+            ],
+            WorkBudget::CrateLimits { notes: "bounded by crate limits".to_owned() },
+            compute_cancellation(),
+        ),
+        curated(
+            "transform.anomaly",
+            Transform,
+            "Detect anomalies in a series.",
+            vec![port("data", TimeSeriesSet, "Input time series set")],
+            vec![port("data", TimeSeriesSet, "Series with anomaly flags and scores")],
+            vec![
+                param("targetColumn", ParamType::String, false, None, "Target column"),
+                param("method", ParamType::Enum(vec!["zscore".into(),"iqr".into(),"rolling".into()]), false, Some(JsonValue::from("zscore")), "Anomaly method"),
+                param("threshold", ParamType::Number, false, Some(JsonValue::from(3_f64)), "Anomaly threshold"),
+                param("window", ParamType::Json, false, Some(JsonValue::Null), "Rolling window size"),
+            ],
+            WorkBudget::CrateLimits { notes: "bounded by crate limits".to_owned() },
+            compute_cancellation(),
+        ),
+        curated(
+            "output.chart",
+            Output,
+            "Render a chart specification from a payload.",
+            vec![port("data", Json, "Input data (TimeSeriesSet, Forecast, Residuals or Metrics)")],
+            vec![port("chart", Chart, "Chart specification")],
+            vec![
+                param("chartType", ParamType::Enum(vec!["line".into(),"bar".into(),"area".into(),"area-band".into(),"multi".into()]), false, Some(JsonValue::from("line")), "Chart type"),
+                param("xColumn", ParamType::String, false, Some(JsonValue::from("time")), "X column"),
+                param("yColumns", ParamType::Json, false, Some(JsonValue::Array(vec![])), "Y columns"),
+                param("lowerColumn", ParamType::Json, false, Some(JsonValue::Null), "Lower bound column"),
+                param("upperColumn", ParamType::Json, false, Some(JsonValue::Null), "Upper bound column"),
+                param("yScale", ParamType::Enum(vec!["linear".into(),"log".into()]), false, Some(JsonValue::from("linear")), "Y scale"),
+                param("legend", ParamType::Boolean, false, Some(JsonValue::Bool(true)), "Show legend"),
+            ],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported { reason: "chart rendering is a bounded projection".to_owned() },
+        ),
+        curated(
+            "download",
+            Output,
+            "Offer a payload for download. Browser triggers explicit download only; CLI writes automatically.",
+            vec![
+                optional_port("data", Json, "Payload to download (Table/TimeSeriesSet/Forecast/Residuals/Metrics/Analysis/JSON/Chart)"),
+                optional_port("json", Json, "Legacy JSON input (alias for data)"),
+            ],
+            vec![port("download", Json, "Download payload (content + metadata)")],
+            vec![
+                param("format", ParamType::Enum(vec!["csv".into(),"tsv".into(),"json".into()]), false, Some(JsonValue::from("json")), "Download format"),
+                param("fileName", ParamType::String, false, Some(JsonValue::from("download")), "File name"),
+                param("filename", ParamType::String, false, None, "Legacy filename alias"),
+                param("includeMetadata", ParamType::Boolean, false, Some(JsonValue::Bool(true)), "Include metadata"),
+            ],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported { reason: "download is a terminal sink".to_owned() },
+        ),
+        curated(
+            "meta.assert",
+            NodeCategory::Meta,
+            "Assert conditions on a payload and emit status.",
+            vec![port("data", Json, "Payload to validate")],
+            vec![
+                port("status", Json, "Validation status"),
+                optional_port("data", Json, "Passthrough data"),
+            ],
+            vec![
+                param("assertions", ParamType::Json, false, Some(JsonValue::Array(vec![])), "Assertions to check"),
+                param("logLevel", ParamType::Enum(vec!["info".into(),"warn".into(),"error".into()]), false, Some(JsonValue::from("info")), "Log level"),
+            ],
+            WorkBudget::Unbounded,
+            CancellationSupport::Unsupported { reason: "assertion check is a bounded scan".to_owned() },
+        ),
     ]
 }
 
@@ -2047,10 +2213,10 @@ mod tests {
             assert!(!manifest.docs_link.is_empty());
         }
         assert!(registry.curated().count() >= 15);
-        assert!(registry.raw_wasm().count() >= 90);
+        assert_eq!(registry.raw_wasm().count(), 91);
         assert!(registry
             .raw_wasm()
-            .all(|manifest| manifest.category == NodeCategory::RawWasm));
+            .all(|manifest| manifest.category == NodeCategory::Advanced));
     }
 
     #[test]
@@ -2072,24 +2238,25 @@ mod tests {
                 !manifest.description.trim().is_empty(),
                 "generated node {export} lost its doc description"
             );
-            assert_eq!(manifest.docs_link, "docs/api-reference.md");
+            assert!(
+                manifest.description.contains("Signature:"),
+                "generated node {export} missing signature"
+            );
+            assert_eq!(manifest.docs_link, "src/ffi.rs");
         }
         // A multi-line `#[allow(...)]` between the doc block and the
         // export must not hide the description.
-        assert_eq!(
-            registry
-                .get("placeholder_mean")
-                .expect("raw export")
-                .description,
-            "Placeholder mean of an owned flat `Vec<f64>` (`Float64Array` / `number[]` in JS), \
-             demonstrating the owned-input shape at the boundary."
-        );
+        let pm = registry.get("placeholder_mean").expect("raw export");
+        assert!(pm.description.contains(
+            "Placeholder mean of an owned flat `Vec<f64>` (`Float64Array` / `number[]` in JS), demonstrating the owned-input shape at the boundary."
+        ));
     }
 
     #[test]
     fn raw_ports_are_derived_from_the_signature() {
         let registry = registry();
         let summary = registry.get("placeholder_summary").expect("raw export");
+        // Array args become input ports; scalar args become params.
         let inputs: Vec<(&str, PortType)> = summary
             .inputs
             .iter()
@@ -2100,9 +2267,16 @@ mod tests {
             vec![
                 ("timestamps_ms", PortType::TimeSeriesSet),
                 ("values", PortType::TimeSeriesSet),
-                ("options", PortType::String),
             ]
         );
+        // Scalar string arg is exposed as a param, not an input port.
+        assert!(summary.params.iter().any(|p| p.name == "options"));
+        // Column selector params exist for array inputs.
+        assert!(summary
+            .params
+            .iter()
+            .any(|p| p.name == "timestamps_msColumn"));
+        assert!(summary.params.iter().any(|p| p.name == "valuesColumn"));
         assert_eq!(summary.outputs.len(), 1);
         assert_eq!(summary.outputs[0].ty, PortType::String);
 
@@ -2113,17 +2287,19 @@ mod tests {
         let selection = registry
             .get("feature_selection_series")
             .expect("raw export");
-        let optional: Vec<&str> = selection
-            .inputs
+        // Scalar optional args are exposed as params (not ports) in the raw-node contract.
+        let optional_params: Vec<&str> = selection
+            .params
             .iter()
-            .filter(|port| port.optional)
-            .map(|port| port.name.as_str())
+            .filter(|p| !p.required)
+            .map(|p| p.name.as_str())
             .collect();
-        assert_eq!(
-            optional,
-            vec!["k", "threshold", "threshold_mode", "mutual_info_mode"]
-        );
-        assert!(selection.params.is_empty(), "raw params come from ports");
+        for name in ["k", "threshold", "threshold_mode", "mutual_info_mode"] {
+            assert!(
+                optional_params.contains(&name),
+                "missing optional param {name}"
+            );
+        }
         assert!(matches!(
             selection.work_budget,
             WorkBudget::CrateLimits { .. }

@@ -75,3 +75,16 @@ export {
   isTabularPayload,
 } from './adapters.js';
 export { WorkflowError, ERROR_CODES, workflowError, asWorkflowError } from './errors.js';
+
+export {
+  parseFfiNodes,
+  rawWasmManifests,
+  rawManifestFromFfi,
+  returnPortType,
+  mapPortType,
+  executeRawWasmNode,
+  buildRawWasmRegistry,
+  rawArgument,
+  rawOutput,
+  RAW_FFI_PATH,
+} from './nodes/raw-wasm.js';
