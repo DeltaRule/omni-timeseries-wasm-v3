@@ -1361,15 +1361,6 @@ export interface UrlShareOptions {
   baseUrl?: string;
 }
 
-function normalizeShareInputs(options: UrlShareOptions): unknown[] | null {
-  const includeInput = options.includeInput ?? options.input ?? false;
-  if (!includeInput) return null;
-  const raw = options.inputs ?? options.inputData ?? options.rawInput;
-  if (raw === undefined || raw === null) return [];
-  const arr = Array.isArray(raw) ? raw : [raw];
-  return arr.map(normalizeEmbeddedInputValue);
-}
-
 export function encodeWorkflowToFragment(workflow: unknown, options: UrlShareOptions = {}): string {
   const json = stableStringify(workflow);
   const encoded = compressWorkflowJson(json);
@@ -1377,16 +1368,11 @@ export function encodeWorkflowToFragment(workflow: unknown, options: UrlShareOpt
     throw coded(STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE, "compressed workflow exceeds 64000 chars");
   }
   let result = `#workflow=${encoded}`;
-  const inputs = normalizeShareInputs(options);
-  if (inputs !== null) {
-    // Explicit opt-in only. Embed the actual input data so shared links can restore it.
-    if (inputs.length > 0) {
-      const inputEncoded = compressWorkflowJson(stableStringify(inputs));
-      result += `&input=${inputEncoded}`;
-    } else {
-      // No input payload provided, but the caller explicitly requested input inclusion.
-      result += "&input=1";
-    }
+  // Contract: optional `&input=1` only when explicitly requested (default omit).
+  // Input bytes are NOT embedded in the URL fragment.
+  const includeInput = options.includeInput ?? options.input ?? false;
+  if (includeInput) {
+    result += "&input=1";
   }
   if (result.length > WORKFLOW_URL_FRAGMENT_MAX_CHARS) {
     throw coded(STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE, "compressed workflow exceeds 64000 chars");

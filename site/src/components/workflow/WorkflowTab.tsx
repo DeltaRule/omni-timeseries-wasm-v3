@@ -185,6 +185,7 @@ export function WorkflowTab({
   const [shareUrl, setShareUrl] = useState<string>("");
   const [shareError, setShareError] = useState<string | null>(null);
   const [templateId, setTemplateId] = useState<string>(listTemplates()[0]?.id ?? "");
+  const [exportEmbedInput, setExportEmbedInput] = useState(false);
   const [hydrationVersion, setHydrationVersion] = useState(0);
   const hydratedRef = useRef(false);
   const readOnlyRef = useRef(false);
@@ -342,8 +343,9 @@ export function WorkflowTab({
         const parsed = parseWorkflowFromUrl(window.location.href);
         if (parsed.error) {
           if (!cancelled) {
+            // Actionable error only; do not expose the raw fragment as recovery JSON.
             setRecoveryError(parsed.error.message);
-            setRecoveryRaw(window.location.hash);
+            setRecoveryRaw(null);
           }
           // ignore fragment and continue loading stored workflow
         } else if (parsed.workflow && typeof parsed.workflow === "object") {
@@ -466,16 +468,10 @@ export function WorkflowTab({
             }
           }
           // Always recompute fresh results after reload/restore (session outputs are never persisted).
+          // Recompute is triggered by the effect once restored inputs/state are committed.
+          restoredInputsAppliedRef.current = true;
           pendingRecomputeRef.current = true;
           setHydrationVersion((v) => v + 1);
-          // Also schedule an explicit recompute to avoid effect-order races after hydration.
-          setTimeout(() => {
-            if (cancelled) return;
-            if (!pendingRecomputeRef.current) return;
-            pendingRecomputeRef.current = false;
-            editor.invalidateAll();
-            editor.runOnce();
-          }, 0);
         }
       }
     })();
@@ -555,15 +551,10 @@ export function WorkflowTab({
                 }
                 setRestoredRawInputs(map);
               }
-              // Trigger fresh recompute after peer update.
+              // Trigger fresh recompute after peer update once restored inputs/state are committed.
+              restoredInputsAppliedRef.current = true;
               pendingRecomputeRef.current = true;
               setHydrationVersion((v) => v + 1);
-              setTimeout(() => {
-                if (!pendingRecomputeRef.current) return;
-                pendingRecomputeRef.current = false;
-                editor.invalidateAll();
-                editor.runOnce();
-              }, 0);
             } catch {
               // ignore
             }
@@ -637,6 +628,39 @@ export function WorkflowTab({
 
   const onImportFile = async (file: File | null) => {
     if (!file || readOnly) return;
+    const prevGraph = editor.graph;
+    const prevInputs = restoredRawInputs;
+    let prevStoredInputs: unknown[] = [];
+    const canPersist = typeof indexedDB !== "undefined";
+    if (canPersist) {
+      try {
+        prevStoredInputs = await storageRef.current.listInputs();
+      } catch {
+        prevStoredInputs = [];
+      }
+    }
+    const rollbackStorage = async () => {
+      if (!canPersist) return;
+      try {
+        await storageRef.current.clearInputs();
+        for (const item of prevStoredInputs) {
+          const rec = item as Record<string, unknown>;
+          const bytes = rec.bytes ?? rec.data ?? rec.buffer;
+          if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === "[object ArrayBuffer]") {
+            await storageRef.current.saveInput({
+              inputId: typeof rec.inputId === "string" ? rec.inputId : "input-restored",
+              fileName: typeof rec.fileName === "string" ? rec.fileName : "input",
+              format: typeof rec.format === "string" ? rec.format : "application/octet-stream",
+              bytes: bytes as ArrayBuffer | ArrayBufferView,
+            });
+          }
+        }
+        await storageRef.current.saveWorkflow(prevGraph);
+      } catch {
+        // best-effort rollback
+      }
+    };
+
     try {
       const text = await file.text();
       let bundle: { workflow: unknown; inputs: unknown[] } | null = null;
@@ -645,24 +669,26 @@ export function WorkflowTab({
       } catch {
         // fall back to plain workflow import below
       }
-      if (bundle) {
-        editor.invalidateAll();
-        editor.replaceGraph(bundle.workflow as WorkflowGraph);
-        const map: Record<string, unknown> = {};
-        for (let i = 0; i < bundle.inputs.length; i++) {
-          const item = bundle.inputs[i] as any;
-          if (!item || typeof item !== "object") continue;
-          const id = typeof item.inputId === "string" ? item.inputId : `input-${i + 1}`;
-          map[id] = item;
-        }
-        if (Object.keys(map).length > 0) {
-          setRestoredRawInputs(map);
-          // Persist imported inputs so reload can restore them.
-          try { await storageRef.current.clearInputs(); } catch { /* ignore */ }
-          for (const [inputId, value] of Object.entries(map)) {
+
+      const workflow = bundle ? bundle.workflow : importWorkflow(text);
+      const importedInputs = bundle ? bundle.inputs : [];
+      const nextMap: Record<string, unknown> = {};
+      for (let i = 0; i < importedInputs.length; i++) {
+        const item = importedInputs[i] as any;
+        if (!item || typeof item !== "object") continue;
+        const id = typeof item.inputId === "string" ? item.inputId : `input-${i + 1}`;
+        nextMap[id] = item;
+      }
+
+      // Persist before committing in-memory state so a mid-import failure cannot
+      // leave mixed storage/UI state. Workflow-only imports clear stale inputs.
+      if (canPersist) {
+        try {
+          await storageRef.current.clearInputs();
+          for (const [inputId, value] of Object.entries(nextMap)) {
             const rec = value as Record<string, unknown>;
             const bytes = rec.bytes ?? rec.data ?? rec.buffer;
-            if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === '[object ArrayBuffer]') {
+            if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === "[object ArrayBuffer]") {
               await storageRef.current.saveInput({
                 inputId,
                 fileName: typeof rec.fileName === "string" ? rec.fileName : inputId,
@@ -671,25 +697,29 @@ export function WorkflowTab({
               });
             }
           }
-          // Ensure executor sees restored inputs before recompute.
-          restoredInputsAppliedRef.current = true;
-          pendingRecomputeRef.current = true;
-        } else {
-          // No embedded inputs; still recompute fresh from workflow.
-          restoredInputsAppliedRef.current = true;
-          pendingRecomputeRef.current = true;
-          setHydrationVersion((v) => v + 1);
+          await storageRef.current.saveWorkflow(workflow);
+        } catch (persistError) {
+          await rollbackStorage();
+          throw persistError;
         }
-        setRecoveryError(null);
-        return;
       }
-      const workflow = importWorkflow(text);
+
+      // Commit in-memory state only after persistence succeeded.
+      autosaveRef.current.cancel();
+      skipNextAutosaveRef.current = true;
       editor.invalidateAll();
       editor.replaceGraph(workflow as WorkflowGraph);
+      setRestoredRawInputs(nextMap);
+      restoredInputsAppliedRef.current = true;
       pendingRecomputeRef.current = true;
       setHydrationVersion((v) => v + 1);
       setRecoveryError(null);
     } catch (error) {
+      // Ensure no partial autosave commits a mixed import.
+      autosaveRef.current.cancel();
+      skipNextAutosaveRef.current = false;
+      // Keep previous in-memory state; do not apply partial import.
+      setRestoredRawInputs(prevInputs);
       const err = error as { message?: string; code?: string };
       const code = err?.code ?? STORAGE_ERROR.STORAGE_CORRUPT;
       setRecoveryError(`[${code}] ${err?.message ?? "Import failed"}`);
@@ -838,11 +868,18 @@ export function WorkflowTab({
         <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-50" onClick={onApplyTemplate} disabled={readOnly}>
           Replace with template
         </button>
-        <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-50" onClick={() => onExport(false)} disabled={readOnly}>
+        <label className="flex items-center gap-1 self-end rounded border border-slate-200 bg-white px-2 py-1 text-[10px] text-slate-700">
+          <input
+            aria-label="Include input in export"
+            type="checkbox"
+            checked={exportEmbedInput}
+            onChange={(e) => setExportEmbedInput(e.target.checked)}
+            disabled={readOnly}
+          />
+          <span>Include input</span>
+        </label>
+        <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-50" onClick={() => void onExport(exportEmbedInput)} disabled={readOnly}>
           Export workflow
-        </button>
-        <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-50" onClick={() => onExport(true)} disabled={readOnly}>
-          Export with input
         </button>
         <label className="flex flex-col gap-0.5">
           <span className="text-[10px] font-medium text-slate-600">Import workflow</span>

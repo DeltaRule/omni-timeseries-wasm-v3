@@ -531,3 +531,110 @@ test("share link generates fragment and malformed fragment shows recovery", asyn
   // App still usable.
   await expect(page.getByRole("toolbar", { name: "Workflow toolbar" })).toBeVisible();
 });
+
+test("templates replace the active workflow after confirmation", async ({ page }) => {
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  await expect(page.getByText("Time series input")).toBeVisible();
+
+  // Dismissed confirmation must not replace the graph.
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.getByRole("button", { name: "Replace with template" }).click();
+  await expect(page.getByText("Time series input")).toBeVisible();
+
+  // Accepted confirmation replaces with the selected starter template.
+  await page.getByLabel("Starter template").selectOption("analyze-mean");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Replace with template" }).click();
+  await expect(page.getByTestId("workflow-canvas").locator(".react-flow__node")).toHaveCount(3);
+  await expect(page.getByText("analyze.stats").first()).toBeVisible();
+});
+
+test("export/import roundtrips workflow JSON (no embedded input by default)", async ({ page }) => {
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  await expect(page.getByText("Time series input")).toBeVisible();
+
+  // Export (checkbox default off = no embedded input).
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "Export workflow" }).click(),
+  ]);
+  const suggested = download.suggestedFilename();
+  expect(suggested).toMatch(/\.json$/);
+  const downloadPath = await download.path();
+  expect(downloadPath).toBeTruthy();
+  const fs = await import("node:fs/promises");
+  const exportedText = await fs.readFile(downloadPath!, "utf-8");
+  const exported = JSON.parse(exportedText);
+  expect(exported.schemaVersion).toBe(1);
+  expect(exported.workflow?.nodes?.length ?? exported.nodes?.length).toBeGreaterThan(0);
+  const embedded = exported.input ?? exported.inputs ?? null;
+  expect(embedded === null || embedded === undefined || (Array.isArray(embedded) && embedded.length === 0)).toBe(true);
+
+  // Replace graph, then import the exported file.
+  await page.getByLabel("Starter template").selectOption("analyze-mean");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Replace with template" }).click();
+  await expect(page.getByText("analyze.stats").first()).toBeVisible();
+
+  await page.getByLabel("Import workflow JSON").setInputFiles({
+    name: "workflow.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(exportedText, "utf-8"),
+  });
+  await expect(page.getByText("Time series input")).toBeVisible();
+  await expect(page.getByTestId("workflow-canvas").locator(".react-flow__node")).toHaveCount(3);
+});
+
+test("share link generation uses workflow fragment and optional input=1 flag", async ({ page }) => {
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  await expect(page.getByText("Time series input")).toBeVisible();
+
+  await page.getByRole("button", { name: "Share link", exact: true }).click();
+  const shareInput = page.getByLabel("Share URL");
+  await expect(shareInput).toBeVisible();
+  const url = await shareInput.inputValue();
+  expect(url).toContain("#workflow=");
+  expect(url).not.toContain("input=1");
+
+  await page.getByRole("button", { name: "Share link with input" }).click();
+  await expect(shareInput).toBeVisible();
+  const urlWithInput = await shareInput.inputValue();
+  expect(urlWithInput).toContain("#workflow=");
+  // Contract: explicit include-input uses only the input=1 flag.
+  expect(urlWithInput).toContain("input=1");
+});
+
+test("reload restores persisted workflow and recomputes fresh outputs", async ({ page }) => {
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  await expect(page.getByText("Time series input")).toBeVisible();
+  await expect(page.getByTestId("workflow-canvas").locator(".react-flow__node")).toHaveCount(3);
+
+  // Run once so there are outputs in memory (must NOT be reused after reload).
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  // Wait for execution to settle (success or error both mean it ran).
+  await expect(
+    page.getByTestId("workflow-canvas").locator("[aria-label^='Status:']").first(),
+  ).toBeVisible();
+
+  // Give autosave debounce time to persist.
+  await page.waitForTimeout(500);
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Workflow E2E harness" })).toBeVisible();
+
+  // Workflow graph is restored.
+  await expect(page.getByText("Time series input")).toBeVisible();
+  await expect(page.getByTestId("workflow-canvas").locator(".react-flow__node")).toHaveCount(3);
+
+  // Reload recomputes fresh (no persisted outputs). Status badges appear again.
+  await expect(
+    page.getByTestId("workflow-canvas").locator("[aria-label^='Status:']").first(),
+  ).toBeVisible({ timeout: 15_000 });
+});
+
+test("malformed shared URL fragment shows error and does not corrupt active workflow", async ({ page }) => {
+  await page.goto("/workflow-e2e.html#workflow=%%%notbase64%%%");
+  await expect(page.getByRole("heading", { name: "Workflow E2E harness" })).toBeVisible();
+  await expect(page.getByText("URL_FRAGMENT_INVALID", { exact: false })).toBeVisible();
+  // Malformed fragment should not show raw recovery JSON export UI.
+  await expect(page.getByText("Raw stored workflow JSON (recovery export)")).toHaveCount(0);
+});
