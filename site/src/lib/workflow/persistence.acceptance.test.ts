@@ -79,7 +79,7 @@ describe("persistence acceptance", () => {
     }
   });
 
-  it.skip("restores workflow and raw inputs on reload and recomputes fresh (no output reuse)", async () => {
+  it("restores workflow and raw inputs on reload and recomputes fresh (no output reuse)", async () => {
     const storage = new WorkflowStorage();
     const graph = {
       nodes: [
@@ -123,15 +123,11 @@ describe("persistence acceptance", () => {
       }),
     );
 
-    // Workflow is restored from storage (reload) and recomputed fresh (no output reuse across reload).
-    // Automatic recompute is triggered by hydration; in jsdom we allow a manual run fallback.
-    await waitFor(() => expect(screen.getByRole("button", { name: "Run workflow once" })).toBeTruthy(), { timeout: 5000 });
-    const runBtn = screen.getByRole("button", { name: "Run workflow once" });
-    // If auto-recompute hasn't already run, trigger run to prove restored workflow is executable.
-    if (!executor.mock.calls.length) {
-      fireEvent.click(runBtn);
-    }
+    // Workflow is restored from storage (reload) and recomputed fresh automatically (no output reuse across reload).
     await waitFor(() => expect(executor).toHaveBeenCalled(), { timeout: 5000 });
+    // Proves the restored graph (not an empty default) was executed.
+    const kinds = executor.mock.calls.map((c: any[]) => c[0]?.kind);
+    expect(kinds).toContain("input.timeseries");
     unmount2();
 
     const restored = await storage.loadWorkflow() as any;

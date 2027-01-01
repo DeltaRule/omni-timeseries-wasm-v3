@@ -249,12 +249,12 @@ export class WorkflowStorage {
     }
     try {
       const migrated = migrateWorkflowIfNeeded(result.workflow);
-      if (migrated === null || typeof migrated !== "object" || Array.isArray(migrated)) {
-        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "workflow payload is corrupt");
+      if (!isWorkflowGraphShape(migrated)) {
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "workflow payload must contain a graph object with \"nodes\" and \"edges\" arrays");
       }
       return migrated;
     } catch (error) {
-      if (error instanceof WorkflowStorageError && error.code === STORAGE_ERROR.SCHEMA_MIGRATION_FAILED) {
+      if (error instanceof WorkflowStorageError && (error.code === STORAGE_ERROR.SCHEMA_MIGRATION_FAILED || error.code === STORAGE_ERROR.STORAGE_CORRUPT)) {
         throw error;
       }
       throw coded(STORAGE_ERROR.STORAGE_CORRUPT, (error as Error)?.message ?? "corrupt workflow");
@@ -276,11 +276,18 @@ export class WorkflowStorage {
     if (typeof result !== "object" || Array.isArray(result) || result.key !== "active" || !("workflow" in result)) {
       throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "workflow record is corrupt");
     }
-    const migrated = migrateWorkflowIfNeeded((result as StoredWorkflowRecord).workflow);
-    if (migrated === null || typeof migrated !== "object" || Array.isArray(migrated)) {
-      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "workflow payload is corrupt");
+    try {
+      const migrated = migrateWorkflowIfNeeded((result as StoredWorkflowRecord).workflow);
+      if (!isWorkflowGraphShape(migrated)) {
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "workflow payload must contain a graph object with \"nodes\" and \"edges\" arrays");
+      }
+      return { ...(result as StoredWorkflowRecord), workflow: migrated };
+    } catch (error) {
+      if (error instanceof WorkflowStorageError && (error.code === STORAGE_ERROR.SCHEMA_MIGRATION_FAILED || error.code === STORAGE_ERROR.STORAGE_CORRUPT)) {
+        throw error;
+      }
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, (error as Error)?.message ?? "corrupt workflow");
     }
-    return { ...(result as StoredWorkflowRecord), workflow: migrated };
   }
 
   async loadRawWorkflowRecord(): Promise<StoredWorkflowRecord | null> {
@@ -1415,8 +1422,8 @@ export function decodeWorkflowFromFragment(fragment: string): { workflow: unknow
     const json = decompressWorkflowJson(encoded);
     const parsed = JSON.parse(json);
     const workflow = migrateWorkflowIfNeeded(parsed);
-    if (workflow === null || typeof workflow !== "object" || Array.isArray(workflow)) {
-      throw coded(STORAGE_ERROR.URL_FRAGMENT_INVALID, "decoded workflow must be an object");
+    if (!isWorkflowGraphShape(workflow)) {
+      throw coded(STORAGE_ERROR.URL_FRAGMENT_INVALID, "decoded workflow must contain a graph object with \"nodes\" and \"edges\" arrays");
     }
     let inputs: unknown[] = [];
     const inputMatch = hash.match(/(?:^|&)input=([^&]+)/);
