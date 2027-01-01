@@ -21,6 +21,7 @@ import {
   applyTemplate,
   exportWorkflow,
   importWorkflow,
+  importWorkflowBundle,
   encodeWorkflowToFragment,
   parseWorkflowFromUrl,
   STORAGE_ERROR,
@@ -184,8 +185,13 @@ export function WorkflowTab({
   const [shareUrl, setShareUrl] = useState<string>("");
   const [shareError, setShareError] = useState<string | null>(null);
   const [templateId, setTemplateId] = useState<string>(listTemplates()[0]?.id ?? "");
+  const [hydrationVersion, setHydrationVersion] = useState(0);
   const hydratedRef = useRef(false);
   const readOnlyRef = useRef(false);
+  const pendingRecomputeRef = useRef(false);
+  const restoredInputsAppliedRef = useRef(false);
+  const skipNextAutosaveRef = useRef(false);
+  const lockHandleRef = useRef<{ release: () => void } | null>(null);
   useEffect(() => { readOnlyRef.current = readOnly; }, [readOnly]);
   const reduceMotion = systemReduceMotion || settings.reduceMotion;
   useEffect(() => {
@@ -216,7 +222,7 @@ export function WorkflowTab({
   const storageRef = useRef(new WorkflowStorage());
   const autosaveRef = useRef(createAutosave((value) => {
     return (async () => {
-      if (readOnlyRef.current) return;
+      if (readOnlyRef.current || !hydratedRef.current) return;
       try {
         await storageRef.current.saveWorkflow(value);
         broadcastSave({ at: new Date().toISOString() });
@@ -225,6 +231,46 @@ export function WorkflowTab({
       }
     })();
   }));
+  const inputAutosaveRef = useRef(createAutosave((inputs: unknown) => {
+    return (async () => {
+      if (readOnlyRef.current || !hydratedRef.current) return;
+      if (!inputs || typeof inputs !== "object" || Array.isArray(inputs)) return;
+      try {
+        for (const [inputId, value] of Object.entries(inputs as Record<string, unknown>)) {
+          if (!value || typeof value !== "object") continue;
+          const rec = value as Record<string, unknown>;
+          const bytes = rec.bytes ?? rec.data ?? rec.buffer;
+          const fileName = (rec.fileName ?? rec.name ?? inputId) as string;
+          const format = (rec.format ?? rec.mediaType ?? "application/octet-stream") as string;
+          if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === '[object ArrayBuffer]') {
+            await storageRef.current.saveInput({ inputId, fileName, format, bytes });
+          }
+        }
+        broadcastSave({ at: new Date().toISOString(), kind: "input" });
+      } catch {
+        // ignore
+      }
+    })();
+  }));
+
+  const persistRawInputValue = (value: unknown) => {
+    if (!value || typeof value !== "object") return;
+    const rec = value as Record<string, unknown>;
+    const inputId = typeof rec.inputId === "string" ? rec.inputId : "default";
+    const bytes = rec.bytes ?? rec.data ?? rec.buffer;
+    const fileName = typeof rec.fileName === "string" ? rec.fileName : (typeof rec.name === "string" ? rec.name : "input");
+    const format = typeof rec.format === "string" ? rec.format : (typeof rec.mediaType === "string" ? rec.mediaType : "application/octet-stream");
+    if (!(bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes))) return;
+    const record = { inputId, fileName, format, bytes };
+    setRestoredRawInputs((prev) => ({ ...prev, [inputId]: record }));
+  };
+
+  useEffect(() => {
+    if (rawInput === undefined || rawInput === null) return;
+    persistRawInputValue(rawInput);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rawInput]);
+
   useEffect(() => {
     if (typeof indexedDB === "undefined") {
       // Still handle URL fragment even without IndexedDB.
@@ -233,7 +279,24 @@ export function WorkflowTab({
         if (parsed.error) {
           setRecoveryError(parsed.error.message);
         } else if (parsed.workflow && typeof parsed.workflow === "object") {
+          skipNextAutosaveRef.current = true;
           editor.replaceGraph(parsed.workflow as WorkflowGraph);
+          if (Array.isArray(parsed.inputs) && parsed.inputs.length > 0) {
+            const map: Record<string, unknown> = {};
+            for (let i = 0; i < parsed.inputs.length; i++) {
+              const item = parsed.inputs[i] as any;
+              const id = (item && typeof item === "object" && typeof item.inputId === "string") ? item.inputId : `input-${i + 1}`;
+              map[id] = item;
+            }
+            setRestoredRawInputs(map);
+            restoredInputsAppliedRef.current = true;
+          } else {
+            restoredInputsAppliedRef.current = true;
+          }
+          pendingRecomputeRef.current = true;
+          hydratedRef.current = true;
+          setHydrationVersion((v) => v + 1);
+          return;
         }
       }
       hydratedRef.current = true;
@@ -241,52 +304,103 @@ export function WorkflowTab({
     }
     let cancelled = false;
     (async () => {
+      let loadFailed = false;
+      // Acquire multi-tab lock BEFORE any hydration write/autosave.
+      try {
+        const h = await acquireWorkflowLock();
+        if (cancelled) {
+          h.release();
+          return;
+        }
+        lockHandleRef.current = h;
+        if (!h.acquired) {
+          readOnlyRef.current = true;
+          setReadOnly(true);
+          setMultiTabConflict(true);
+        }
+      } catch {
+        // ignore lock errors
+      }
       // URL fragment recovery: malformed fragment must not corrupt active workflow.
+      let urlWorkflowApplied = false;
+      let urlInputs: unknown[] = [];
       if (typeof window !== "undefined" && window.location.hash.includes("workflow=")) {
         const parsed = parseWorkflowFromUrl(window.location.href);
         if (parsed.error) {
-          if (!cancelled) setRecoveryError(parsed.error.message);
+          if (!cancelled) {
+            setRecoveryError(parsed.error.message);
+            setRecoveryRaw(window.location.hash);
+          }
           // ignore fragment and continue loading stored workflow
         } else if (parsed.workflow && typeof parsed.workflow === "object") {
           // Load shared workflow into editor (does not overwrite storage unless user saves)
-          if (!cancelled) editor.replaceGraph(parsed.workflow as WorkflowGraph);
+          if (!cancelled) {
+            skipNextAutosaveRef.current = true;
+            editor.replaceGraph(parsed.workflow as WorkflowGraph);
+            urlWorkflowApplied = true;
+            urlInputs = Array.isArray(parsed.inputs) ? parsed.inputs : [];
+          }
         }
       }
 
       try {
         const stored = await storageRef.current.loadWorkflow();
         // Only apply stored workflow when no URL workflow was applied.
-        const hasUrlWorkflow = typeof window !== "undefined" && window.location.hash.includes("workflow=") && !parseWorkflowFromUrl(window.location.href).error;
-        if (!cancelled && !hasUrlWorkflow && stored && typeof stored === "object") {
+        if (!cancelled && !urlWorkflowApplied && stored && typeof stored === "object") {
+          skipNextAutosaveRef.current = true;
           editor.replaceGraph(stored as WorkflowGraph);
         }
       } catch (error) {
+        loadFailed = true;
         if (!cancelled) {
           const err = error as { code?: string; message?: string };
-          const code = err?.code ?? "STORAGE_CORRUPT";
+          const code = err?.code ?? STORAGE_ERROR.STORAGE_CORRUPT;
           setRecoveryError(`[${code}] ${(err?.message ?? "Failed to load workflow")}`);
-          // Try to expose raw record for recovery export.
+          // Try to expose raw record for recovery export (without migration).
           try {
-            const raw = await (storageRef.current as any).loadRawWorkflowRecord?.().catch(() => null) ?? await storageRef.current.loadWorkflowRecord().catch(() => null);
-            if (raw) setRecoveryRaw(JSON.stringify(raw, null, 2));
+            const raw = await (storageRef.current as any).loadRawWorkflowRecord?.();
+            if (raw && !cancelled) setRecoveryRaw(JSON.stringify(raw, null, 2));
           } catch {
             // ignore
           }
         }
       }
       try {
-        const inputs = await storageRef.current.listInputs();
+        const inputs = urlWorkflowApplied ? urlInputs : await storageRef.current.listInputs();
         if (!cancelled && Array.isArray(inputs)) {
           const map: Record<string, unknown> = {};
-          for (const input of inputs) {
+          for (let i = 0; i < inputs.length; i++) {
+            const input = inputs[i] as any;
             if (!input || typeof input !== "object") continue;
-            const id = (input as { inputId?: unknown }).inputId;
-            if (typeof id !== "string") continue;
+            const id = typeof input.inputId === "string" ? input.inputId : `input-${i + 1}`;
             map[id] = input;
           }
-          if (!cancelled) setRestoredRawInputs(map);
+          setRestoredRawInputs(map);
+          restoredInputsAppliedRef.current = true;
+          // If inputs came from a shared URL, persist them so reload can restore them (only when not read-only).
+          if (urlWorkflowApplied && urlInputs.length > 0 && !readOnlyRef.current) {
+            for (const [inputId, value] of Object.entries(map)) {
+              const rec = value as Record<string, unknown>;
+              const bytes = rec.bytes ?? rec.data ?? rec.buffer;
+              if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === '[object ArrayBuffer]') {
+                try {
+                  await storageRef.current.saveInput({
+                    inputId,
+                    fileName: typeof rec.fileName === "string" ? rec.fileName : inputId,
+                    format: typeof rec.format === "string" ? rec.format : "application/octet-stream",
+                    bytes: bytes as ArrayBuffer | ArrayBufferView,
+                  });
+                } catch {
+                  // ignore persistence errors for shared inputs
+                }
+              }
+            }
+          }
+        } else if (!cancelled) {
+          restoredInputsAppliedRef.current = true;
         }
       } catch {
+        if (!cancelled) restoredInputsAppliedRef.current = true;
         // ignore corrupt input listing here; load errors are surfaced on access
       }
       try {
@@ -297,67 +411,109 @@ export function WorkflowTab({
       } catch {
         // ignore
       }
-      if (!cancelled) hydratedRef.current = true;
+      if (!cancelled) {
+        // If load failed due to corruption/migration, do NOT mark hydrated in a way that allows autosave overwrite.
+        if (loadFailed) {
+          hydratedRef.current = false;
+          // Keep readOnly true to prevent accidental overwrite from UI interactions.
+          setReadOnly(true);
+        } else {
+          hydratedRef.current = true;
+          // Always recompute fresh results after reload/restore (session outputs are never persisted).
+          pendingRecomputeRef.current = true;
+          setHydrationVersion((v) => v + 1);
+          // Also schedule an explicit recompute to avoid effect-order races after hydration.
+          setTimeout(() => {
+            if (cancelled) return;
+            if (!pendingRecomputeRef.current) return;
+            pendingRecomputeRef.current = false;
+            editor.invalidateAll();
+            editor.runOnce();
+          }, 0);
+        }
+      }
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Trigger fresh recompute once restored inputs have been applied to the executor.
+  useEffect(() => {
+    if (!pendingRecomputeRef.current) return;
+    if (!hydratedRef.current) return;
+    // Ensure restored inputs are in state (or at least load attempted) before running.
+    if (!restoredInputsAppliedRef.current && typeof indexedDB !== "undefined") return;
+    pendingRecomputeRef.current = false;
+    // Invalidate any stale session outputs and recompute from persisted workflow + raw input.
+    editor.invalidateAll();
+    editor.runOnce();
+  }, [editor, restoredRawInputs, hydrationVersion]);
+
   useEffect(() => {
     if (typeof indexedDB === "undefined") return;
     if (!hydratedRef.current) return;
     if (readOnly) return;
+    if (skipNextAutosaveRef.current) {
+      skipNextAutosaveRef.current = false;
+      return;
+    }
     autosaveRef.current.schedule(editor.graph);
   }, [editor.graph, readOnly]);
+
+  // Persist raw inputs on change (debounced). This covers import/share-restored inputs.
+  useEffect(() => {
+    if (typeof indexedDB === "undefined") return;
+    if (!hydratedRef.current) return;
+    if (readOnly) return;
+    if (Object.keys(restoredRawInputs).length === 0) return;
+    inputAutosaveRef.current.schedule(restoredRawInputs);
+  }, [restoredRawInputs, readOnly]);
+
   // Flush any pending autosave on unmount only, so the 300ms debounce is
   // not defeated by flushing on every graph change.
   useEffect(() => {
     return () => {
       void autosaveRef.current.flush();
+      void inputAutosaveRef.current.flush();
+      storageRef.current.close();
     };
   }, []);
-  // Multi-tab lock + broadcast wiring.
+  // Broadcast wiring (lock is acquired during hydration to prevent writes before conflict detection).
   useEffect(() => {
-    if (typeof navigator === "undefined") return;
-    let cancelled = false;
-    let handle: { acquired: boolean; conflict: boolean; release: () => void } | null = null;
     let channel: BroadcastChannel | null = null;
-    (async () => {
-      try {
-        const h = await acquireWorkflowLock();
-        if (cancelled) {
-          h.release();
-          return;
-        }
-        handle = h;
-        if (!h.acquired) {
-          setReadOnly(true);
-          setMultiTabConflict(true);
-        }
-      } catch {
-        // ignore
+    try {
+      channel = createBroadcastChannel();
+      if (channel) {
+        channel.onmessage = (event: MessageEvent) => {
+          const data = event.data as { type?: string } | null;
+          if (!data || (data.type !== "save" && data.type !== "reload")) return;
+          // Reload from storage on peer save/reload.
+          storageRef.current.loadWorkflow().then((stored) => {
+            if (stored && typeof stored === "object") {
+              skipNextAutosaveRef.current = true;
+              editor.replaceGraph(stored as WorkflowGraph);
+            }
+          }).catch(() => undefined);
+          storageRef.current.listInputs().then((inputs) => {
+            if (!Array.isArray(inputs)) return;
+            const map: Record<string, unknown> = {};
+            for (let i = 0; i < inputs.length; i++) {
+              const input = inputs[i] as any;
+              if (!input || typeof input !== "object") continue;
+              const id = typeof input.inputId === "string" ? input.inputId : `input-${i + 1}`;
+              map[id] = input;
+            }
+            setRestoredRawInputs(map);
+          }).catch(() => undefined);
+        };
       }
-      try {
-        channel = createBroadcastChannel();
-        if (channel) {
-          channel.onmessage = (event: MessageEvent) => {
-            const data = event.data as { type?: string } | null;
-            if (!data || (data.type !== "save" && data.type !== "reload")) return;
-            // Reload from storage on peer save/reload.
-            storageRef.current.loadWorkflow().then((stored) => {
-              if (stored && typeof stored === "object") {
-                editor.replaceGraph(stored as WorkflowGraph);
-              }
-            }).catch(() => undefined);
-          };
-        }
-      } catch {
-        // ignore
-      }
-    })();
+    } catch {
+      // ignore
+    }
     return () => {
-      cancelled = true;
-      handle?.release();
       channel?.close();
+      lockHandleRef.current?.release();
+      lockHandleRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -377,16 +533,32 @@ export function WorkflowTab({
       setRestoredRawInputs({});
       setShareUrl("");
       setShareError(null);
+      editor.invalidateAll();
+      // Clear persisted inputs since template replacement resets active workflow context.
+      if (typeof indexedDB !== "undefined" && !readOnlyRef.current) {
+        void storageRef.current.clearInputs().catch(() => undefined);
+      }
     } catch (error) {
       const err = error as { message?: string; code?: string };
-      setRecoveryError(err?.message ?? "Template not found");
+      setRecoveryError(err?.message ?? `[${STORAGE_ERROR.TEMPLATE_NOT_FOUND}] Template not found`);
     }
   };
 
-  const onExport = (embedInput: boolean) => {
+  const collectPersistedInputs = async (): Promise<unknown[]> => {
+    // Prefer storage (source of truth) but fall back to in-memory restored inputs.
     try {
-      const inputs = embedInput ? Object.values(restoredRawInputs) : undefined;
-      const json = exportWorkflow(editor.graph, { embedInput, inputs });
+      const stored = await storageRef.current.listInputs();
+      if (Array.isArray(stored) && stored.length > 0) return stored;
+    } catch {
+      // fall back
+    }
+    return Object.values(restoredRawInputs);
+  };
+
+  const onExport = async (embedInput: boolean) => {
+    try {
+      const inputs = embedInput ? await collectPersistedInputs() : undefined;
+      const json = exportWorkflow(editor.graph, { embedInput, inputs, includeInput: embedInput });
       const blob = new Blob([json], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -395,8 +567,8 @@ export function WorkflowTab({
       a.click();
       URL.revokeObjectURL(url);
     } catch (error) {
-      const err = error as { message?: string };
-      setRecoveryError(err?.message ?? "Export failed");
+      const err = error as { message?: string; code?: string };
+      setRecoveryError(`[${err?.code ?? STORAGE_ERROR.STORAGE_CORRUPT}] ${err?.message ?? "Export failed"}`);
     }
   };
 
@@ -404,21 +576,72 @@ export function WorkflowTab({
     if (!file || readOnly) return;
     try {
       const text = await file.text();
+      let bundle: { workflow: unknown; inputs: unknown[] } | null = null;
+      try {
+        bundle = importWorkflowBundle(text);
+      } catch {
+        // fall back to plain workflow import below
+      }
+      if (bundle) {
+        editor.invalidateAll();
+        editor.replaceGraph(bundle.workflow as WorkflowGraph);
+        const map: Record<string, unknown> = {};
+        for (let i = 0; i < bundle.inputs.length; i++) {
+          const item = bundle.inputs[i] as any;
+          if (!item || typeof item !== "object") continue;
+          const id = typeof item.inputId === "string" ? item.inputId : `input-${i + 1}`;
+          map[id] = item;
+        }
+        if (Object.keys(map).length > 0) {
+          setRestoredRawInputs(map);
+          // Persist imported inputs so reload can restore them.
+          try { await storageRef.current.clearInputs(); } catch { /* ignore */ }
+          for (const [inputId, value] of Object.entries(map)) {
+            const rec = value as Record<string, unknown>;
+            const bytes = rec.bytes ?? rec.data ?? rec.buffer;
+            if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === '[object ArrayBuffer]') {
+              await storageRef.current.saveInput({
+                inputId,
+                fileName: typeof rec.fileName === "string" ? rec.fileName : inputId,
+                format: typeof rec.format === "string" ? rec.format : "application/octet-stream",
+                bytes: bytes as ArrayBuffer | ArrayBufferView,
+              });
+            }
+          }
+          // Ensure executor sees restored inputs before recompute.
+          restoredInputsAppliedRef.current = true;
+          pendingRecomputeRef.current = true;
+        } else {
+          // No embedded inputs; still recompute fresh from workflow.
+          restoredInputsAppliedRef.current = true;
+          pendingRecomputeRef.current = true;
+          setHydrationVersion((v) => v + 1);
+        }
+        setRecoveryError(null);
+        return;
+      }
       const workflow = importWorkflow(text);
+      editor.invalidateAll();
       editor.replaceGraph(workflow as WorkflowGraph);
+      pendingRecomputeRef.current = true;
+      setHydrationVersion((v) => v + 1);
       setRecoveryError(null);
     } catch (error) {
       const err = error as { message?: string; code?: string };
-      const code = (err as any)?.code ?? STORAGE_ERROR.STORAGE_CORRUPT;
+      const code = err?.code ?? STORAGE_ERROR.STORAGE_CORRUPT;
       setRecoveryError(`[${code}] ${err?.message ?? "Import failed"}`);
     }
   };
 
-  const onShare = (includeInput: boolean) => {
+  const onShare = async (includeInput: boolean) => {
     try {
-      const fragment = encodeWorkflowToFragment(editor.graph, { includeInput });
+      const inputs = includeInput ? await collectPersistedInputs() : undefined;
+      const fragment = encodeWorkflowToFragment(editor.graph, {
+        includeInput,
+        inputs,
+      });
       const url = `${window.location.origin}${window.location.pathname}${fragment}`;
-      if (url.length > 64000) {
+      if (url.length > 64000 || fragment.length > 64000) {
         setShareError(`[${STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE}] Share URL exceeds 64000 characters`);
         setShareUrl("");
         return;
@@ -440,6 +663,10 @@ export function WorkflowTab({
     if (!confirmed) return;
     try {
       await storageRef.current.clearData();
+      // Also clear legacy localStorage settings so stale values do not resurrect after clear.
+      if (typeof localStorage !== "undefined") {
+        try { localStorage.removeItem(SETTINGS_STORAGE_KEY); } catch { /* ignore */ }
+      }
       editor.replaceGraph({ nodes: [], edges: [] } as WorkflowGraph);
       setRestoredRawInputs({});
       setSettings({ ...DEFAULT_ENGINE_SETTINGS });

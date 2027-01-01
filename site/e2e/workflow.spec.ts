@@ -469,13 +469,8 @@ test("persists workflow across reload and recomputes fresh outputs", async ({ pa
   await expect(page.getByRole("heading", { name: "Workflow E2E harness" })).toBeVisible();
   // Graph is restored.
   await expect(page.getByTestId("workflow-canvas").getByText("Time series input")).toBeVisible();
-  // Outputs are session-only: after reload there must be no cached success state.
-  await expect(
-    page.getByTestId("workflow-canvas").getByLabel("Status: success", { exact: true }),
-  ).toHaveCount(0);
-
-  // Recompute from persisted workflow + input works.
-  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  // Reload recomputes automatically from persisted workflow + raw input (no manual rerun).
+  // Outputs are session-only (never persisted) but a fresh recompute runs on restore.
   await expect(
     page.getByTestId("workflow-canvas").getByLabel("Status: success", { exact: true }),
   ).toHaveCount(3);
@@ -483,18 +478,20 @@ test("persists workflow across reload and recomputes fresh outputs", async ({ pa
 
 test("template replacement requires confirmation and can be cancelled", async ({ page }) => {
   await page.getByRole("button", { name: "Add starter workflow example" }).click();
-  await expect(page.getByTestId("workflow-canvas").getByText("Time series input")).toBeVisible();
+  await expect(page.getByTestId("workflow-canvas").getByText("transform.difference")).toBeVisible();
 
   // Cancel replacement.
   page.once("dialog", (dialog) => dialog.dismiss());
   await page.getByLabel("Starter template").selectOption("analyze-mean");
   await page.getByRole("button", { name: "Replace with template" }).click();
   // Original graph remains.
-  await expect(page.getByTestId("workflow-canvas").getByText("Time series input")).toBeVisible();
+  await expect(page.getByTestId("workflow-canvas").getByText("transform.difference")).toBeVisible();
 
   // Confirm replacement.
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Replace with template" }).click();
+  // Graph actually changed to the selected template.
+  await expect(page.getByTestId("workflow-canvas").getByText("transform.difference")).toHaveCount(0);
   await expect(page.getByTestId("workflow-canvas").getByText("Time series input")).toBeVisible();
 });
 

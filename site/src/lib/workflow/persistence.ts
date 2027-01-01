@@ -104,10 +104,28 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+function isArrayBufferLike(value: unknown): value is ArrayBuffer {
+  return value instanceof ArrayBuffer || Object.prototype.toString.call(value) === "[object ArrayBuffer]";
+}
+
+function isArrayBufferViewLike(value: unknown): value is ArrayBufferView {
+  return ArrayBuffer.isView(value as any) || (value != null && typeof value === "object" && Object.prototype.toString.call(value) !== "[object ArrayBuffer]" && typeof (value as any).byteLength === "number" && typeof (value as any).buffer === "object" && (value as any).buffer != null);
+}
+
 function toArrayBuffer(value: ArrayBuffer | ArrayBufferView): ArrayBuffer {
-  if (value instanceof ArrayBuffer) return value;
+  if (isArrayBufferLike(value)) return value as ArrayBuffer;
   const view = value as ArrayBufferView;
-  return view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength) as ArrayBuffer;
+  const buf = (view as any).buffer as ArrayBuffer;
+  const offset = (view as any).byteOffset ?? 0;
+  const length = (view as any).byteLength ?? 0;
+  if (isArrayBufferLike(buf) && typeof buf.slice === "function") {
+    return buf.slice(offset, offset + length) as ArrayBuffer;
+  }
+  // Fallback: copy bytes
+  const out = new Uint8Array(length);
+  const src = new Uint8Array(buf, offset, length);
+  out.set(src);
+  return out.buffer;
 }
 
 // ---------------------------------------------------------------------------
@@ -178,6 +196,7 @@ function transactionComplete(tx: IDBTransaction): Promise<void> {
 
 export class WorkflowStorage {
   private dbPromise: Promise<IDBDatabase> | null = null;
+  private closed = false;
   private readonly options: WorkflowStorageOptions;
 
   constructor(options: WorkflowStorageOptions = {}) {
@@ -185,6 +204,9 @@ export class WorkflowStorage {
   }
 
   db(): Promise<IDBDatabase> {
+    if (this.closed) {
+      return Promise.reject(coded(STORAGE_ERROR.STORAGE_CORRUPT, "storage is closed"));
+    }
     if (!this.dbPromise) {
       this.dbPromise = openWorkflowDatabase(this.options);
     }
@@ -281,7 +303,7 @@ export class WorkflowStorage {
     let format: unknown;
     let bytes: unknown = null;
     const isBinary = (v: unknown): v is ArrayBuffer | ArrayBufferView =>
-      v instanceof ArrayBuffer || ArrayBuffer.isView(v);
+      isArrayBufferLike(v) || isArrayBufferViewLike(v);
 
     if (args.length === 1 && args[0] && typeof args[0] === "object" && !Array.isArray(args[0]) && "inputId" in args[0]) {
       const rec = args[0] as Record<string, unknown>;
@@ -382,12 +404,12 @@ export class WorkflowStorage {
       result.inputId !== inputId ||
       typeof result.fileName !== "string" ||
       typeof result.format !== "string" ||
-      (!(result.bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(result.bytes)) ||
+      (!(isArrayBufferLike(result.bytes)) && !isArrayBufferViewLike(result.bytes)) ||
       typeof result.sizeBytes !== "number" ||
       !Number.isFinite(result.sizeBytes) ||
       !Number.isInteger(result.sizeBytes) ||
       result.sizeBytes < 0 ||
-      result.sizeBytes !== (result.bytes instanceof ArrayBuffer ? result.bytes.byteLength : (result.bytes as ArrayBufferView).byteLength)
+      result.sizeBytes !== (isArrayBufferLike(result.bytes) ? (result.bytes as ArrayBuffer).byteLength : (result.bytes as ArrayBufferView).byteLength)
     ) {
       throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
     }
@@ -412,27 +434,29 @@ export class WorkflowStorage {
       }
       const rec = item as unknown as Record<string, unknown>;
       if (typeof rec.inputId !== "string" || rec.inputId === "") {
-        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt: missing inputId");
       }
       if (typeof rec.fileName !== "string") {
-        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt: missing fileName");
       }
       if (typeof rec.format !== "string") {
-        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt: missing format");
       }
-      if (!(rec.bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(rec.bytes)) {
-        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+      const bytesVal = rec.bytes;
+      const isAb = isArrayBufferLike(bytesVal);
+      const isView = isArrayBufferViewLike(bytesVal);
+      if (!isAb && !isView) {
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, `input record is corrupt: bytes has unexpected type ${Object.prototype.toString.call(bytesVal)}`);
       }
-      const bytesLen = rec.bytes instanceof ArrayBuffer ? rec.bytes.byteLength : (rec.bytes as ArrayBufferView).byteLength;
+      const bytesLen = isAb ? (bytesVal as ArrayBuffer).byteLength : (bytesVal as ArrayBufferView).byteLength;
       if (typeof rec.sizeBytes !== "number" || !Number.isFinite(rec.sizeBytes) || !Number.isInteger(rec.sizeBytes) || rec.sizeBytes < 0 || rec.sizeBytes !== bytesLen) {
-        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, `input record is corrupt: invalid sizeBytes (sizeBytes=${String(rec.sizeBytes)} bytesLen=${bytesLen})`);
       }
       if (rec.sizeBytes > cap) {
-        // Stored oversized input: treat as corrupt? Or INPUT_TOO_LARGE? Keep corrupt for validation.
-        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt: exceeds cap");
       }
       if (typeof rec.savedAt !== "string") {
-        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt: missing savedAt");
       }
       validated.push(rec as unknown as StoredInputRecord);
     }
@@ -536,8 +560,14 @@ export class WorkflowStorage {
   }
 
   close(): void {
-    this.dbPromise?.then((db) => db.close()).catch(() => undefined);
+    this.closed = true;
+    const p = this.dbPromise;
     this.dbPromise = null;
+    if (p) {
+      void p.then((db) => {
+        try { db.close(); } catch { /* ignore */ }
+      }).catch(() => undefined);
+    }
   }
 }
 
@@ -1105,27 +1135,28 @@ function normalizeEmbeddedInputValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map((item) => normalizeEmbeddedInputValue(item));
   }
-  if (value instanceof ArrayBuffer) {
-    return { bytes: toBase64Url(new Uint8Array(value)), sizeBytes: value.byteLength, encoding: "base64" };
+  if (isArrayBufferLike(value)) {
+    const ab = value as ArrayBuffer;
+    return { bytes: toBase64Url(new Uint8Array(ab)), sizeBytes: ab.byteLength, encoding: "base64" };
   }
-  if (ArrayBuffer.isView(value)) {
+  if (isArrayBufferViewLike(value)) {
     const view = value as ArrayBufferView;
-    const buf = view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength) as ArrayBuffer;
+    const buf = toArrayBuffer(view);
     return { bytes: toBase64Url(new Uint8Array(buf)), sizeBytes: buf.byteLength, encoding: "base64" };
   }
   if (typeof value === "object") {
     const out: Record<string, unknown> = { ...(value as Record<string, unknown>) };
     // Encode any binary fields.
-    if (out.bytes instanceof ArrayBuffer || ArrayBuffer.isView(out.bytes)) {
+    if (isArrayBufferLike(out.bytes) || isArrayBufferViewLike(out.bytes)) {
       const b = out.bytes as ArrayBuffer | ArrayBufferView;
-      const ab = b instanceof ArrayBuffer ? b : (b as ArrayBufferView).buffer.slice((b as ArrayBufferView).byteOffset, (b as ArrayBufferView).byteOffset + (b as ArrayBufferView).byteLength);
+      const ab = toArrayBuffer(b);
       out.bytes = toBase64Url(new Uint8Array(ab));
       if (out.sizeBytes === undefined) out.sizeBytes = ab.byteLength;
       out.encoding = out.encoding ?? "base64";
     }
-    if (out.data instanceof ArrayBuffer || ArrayBuffer.isView(out.data)) {
+    if (isArrayBufferLike(out.data) || isArrayBufferViewLike(out.data)) {
       const b = out.data as ArrayBuffer | ArrayBufferView;
-      const ab = b instanceof ArrayBuffer ? b : (b as ArrayBufferView).buffer.slice((b as ArrayBufferView).byteOffset, (b as ArrayBufferView).byteOffset + (b as ArrayBufferView).byteLength);
+      const ab = toArrayBuffer(b);
       out.data = toBase64Url(new Uint8Array(ab));
       if (out.sizeBytes === undefined) out.sizeBytes = ab.byteLength;
       out.encoding = out.encoding ?? "base64";
@@ -1192,40 +1223,42 @@ export function serializeWorkflowJson(workflow: unknown, options: ExportWorkflow
   return exportWorkflow(workflow, options);
 }
 
+function isWorkflowGraphShape(value: unknown): value is { nodes: unknown[]; edges: unknown[]; [k: string]: unknown } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return Array.isArray(obj.nodes) && Array.isArray(obj.edges);
+}
+
 export function importWorkflow(input: unknown): unknown {
   let value = input;
   if (typeof value === "string") {
     try {
       value = JSON.parse(value);
     } catch {
-      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "invalid JSON");
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "invalid JSON: workflow import must be valid JSON text");
     }
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "workflow import must be an object");
+    throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "workflow import must be a JSON object");
   }
   const obj = value as Record<string, unknown>;
-  const version = obj.schemaVersion ?? obj.schema_version ?? 1;
-  const vNum = typeof version === "number" ? version : Number(version);
-  if (!Number.isInteger(vNum)) {
-    throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, `unsupported schema version ${String(version)}`);
-  }
-  if (vNum !== 0 && vNum !== 1) {
-    throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, `unsupported schema version ${String(version)}`);
-  }
-  // Migrate document-level schema if needed.
-  if (vNum === 0) {
-    try {
-      obj.schemaVersion = 1;
-      obj.schema_version = 1;
-    } catch {
-      throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, "migration failed");
+  const version = obj.schemaVersion ?? obj.schema_version ?? (obj.workflow && typeof obj.workflow === "object" ? 1 : undefined);
+  if (version !== undefined) {
+    const vNum = typeof version === "number" ? version : Number(version);
+    if (!Number.isInteger(vNum)) {
+      throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, `unsupported schema version ${String(version)}`);
+    }
+    if (vNum !== 0 && vNum !== 1) {
+      throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, `unsupported schema version ${String(version)} (supported: 1)`);
     }
   }
   const workflow = obj.workflow !== undefined ? obj.workflow : obj;
-  // If workflow missing/invalid
-  if (workflow === null || typeof workflow !== "object" || Array.isArray(workflow)) {
-    throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "imported workflow must be an object");
+  if (!isWorkflowGraphShape(workflow)) {
+    const where = obj.workflow !== undefined ? "workflow" : "workflow import";
+    throw coded(
+      STORAGE_ERROR.STORAGE_CORRUPT,
+      `${where} must contain a graph object with "nodes" and "edges" arrays`,
+    );
   }
   let migrated: unknown;
   try {
@@ -1234,8 +1267,8 @@ export function importWorkflow(input: unknown): unknown {
     if (error instanceof WorkflowStorageError) throw error;
     throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, (error as Error)?.message ?? "migration failed");
   }
-  if (migrated === null || typeof migrated !== "object" || Array.isArray(migrated)) {
-    throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "imported workflow must be an object");
+  if (!isWorkflowGraphShape(migrated)) {
+    throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "imported workflow must contain a graph object with \"nodes\" and \"edges\" arrays");
   }
   return migrated;
 }
@@ -1315,44 +1348,69 @@ export function decompressWorkflowJson(encoded: string): string {
 export interface UrlShareOptions {
   includeInput?: boolean;
   input?: boolean;
+  inputs?: unknown;
+  inputData?: unknown;
+  rawInput?: unknown;
   baseUrl?: string;
+}
+
+function normalizeShareInputs(options: UrlShareOptions): unknown[] | null {
+  const includeInput = options.includeInput ?? options.input ?? false;
+  if (!includeInput) return null;
+  const raw = options.inputs ?? options.inputData ?? options.rawInput;
+  if (raw === undefined || raw === null) return [];
+  const arr = Array.isArray(raw) ? raw : [raw];
+  return arr.map(normalizeEmbeddedInputValue);
 }
 
 export function encodeWorkflowToFragment(workflow: unknown, options: UrlShareOptions = {}): string {
   const json = stableStringify(workflow);
   const encoded = compressWorkflowJson(json);
-  const includeInput = options.includeInput ?? options.input ?? false;
-  if (includeInput) {
-    // Only when explicitly requested.
-  }
   if (encoded.length > WORKFLOW_URL_FRAGMENT_MAX_CHARS) {
     throw coded(STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE, "compressed workflow exceeds 64000 chars");
   }
   let result = `#workflow=${encoded}`;
-  if (includeInput) result += "&input=1";
+  const inputs = normalizeShareInputs(options);
+  if (inputs !== null) {
+    // Explicit opt-in only. Embed the actual input data so shared links can restore it.
+    if (inputs.length > 0) {
+      const inputEncoded = compressWorkflowJson(stableStringify(inputs));
+      result += `&input=${inputEncoded}`;
+    } else {
+      // No input payload provided, but the caller explicitly requested input inclusion.
+      result += "&input=1";
+    }
+  }
+  if (result.length > WORKFLOW_URL_FRAGMENT_MAX_CHARS) {
+    throw coded(STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE, "compressed workflow exceeds 64000 chars");
+  }
   return result;
 }
 
 export function buildShareUrl(workflow: unknown, options: UrlShareOptions = {}): string {
   const fragment = encodeWorkflowToFragment(workflow, options);
   const base = options.baseUrl ?? (typeof window !== "undefined" ? window.location.href.split("#")[0] : "");
-  return `${base}${fragment}`;
+  const url = `${base}${fragment}`;
+  if (url.length > WORKFLOW_URL_FRAGMENT_MAX_CHARS) {
+    throw coded(STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE, "compressed workflow exceeds 64000 chars");
+  }
+  return url;
 }
 
 export function encodeWorkflowForUrl(workflow: unknown, options: UrlShareOptions = {}): string {
   return encodeWorkflowToFragment(workflow, options);
 }
 
-export function decodeWorkflowFromFragment(fragment: string): { workflow: unknown | null; error: WorkflowStorageError | null } {
+export function decodeWorkflowFromFragment(fragment: string): { workflow: unknown | null; inputs: unknown[]; error: WorkflowStorageError | null } {
   try {
     const hash = fragment.startsWith("#") ? fragment.slice(1) : fragment;
     const workflowMatch = hash.match(/(?:^|&)workflow=([^&]+)/);
     if (!workflowMatch) {
-      return { workflow: null, error: coded(STORAGE_ERROR.URL_FRAGMENT_INVALID, "missing workflow parameter") };
+      return { workflow: null, inputs: [], error: coded(STORAGE_ERROR.URL_FRAGMENT_INVALID, "missing workflow parameter") };
     }
     const encoded = workflowMatch[1];
     if (encoded.length > WORKFLOW_URL_FRAGMENT_MAX_CHARS) {
-      return { workflow: null, error: coded(STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE, "fragment too large") };
+      return { workflow: null, inputs: [], error: coded(STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE, "fragment too large") };
     }
     const json = decompressWorkflowJson(encoded);
     const parsed = JSON.parse(json);
@@ -1360,20 +1418,38 @@ export function decodeWorkflowFromFragment(fragment: string): { workflow: unknow
     if (workflow === null || typeof workflow !== "object" || Array.isArray(workflow)) {
       throw coded(STORAGE_ERROR.URL_FRAGMENT_INVALID, "decoded workflow must be an object");
     }
-    return { workflow, error: null };
+    let inputs: unknown[] = [];
+    const inputMatch = hash.match(/(?:^|&)input=([^&]+)/);
+    if (inputMatch && inputMatch[1] && inputMatch[1] !== "1") {
+      const inputEncoded = inputMatch[1];
+      if (inputEncoded.length > WORKFLOW_URL_FRAGMENT_MAX_CHARS) {
+        return { workflow: null, inputs: [], error: coded(STORAGE_ERROR.URL_FRAGMENT_TOO_LARGE, "fragment too large") };
+      }
+      const inputJson = decompressWorkflowJson(inputEncoded);
+      const decoded = JSON.parse(inputJson);
+      const arr = Array.isArray(decoded) ? decoded : [decoded];
+      inputs = arr.map(decodeEmbeddedInputValue);
+    }
+    return { workflow, inputs, error: null };
   } catch (error) {
-    return { workflow: null, error: coded(STORAGE_ERROR.URL_FRAGMENT_INVALID, (error as Error)?.message ?? "invalid fragment") };
+    if (error instanceof WorkflowStorageError) {
+      return { workflow: null, inputs: [], error };
+    }
+    return { workflow: null, inputs: [], error: coded(STORAGE_ERROR.URL_FRAGMENT_INVALID, (error as Error)?.message ?? "invalid fragment") };
   }
 }
 
-export function parseWorkflowFromUrl(url: string): { workflow: unknown | null; error: WorkflowStorageError | null; includeInput: boolean } {
+export function parseWorkflowFromUrl(url: string): { workflow: unknown | null; inputs: unknown[]; error: WorkflowStorageError | null; includeInput: boolean } {
   try {
     const hash = url.includes("#") ? url.split("#")[1] : "";
     const result = decodeWorkflowFromFragment(hash);
-    const includeInput = /[?&]input=1/.test(hash) || /[?&]input=1/.test(url);
+    const includeInput = /(?:^|&)input=([^&]+)/.test(hash);
     return { ...result, includeInput };
   } catch (error) {
-    return { workflow: null, error: coded(STORAGE_ERROR.URL_FRAGMENT_INVALID, String(error)), includeInput: false };
+    if (error instanceof WorkflowStorageError) {
+      return { workflow: null, inputs: [], error, includeInput: false };
+    }
+    return { workflow: null, inputs: [], error: coded(STORAGE_ERROR.URL_FRAGMENT_INVALID, String(error)), includeInput: false };
   }
 }
 
