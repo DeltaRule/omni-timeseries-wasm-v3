@@ -222,11 +222,20 @@ export class WorkflowStorage {
     }
     await transactionComplete(tx).catch(() => undefined);
     if (!result) return null;
-    // Validate/migrate schema lazily; corrupted JSON surfaces as STORAGE_CORRUPT.
+    if (!result || typeof result !== "object" || result.key !== "active" || !("workflow" in result)) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "workflow record is corrupt");
+    }
     try {
-      return result.workflow;
+      const migrated = migrateWorkflowIfNeeded(result.workflow);
+      if (migrated === null || typeof migrated !== "object" || Array.isArray(migrated)) {
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "workflow payload is corrupt");
+      }
+      return migrated;
     } catch (error) {
-      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+      if (error instanceof WorkflowStorageError && error.code === STORAGE_ERROR.SCHEMA_MIGRATION_FAILED) {
+        throw error;
+      }
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, (error as Error)?.message ?? "corrupt workflow");
     }
   }
 
@@ -239,7 +248,23 @@ export class WorkflowStorage {
     return result ?? null;
   }
 
-  async saveInput(inputId: string, fileName: string, format: string, bytes: ArrayBuffer | ArrayBufferView): Promise<StoredInputRecord> {
+  async saveInput(...args: any[]): Promise<StoredInputRecord> {
+    let inputId: string;
+    let fileName: string;
+    let format: string;
+    let bytes: ArrayBuffer | ArrayBufferView;
+    if (args.length === 1 && args[0] && typeof args[0] === "object" && "inputId" in args[0]) {
+      const rec = args[0] as Record<string, unknown>;
+      inputId = String(rec.inputId);
+      fileName = String(rec.fileName ?? rec.name ?? "");
+      format = String(rec.format ?? rec.mediaType ?? rec.media_type ?? "");
+      bytes = (rec.bytes ?? rec.data ?? rec.buffer) as ArrayBuffer | ArrayBufferView;
+    } else {
+      inputId = String(args[0]);
+      fileName = String(args[1]);
+      format = String(args[2]);
+      bytes = args[3] as ArrayBuffer | ArrayBufferView;
+    }
     const buffer = toArrayBuffer(bytes);
     const cap = this.options.inputCapBytes ?? WORKFLOW_INPUT_CAP_BYTES;
     if (buffer.byteLength > cap) {
@@ -316,11 +341,35 @@ export class WorkflowStorage {
 
   async clearData(): Promise<void> {
     const db = await this.db();
-    for (const storeName of [WORKFLOW_STORE_WORKFLOW, WORKFLOW_STORE_INPUTS, WORKFLOW_STORE_SETTINGS]) {
-      const tx = db.transaction(storeName, "readwrite");
-      tx.objectStore(storeName).clear();
+    const storeNames = [WORKFLOW_STORE_WORKFLOW, WORKFLOW_STORE_INPUTS, WORKFLOW_STORE_SETTINGS];
+    // Clear all stores; use a single transaction when possible.
+    try {
+      const tx = db.transaction(storeNames, "readwrite");
+      for (const storeName of storeNames) {
+        tx.objectStore(storeName).clear();
+      }
       await transactionComplete(tx);
+      return;
+    } catch {
+      // Fall back to per-store transactions for engines that disallow
+      // multi-store transactions.
+      for (const storeName of storeNames) {
+        const tx = db.transaction(storeName, "readwrite");
+        tx.objectStore(storeName).clear();
+        await transactionComplete(tx);
+      }
     }
+  }
+
+  async clearInputs(): Promise<void> {
+    const db = await this.db();
+    const tx = db.transaction(WORKFLOW_STORE_INPUTS, "readwrite");
+    tx.objectStore(WORKFLOW_STORE_INPUTS).clear();
+    await transactionComplete(tx);
+  }
+
+  async resetActiveWorkflow(): Promise<void> {
+    await this.clearData();
   }
 
   close(): void {
@@ -401,21 +450,113 @@ export async function resetStorage(): Promise<void> {
 // Migration
 // ---------------------------------------------------------------------------
 
+function migrateV0ToFrontendV1(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, "workflow must be an object");
+  }
+  const out = structuredClone(value) as Record<string, unknown>;
+  out.schemaVersion = 1;
+  out.schema_version = 1;
+  if (out.seed === undefined) out.seed = 0;
+  if (out.created_at_ms === undefined && out.createdAtMs === undefined) out.created_at_ms = 0;
+  if (out.outputs === undefined) out.outputs = [];
+  if (out.metadata === undefined) out.metadata = {};
+  if (out.input !== undefined && out.raw_input === undefined && out.rawInput === undefined) {
+    out.raw_input = out.input;
+    delete out.input;
+  }
+  if (out.raw_input === undefined && out.rawInput === undefined) out.raw_input = null;
+  if (Array.isArray(out.nodes)) {
+    out.nodes = out.nodes.map((node) => {
+      if (!node || typeof node !== "object" || Array.isArray(node)) {
+        throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, "node must be an object");
+      }
+      const n = structuredClone(node) as Record<string, unknown>;
+      if (n.type !== undefined && n.kind === undefined) {
+        n.kind = n.type;
+        delete n.type;
+      }
+      if (n.params === undefined) n.params = {};
+      if (n.position === undefined) n.position = null;
+      return n;
+    });
+  }
+  if (Array.isArray(out.edges)) {
+    out.edges = out.edges.map((edge) => {
+      if (!edge || typeof edge !== "object" || Array.isArray(edge)) {
+        throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, "edge must be an object");
+      }
+      const e = structuredClone(edge) as Record<string, unknown>;
+      const flat = ["from_node", "from_port", "to_node", "to_port"].some((k) => e[k] !== undefined);
+      if (flat && e.from === undefined && e.to === undefined) {
+        const endpoint = (node: unknown, port: unknown, dir: string) => {
+          if (node === undefined) throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, `legacy endpoint missing ${dir} node`);
+          if (port === undefined) throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, `legacy endpoint missing ${dir} port`);
+          return { node, port };
+        };
+        e.from = endpoint(e.from_node, e.from_port, "from");
+        e.to = endpoint(e.to_node, e.to_port, "to");
+        delete e.from_node;
+        delete e.from_port;
+        delete e.to_node;
+        delete e.to_port;
+      }
+      return e;
+    });
+  }
+  return out;
+}
+
 export function migrateWorkflowIfNeeded(input: unknown): unknown {
-  if (input && typeof input === "object" && !Array.isArray(input)) {
-    const obj = input as Record<string, unknown>;
-    const version = obj.schemaVersion ?? obj.schema_version;
-    if (version !== undefined && version !== 1) {
+  let value = input;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, "invalid JSON");
+    }
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return input;
+  }
+  const obj = value as Record<string, unknown>;
+  const version = obj.schemaVersion ?? obj.schema_version;
+  if (version === undefined) {
+    return structuredClone(obj);
+  }
+  if (typeof version !== "number" || !Number.isInteger(version)) {
+    // Allow bigint-like numeric strings? No: reject non-integer.
+    if (typeof version === "bigint") {
+      const n = Number(version);
+      if (!Number.isInteger(n)) {
+        throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, `unsupported schema version ${String(version)}`);
+      }
+    } else {
       throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, `unsupported schema version ${String(version)}`);
     }
   }
-  return input;
+  const v = Number(version);
+  if (v === 1) {
+    const out = structuredClone(obj);
+    out.schemaVersion = 1;
+    out.schema_version = 1;
+    return out;
+  }
+  if (v === 0) {
+    return migrateV0ToFrontendV1(obj);
+  }
+  throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, `unsupported schema version ${String(version)}`);
+}
+
+export function migrateWorkflow(input: unknown): unknown {
+  return migrateWorkflowIfNeeded(input);
 }
 
 export function migrateWorkflowOrThrow(input: unknown): unknown {
   try {
     return migrateWorkflowIfNeeded(input);
   } catch (error) {
+    if (error instanceof WorkflowStorageError) throw error;
     throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, (error as Error)?.message ?? "migration failed");
   }
 }
@@ -527,40 +668,54 @@ export interface WorkflowLockHandle {
   conflict: boolean;
 }
 
-export async function acquireWorkflowLock(): Promise<WorkflowLockHandle> {
-  const navLocks = (globalThis as any)?.navigator?.locks;
+export async function acquireWorkflowLock(options?: { locks?: any; navigator?: any }): Promise<WorkflowLockHandle> {
+  const nav = options?.navigator ?? (globalThis as any)?.navigator;
+  const navLocks = options?.locks ?? nav?.locks;
   if (!navLocks || typeof navLocks.request !== "function") {
     return { acquired: true, conflict: false, release: () => {} };
   }
   let releaseFn: (() => void) | null = null;
+  let grantedResolver: ((value: boolean) => void) | null = null;
+  const grantedPromise = new Promise<boolean>((resolve) => {
+    grantedResolver = resolve;
+  });
+  let requestPromise: Promise<unknown>;
+  try {
+    requestPromise = navLocks.request(
+      WORKFLOW_LOCK_NAME,
+      { ifAvailable: true },
+      (lock: any) => {
+        if (!lock) {
+          if (grantedResolver) grantedResolver(false);
+          return undefined;
+        }
+        if (grantedResolver) grantedResolver(true);
+        return new Promise<void>((resolve) => {
+          releaseFn = resolve;
+        });
+      },
+    );
+  } catch (error) {
+    return { acquired: true, conflict: false, release: () => {} };
+  }
+  // Ensure unhandled rejection does not crash.
+  Promise.resolve(requestPromise).catch(() => undefined);
   let acquired = false;
-  const lockPromise = navLocks.request(
-    WORKFLOW_LOCK_NAME,
-    { ifAvailable: true },
-    (lock: any) => {
-      if (!lock) {
-        acquired = false;
-        return undefined;
-      }
-      acquired = true;
-      return new Promise<void>((resolve) => {
-        releaseFn = resolve;
-      });
-    },
-  );
-  await Promise.race([
-    Promise.resolve(lockPromise).then(() => undefined).catch(() => undefined),
-    new Promise((resolve) => setTimeout(resolve, 10)),
-  ]);
+  try {
+    acquired = await grantedPromise;
+  } catch {
+    acquired = true;
+  }
   const handle: WorkflowLockHandle = {
     acquired,
     conflict: !acquired,
     release: () => {
-      if (releaseFn) releaseFn();
-      releaseFn = null;
+      if (releaseFn) {
+        releaseFn();
+        releaseFn = null;
+      }
     },
   };
-  Promise.resolve(lockPromise).catch(() => undefined);
   return handle;
 }
 
@@ -675,15 +830,15 @@ export function applyTemplate(id: string): unknown {
 export function getTemplateWorkflow(id: string): unknown {
   return applyTemplate(id);
 }
-export function replaceWithTemplate(id: string, confirm = true): unknown {
+export function replaceWithTemplate(id: string, confirm = false): unknown {
   if (!confirm) return null;
   return applyTemplate(id);
 }
-export function replaceTemplate(id: string, confirm = true): unknown {
+export function replaceTemplate(id: string, confirm = false): unknown {
   return replaceWithTemplate(id, confirm);
 }
 export function replaceActiveWorkflowWithTemplate(id: string, confirmed = false): unknown {
-  if (!confirmed) throw coded(STORAGE_ERROR.TEMPLATE_NOT_FOUND, "template replacement requires confirmation");
+  if (!confirmed) return null;
   return applyTemplate(id);
 }
 export function applyTemplateWithConfirmation(id: string, confirmed: boolean): unknown {
@@ -698,21 +853,95 @@ export function applyTemplateWithConfirmation(id: string, confirmed: boolean): u
 export interface ExportWorkflowOptions {
   embedInput?: boolean;
   includeInput?: boolean;
+  input?: unknown;
+  inputs?: unknown;
+  rawInput?: unknown;
+  rawInputs?: unknown;
+  embeddedInput?: unknown;
   pretty?: boolean;
+  space?: number;
+  includeInputs?: boolean;
+}
+
+function normalizeEmbeddedInputValue(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeEmbeddedInputValue(item));
+  }
+  if (value instanceof ArrayBuffer) {
+    return { bytes: toBase64Url(new Uint8Array(value)), sizeBytes: value.byteLength, encoding: "base64" };
+  }
+  if (ArrayBuffer.isView(value)) {
+    const view = value as ArrayBufferView;
+    const buf = view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength) as ArrayBuffer;
+    return { bytes: toBase64Url(new Uint8Array(buf)), sizeBytes: buf.byteLength, encoding: "base64" };
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = { ...(value as Record<string, unknown>) };
+    // Encode any binary fields.
+    if (out.bytes instanceof ArrayBuffer || ArrayBuffer.isView(out.bytes)) {
+      const b = out.bytes as ArrayBuffer | ArrayBufferView;
+      const ab = b instanceof ArrayBuffer ? b : (b as ArrayBufferView).buffer.slice((b as ArrayBufferView).byteOffset, (b as ArrayBufferView).byteOffset + (b as ArrayBufferView).byteLength);
+      out.bytes = toBase64Url(new Uint8Array(ab));
+      if (out.sizeBytes === undefined) out.sizeBytes = ab.byteLength;
+      out.encoding = out.encoding ?? "base64";
+    }
+    if (out.data instanceof ArrayBuffer || ArrayBuffer.isView(out.data)) {
+      const b = out.data as ArrayBuffer | ArrayBufferView;
+      const ab = b instanceof ArrayBuffer ? b : (b as ArrayBufferView).buffer.slice((b as ArrayBufferView).byteOffset, (b as ArrayBufferView).byteOffset + (b as ArrayBufferView).byteLength);
+      out.data = toBase64Url(new Uint8Array(ab));
+      if (out.sizeBytes === undefined) out.sizeBytes = ab.byteLength;
+      out.encoding = out.encoding ?? "base64";
+    }
+    return out;
+  }
+  return value;
+}
+
+function decodeEmbeddedInputValue(value: unknown): unknown {
+  if (value === null || value === undefined) return value;
+  if (Array.isArray(value)) return value.map(decodeEmbeddedInputValue);
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = { ...(value as Record<string, unknown>) };
+    for (const key of ["bytes", "data"]) {
+      if (typeof out[key] === "string") {
+        try {
+          const bytes = fromBase64Url(out[key] as string);
+          // Keep as base64 string? Decode to ArrayBuffer for runtime use.
+          const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+          out[key] = ab;
+        } catch {
+          // leave as-is
+        }
+      }
+    }
+    return out;
+  }
+  return value;
 }
 
 export function exportWorkflow(workflow: unknown, options: ExportWorkflowOptions = {}): string {
-  const embed = options.embedInput ?? options.includeInput ?? false;
+  const embed = options.embedInput ?? options.includeInput ?? options.includeInputs ?? false;
   const doc: Record<string, unknown> = {
     schemaVersion: 1,
     schema_version: 1,
     workflow,
   };
+  // Migrate workflow into doc? Keep as provided.
   if (embed) {
-    doc.input = null;
-    doc.embeddedInput = null;
+    const rawInputs =
+      options.inputs ?? options.rawInputs ?? options.input ?? options.rawInput ?? options.embeddedInput;
+    const normalized = rawInputs === undefined ? null : normalizeEmbeddedInputValue(rawInputs);
+    doc.input = normalized;
+    doc.embeddedInput = normalized;
+    doc.inputs = Array.isArray(rawInputs)
+      ? (rawInputs as unknown[]).map(normalizeEmbeddedInputValue)
+      : rawInputs === undefined
+        ? []
+        : [normalized];
   }
-  const text = stableStringify(doc, options.pretty ? 2 : undefined);
+  const space = options.space ?? (options.pretty ? 2 : undefined);
+  const text = stableStringify(doc, space);
   return text;
 }
 
@@ -740,11 +969,15 @@ export function importWorkflow(input: unknown): unknown {
   }
   const obj = value as Record<string, unknown>;
   const version = obj.schemaVersion ?? obj.schema_version ?? 1;
-  if (version !== 1 && version !== 0) {
+  const vNum = typeof version === "number" ? version : Number(version);
+  if (!Number.isInteger(vNum)) {
     throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, `unsupported schema version ${String(version)}`);
   }
-  // Migrate v0 -> v1 if needed.
-  if (version === 0) {
+  if (vNum !== 0 && vNum !== 1) {
+    throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, `unsupported schema version ${String(version)}`);
+  }
+  // Migrate document-level schema if needed.
+  if (vNum === 0) {
     try {
       obj.schemaVersion = 1;
       obj.schema_version = 1;
@@ -752,11 +985,16 @@ export function importWorkflow(input: unknown): unknown {
       throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, "migration failed");
     }
   }
-  const workflow = obj.workflow ?? obj;
+  const workflow = obj.workflow !== undefined ? obj.workflow : obj;
+  // If workflow missing/invalid
+  if (workflow === null || typeof workflow !== "object" || Array.isArray(workflow)) {
+    throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "imported workflow must be an object");
+  }
   try {
     migrateWorkflowIfNeeded(workflow);
-  } catch {
-    throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, "migration failed");
+  } catch (error) {
+    if (error instanceof WorkflowStorageError) throw error;
+    throw coded(STORAGE_ERROR.SCHEMA_MIGRATION_FAILED, (error as Error)?.message ?? "migration failed");
   }
   return workflow;
 }
@@ -768,29 +1006,68 @@ export function validateImport(input: unknown): unknown {
   return importWorkflow(input);
 }
 
+export function importWorkflowBundle(input: unknown): { workflow: unknown; inputs: unknown[] } {
+  const workflow = importWorkflow(input);
+  let value = input;
+  if (typeof value === "string") {
+    try { value = JSON.parse(value); } catch { value = {}; }
+  }
+  const obj = (value && typeof value === "object" && !Array.isArray(value)) ? (value as Record<string, unknown>) : {};
+  const inputsRaw = obj.inputs ?? obj.input ?? obj.embeddedInput;
+  const inputs = Array.isArray(inputsRaw)
+    ? inputsRaw.map(decodeEmbeddedInputValue)
+    : inputsRaw === undefined || inputsRaw === null
+      ? []
+      : [decodeEmbeddedInputValue(inputsRaw)];
+  return { workflow, inputs };
+}
+
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // URL sharing
 // ---------------------------------------------------------------------------
 
-function toBase64Url(buffer: Buffer): string {
-  return buffer.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    for (let j = 0; j < chunk.length; j++) {
+      binary += String.fromCharCode(chunk[j]);
+    }
+  }
+  return btoa(binary);
 }
 
-function fromBase64Url(text: string): Buffer {
+function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function toBase64Url(buffer: Uint8Array | ArrayBuffer): string {
+  const bytes = buffer instanceof ArrayBuffer ? new Uint8Array(buffer) : buffer;
+  return bytesToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64Url(text: string): Uint8Array {
   let base64 = text.replace(/-/g, "+").replace(/_/g, "/");
   const pad = base64.length % 4;
   if (pad) base64 += "=".repeat(4 - pad);
-  return Buffer.from(base64, "base64");
+  return base64ToBytes(base64);
 }
 
 export function compressWorkflowJson(json: string): string {
   const deflated = deflateSync(strToU8(json), { raw: true } as any);
-  return toBase64Url(Buffer.from(deflated));
+  return toBase64Url(deflated);
 }
 
 export function decompressWorkflowJson(encoded: string): string {
   const buffer = fromBase64Url(encoded);
-  const inflated = inflateSync(new Uint8Array(buffer), { raw: true } as any);
+  const inflated = inflateSync(buffer, { raw: true } as any);
   return strFromU8(inflated);
 }
 
