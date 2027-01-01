@@ -162,6 +162,7 @@ export function WorkflowTab({
   const systemReduceMotion = useReducedMotion();
   const shortcutScopeRef = useRef<HTMLDivElement>(null);
   const [settings, setSettings] = useState<EngineSettings>(() => loadEngineSettings());
+  const [restoredRawInputs, setRestoredRawInputs] = useState<Record<string, unknown>>({});
   const reduceMotion = systemReduceMotion || settings.reduceMotion;
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -172,8 +173,8 @@ export function WorkflowTab({
     else root.classList.toggle("dark", window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ?? false);
   }, [settings.theme]);
   const localExecutor = useMemo(
-    () => createLocalExecutor({ wasm, sampleSeries, rawInput }),
-    [wasm, sampleSeries, rawInput],
+    () => createLocalExecutor({ wasm, sampleSeries, rawInput, rawInputs: restoredRawInputs }),
+    [wasm, sampleSeries, rawInput, restoredRawInputs],
   );
   const executor = executorOverride ?? localExecutor;
   const editor = useWorkflowEditor({ executor, initialGraph });
@@ -190,14 +191,33 @@ export function WorkflowTab({
       if (cancelled || !stored || typeof stored !== "object") return;
       editor.replaceGraph(stored as WorkflowGraph);
     }).catch(() => undefined);
+    // Restore persisted raw inputs so a reload recomputes from them instead
+    // of starting empty.
+    storageRef.current.listInputs().then((inputs) => {
+      if (cancelled || !Array.isArray(inputs)) return;
+      const map: Record<string, unknown> = {};
+      for (const input of inputs) {
+        if (!input || typeof input !== "object") continue;
+        const id = (input as { inputId?: unknown }).inputId;
+        if (typeof id !== "string") continue;
+        map[id] = input;
+      }
+      if (!cancelled) setRestoredRawInputs(map);
+    }).catch(() => undefined);
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
     if (typeof indexedDB === "undefined") return;
     autosaveRef.current.schedule(editor.graph);
-    return () => { void autosaveRef.current.flush(); };
   }, [editor.graph]);
+  // Flush any pending autosave on unmount only, so the 300ms debounce is
+  // not defeated by flushing on every graph change.
+  useEffect(() => {
+    return () => {
+      void autosaveRef.current.flush();
+    };
+  }, []);
   useWorkflowShortcuts(editor, active, shortcutScopeRef);
   // A new dataset or WASM module invalidates every cached node output: a
   // success from the previous data source must not be reused as fresh.

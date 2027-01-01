@@ -297,7 +297,20 @@ export class WorkflowStorage {
     const store = tx.objectStore(WORKFLOW_STORE_INPUTS);
     const result = await requestToPromise<StoredInputRecord | undefined>(store.get(inputId));
     await transactionComplete(tx).catch(() => undefined);
-    return result ?? null;
+    if (result === undefined || result === null) return null;
+    if (
+      typeof result !== "object" ||
+      Array.isArray(result) ||
+      result.inputId !== inputId ||
+      typeof result.fileName !== "string" ||
+      typeof result.format !== "string" ||
+      (!(result.bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(result.bytes)) ||
+      typeof result.sizeBytes !== "number" ||
+      !Number.isFinite(result.sizeBytes)
+    ) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
+    }
+    return result;
   }
 
   async listInputs(): Promise<StoredInputRecord[]> {
@@ -336,7 +349,20 @@ export class WorkflowStorage {
     const store = tx.objectStore(WORKFLOW_STORE_SETTINGS);
     const result = await requestToPromise<StoredSettingsRecord | undefined>(store.get("engine"));
     await transactionComplete(tx).catch(() => undefined);
-    return result?.settings ?? null;
+    if (result === undefined || result === null) return null;
+    if (
+      typeof result !== "object" ||
+      Array.isArray(result) ||
+      result.key !== "engine" ||
+      !("settings" in result)
+    ) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "settings record is corrupt");
+    }
+    // settings itself should be an object (EngineSettings); reject obvious garbage.
+    if (result.settings === null || typeof result.settings !== "object" || Array.isArray(result.settings)) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "settings payload is corrupt");
+    }
+    return result.settings;
   }
 
   async clearData(): Promise<void> {
@@ -1145,8 +1171,18 @@ export function recoverFromMalformedFragment(fragment: string): { workflow: unkn
 // Confirmation helper for templates (UI-level but exported)
 // ---------------------------------------------------------------------------
 
-export function confirmTemplateReplacement(_templateId: string): boolean {
-  return true;
+export function confirmTemplateReplacement(templateId: string, confirmed?: boolean): boolean {
+  const template = findTemplate(templateId);
+  if (!template) {
+    throw coded(STORAGE_ERROR.TEMPLATE_NOT_FOUND, `template ${templateId} not found`);
+  }
+  if (typeof confirmed === "boolean") {
+    return confirmed;
+  }
+  if (typeof window === "undefined" || typeof window.confirm !== "function") {
+    return false;
+  }
+  return window.confirm(`Replace the active workflow with template "${template.name}"?`);
 }
 
 // Aliases for common names
