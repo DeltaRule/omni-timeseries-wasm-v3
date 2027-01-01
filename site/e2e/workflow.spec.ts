@@ -456,3 +456,81 @@ test("renders and keeps interacting with 120 nodes responsively", async ({ page 
   expect(Date.now() - interactionStarted).toBeLessThan(10_000);
   await expect(toolbar(page)).toBeVisible();
 });
+
+
+test("persists workflow across reload and recomputes fresh outputs", async ({ page }) => {
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  await expect(
+    page.getByTestId("workflow-canvas").getByLabel("Status: success", { exact: true }),
+  ).toHaveCount(3);
+
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Workflow E2E harness" })).toBeVisible();
+  // Graph is restored.
+  await expect(page.getByTestId("workflow-canvas").getByText("Time series input")).toBeVisible();
+  // Outputs are session-only: after reload there must be no cached success state.
+  await expect(
+    page.getByTestId("workflow-canvas").getByLabel("Status: success", { exact: true }),
+  ).toHaveCount(0);
+
+  // Recompute from persisted workflow + input works.
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  await expect(
+    page.getByTestId("workflow-canvas").getByLabel("Status: success", { exact: true }),
+  ).toHaveCount(3);
+});
+
+test("template replacement requires confirmation and can be cancelled", async ({ page }) => {
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  await expect(page.getByTestId("workflow-canvas").getByText("Time series input")).toBeVisible();
+
+  // Cancel replacement.
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.getByLabel("Starter template").selectOption("analyze-mean");
+  await page.getByRole("button", { name: "Replace with template" }).click();
+  // Original graph remains.
+  await expect(page.getByTestId("workflow-canvas").getByText("Time series input")).toBeVisible();
+
+  // Confirm replacement.
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Replace with template" }).click();
+  await expect(page.getByTestId("workflow-canvas").getByText("Time series input")).toBeVisible();
+});
+
+test("export and import workflow JSON roundtrip", async ({ page }) => {
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "Export workflow" }).click(),
+  ]);
+  const suggested = download.suggestedFilename();
+  expect(suggested).toContain(".json");
+  const path = await download.path();
+  expect(path).toBeTruthy();
+
+  // Clear by replacing with a different template then importing.
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByLabel("Starter template").selectOption("analyze-mean");
+  await page.getByRole("button", { name: "Replace with template" }).click();
+  await expect(page.getByTestId("workflow-canvas").getByText("transform.difference")).toHaveCount(0);
+
+  await page.getByLabel("Import workflow JSON").setInputFiles(path!);
+  await expect(page.getByTestId("workflow-canvas").getByText("transform.difference")).toBeVisible();
+});
+
+test("share link generates fragment and malformed fragment shows recovery", async ({ page }) => {
+  await page.getByRole("button", { name: "Add starter workflow example" }).click();
+  await page.getByRole("button", { name: "Share link" }).click();
+  const share = page.getByLabel("Share URL");
+  await expect(share).toBeVisible();
+  const url = await share.inputValue();
+  expect(url).toContain("#workflow=");
+
+  // Malformed fragment should not corrupt active workflow.
+  await page.goto("/workflow-e2e.html#workflow=%%%not-base64%%%");
+  await expect(page.getByRole("heading", { name: "Workflow E2E harness" })).toBeVisible();
+  await expect(page.getByText(/URL_FRAGMENT_INVALID|invalid fragment/i).first()).toBeVisible();
+  // App still usable.
+  await expect(page.getByRole("toolbar", { name: "Workflow toolbar" })).toBeVisible();
+});

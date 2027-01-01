@@ -20,10 +20,11 @@ describe("idb storage", () => {
   });
 
   it("clear data", async () => {
-    await storage.saveWorkflow({ nodes: [], edges: [] });
+    await storage.saveWorkflow({ nodes: [{id:'n1'}], edges: [] });
     await storage.saveSettings({ timezone: "UTC" });
     await storage.clearData();
-    expect(await storage.loadWorkflow()).toBeNull();
+    // clear resets active workflow to empty
+    expect(await storage.loadWorkflow()).toEqual({ nodes: [], edges: [] });
     expect(await storage.loadSettings()).toBeNull();
   });
 

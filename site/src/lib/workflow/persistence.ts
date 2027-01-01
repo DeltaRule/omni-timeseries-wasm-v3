@@ -243,65 +243,102 @@ export class WorkflowStorage {
     const db = await this.db();
     const tx = db.transaction(WORKFLOW_STORE_WORKFLOW, "readonly");
     const store = tx.objectStore(WORKFLOW_STORE_WORKFLOW);
-    const result = await requestToPromise<StoredWorkflowRecord | undefined>(store.get("active"));
+    let result: StoredWorkflowRecord | undefined;
+    try {
+      result = await requestToPromise<StoredWorkflowRecord | undefined>(store.get("active"));
+    } catch (error) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+    }
+    await transactionComplete(tx).catch(() => undefined);
+    if (result === undefined || result === null) return null;
+    if (typeof result !== "object" || Array.isArray(result) || result.key !== "active" || !("workflow" in result)) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "workflow record is corrupt");
+    }
+    const migrated = migrateWorkflowIfNeeded((result as StoredWorkflowRecord).workflow);
+    if (migrated === null || typeof migrated !== "object" || Array.isArray(migrated)) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "workflow payload is corrupt");
+    }
+    return { ...(result as StoredWorkflowRecord), workflow: migrated };
+  }
+
+  async loadRawWorkflowRecord(): Promise<StoredWorkflowRecord | null> {
+    const db = await this.db();
+    const tx = db.transaction(WORKFLOW_STORE_WORKFLOW, "readonly");
+    const store = tx.objectStore(WORKFLOW_STORE_WORKFLOW);
+    let result: StoredWorkflowRecord | undefined;
+    try {
+      result = await requestToPromise<StoredWorkflowRecord | undefined>(store.get("active"));
+    } catch (error) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+    }
     await transactionComplete(tx).catch(() => undefined);
     return result ?? null;
   }
 
   async saveInput(...args: any[]): Promise<StoredInputRecord> {
-    let inputId: string;
-    let fileName: string;
-    let format: string;
-    let bytes: ArrayBuffer | ArrayBufferView | null = null;
+    let inputId: unknown;
+    let fileName: unknown;
+    let format: unknown;
+    let bytes: unknown = null;
+    const isBinary = (v: unknown): v is ArrayBuffer | ArrayBufferView =>
+      v instanceof ArrayBuffer || ArrayBuffer.isView(v);
+
     if (args.length === 1 && args[0] && typeof args[0] === "object" && !Array.isArray(args[0]) && "inputId" in args[0]) {
       const rec = args[0] as Record<string, unknown>;
-      inputId = String(rec.inputId ?? "");
-      fileName = String(rec.fileName ?? rec.name ?? rec.filename ?? "");
-      format = String(rec.format ?? rec.mediaType ?? rec.media_type ?? rec.mimeType ?? "");
-      bytes = (rec.bytes ?? rec.data ?? rec.buffer ?? rec.content) as ArrayBuffer | ArrayBufferView | null;
+      inputId = rec.inputId;
+      fileName = rec.fileName ?? rec.name ?? rec.filename;
+      format = rec.format ?? rec.mediaType ?? rec.media_type ?? rec.mimeType;
+      bytes = rec.bytes ?? rec.data ?? rec.buffer ?? rec.content;
     } else if (args.length === 1 && args[0] && typeof args[0] === "object" && !Array.isArray(args[0]) && ("bytes" in args[0] || "data" in args[0] || "buffer" in args[0])) {
       const rec = args[0] as Record<string, unknown>;
-      inputId = String(rec.inputId ?? rec.id ?? "");
-      fileName = String(rec.fileName ?? rec.name ?? rec.filename ?? "");
-      format = String(rec.format ?? rec.mediaType ?? rec.media_type ?? rec.mimeType ?? "");
-      bytes = (rec.bytes ?? rec.data ?? rec.buffer ?? rec.content) as ArrayBuffer | ArrayBufferView | null;
+      inputId = rec.inputId ?? rec.id;
+      fileName = rec.fileName ?? rec.name ?? rec.filename;
+      format = rec.format ?? rec.mediaType ?? rec.media_type ?? rec.mimeType;
+      bytes = rec.bytes ?? rec.data ?? rec.buffer ?? rec.content;
     } else if (args.length >= 4) {
-      inputId = String(args[0]);
-      fileName = String(args[1]);
-      format = String(args[2]);
-      bytes = args[3] as ArrayBuffer | ArrayBufferView | null;
-    } else if (args.length === 2 && args[0] && typeof args[0] === "object" && args[1] && (args[1] instanceof ArrayBuffer || ArrayBuffer.isView(args[1]))) {
+      inputId = args[0];
+      fileName = args[1];
+      format = args[2];
+      bytes = args[3];
+    } else if (args.length === 2 && args[0] && typeof args[0] === "object" && isBinary(args[1])) {
       // saveInput(meta, bytes)
       const rec = args[0] as Record<string, unknown>;
-      inputId = String(rec.inputId ?? rec.id ?? "");
-      fileName = String(rec.fileName ?? rec.name ?? rec.filename ?? "");
-      format = String(rec.format ?? rec.mediaType ?? rec.media_type ?? rec.mimeType ?? "");
-      bytes = args[1] as ArrayBuffer | ArrayBufferView;
-    } else if (args.length === 3 && typeof args[0] === "string" && args[1] && typeof args[1] === "object" && (args[2] instanceof ArrayBuffer || ArrayBuffer.isView(args[2]))) {
+      inputId = rec.inputId ?? rec.id;
+      fileName = rec.fileName ?? rec.name ?? rec.filename;
+      format = rec.format ?? rec.mediaType ?? rec.media_type ?? rec.mimeType;
+      bytes = args[1];
+    } else if (args.length === 3 && typeof args[0] === "string" && args[1] && typeof args[1] === "object" && isBinary(args[2])) {
       // saveInput(inputId, meta, bytes)
-      inputId = String(args[0]);
+      inputId = args[0];
       const meta = args[1] as Record<string, unknown>;
-      fileName = String(meta.fileName ?? meta.name ?? meta.filename ?? "");
-      format = String(meta.format ?? meta.mediaType ?? meta.media_type ?? meta.mimeType ?? "");
-      bytes = args[2] as ArrayBuffer | ArrayBufferView;
+      fileName = meta.fileName ?? meta.name ?? meta.filename;
+      format = meta.format ?? meta.mediaType ?? meta.media_type ?? meta.mimeType;
+      bytes = args[2];
     } else {
       // Fallback positional best-effort
-      inputId = args[0] !== undefined ? String(args[0]) : "";
-      fileName = args[1] !== undefined ? String(args[1]) : "";
-      format = args[2] !== undefined ? String(args[2]) : "";
-      bytes = (args[3] ?? args[1]) as ArrayBuffer | ArrayBufferView | null;
+      inputId = args[0];
+      fileName = args[1];
+      format = args[2];
+      bytes = args[3] ?? (isBinary(args[1]) ? args[1] : null);
     }
-    if (!inputId) {
+
+    if (typeof inputId !== "string" || inputId.length === 0) {
       throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "inputId is required");
     }
-    if (bytes === null || bytes === undefined) {
+    if (typeof fileName !== "string") {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "fileName is required");
+    }
+    if (typeof format !== "string") {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "format is required");
+    }
+    if (!isBinary(bytes)) {
       throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input bytes are required");
     }
     let buffer: ArrayBuffer;
     try {
-      buffer = toArrayBuffer(bytes as ArrayBuffer | ArrayBufferView);
+      buffer = toArrayBuffer(bytes);
     } catch (error) {
-      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, (error as Error)?.message ?? "invalid input bytes");
     }
     const cap = this.options.inputCapBytes ?? WORKFLOW_INPUT_CAP_BYTES;
     if (buffer.byteLength > cap) {
@@ -348,6 +385,7 @@ export class WorkflowStorage {
       (!(result.bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(result.bytes)) ||
       typeof result.sizeBytes !== "number" ||
       !Number.isFinite(result.sizeBytes) ||
+      !Number.isInteger(result.sizeBytes) ||
       result.sizeBytes < 0 ||
       result.sizeBytes !== (result.bytes instanceof ArrayBuffer ? result.bytes.byteLength : (result.bytes as ArrayBufferView).byteLength)
     ) {
@@ -386,7 +424,7 @@ export class WorkflowStorage {
         throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
       }
       const bytesLen = rec.bytes instanceof ArrayBuffer ? rec.bytes.byteLength : (rec.bytes as ArrayBufferView).byteLength;
-      if (typeof rec.sizeBytes !== "number" || !Number.isFinite(rec.sizeBytes) || rec.sizeBytes < 0 || rec.sizeBytes !== bytesLen) {
+      if (typeof rec.sizeBytes !== "number" || !Number.isFinite(rec.sizeBytes) || !Number.isInteger(rec.sizeBytes) || rec.sizeBytes < 0 || rec.sizeBytes !== bytesLen) {
         throw coded(STORAGE_ERROR.STORAGE_CORRUPT, "input record is corrupt");
       }
       if (rec.sizeBytes > cap) {
@@ -452,21 +490,37 @@ export class WorkflowStorage {
     const db = await this.db();
     const storeNames = [WORKFLOW_STORE_WORKFLOW, WORKFLOW_STORE_INPUTS, WORKFLOW_STORE_SETTINGS];
     // Clear all stores; use a single transaction when possible.
-    try {
-      const tx = db.transaction(storeNames, "readwrite");
-      for (const storeName of storeNames) {
-        tx.objectStore(storeName).clear();
-      }
-      await transactionComplete(tx);
-      return;
-    } catch {
-      // Fall back to per-store transactions for engines that disallow
-      // multi-store transactions.
-      for (const storeName of storeNames) {
-        const tx = db.transaction(storeName, "readwrite");
-        tx.objectStore(storeName).clear();
+    const clearAll = async () => {
+      try {
+        const tx = db.transaction(storeNames, "readwrite");
+        for (const storeName of storeNames) {
+          tx.objectStore(storeName).clear();
+        }
         await transactionComplete(tx);
+      } catch {
+        // Fall back to per-store transactions for engines that disallow
+        // multi-store transactions.
+        for (const storeName of storeNames) {
+          const tx = db.transaction(storeName, "readwrite");
+          tx.objectStore(storeName).clear();
+          await transactionComplete(tx);
+        }
       }
+    };
+    await clearAll();
+    // Reset active workflow to an explicit empty graph record.
+    const record: StoredWorkflowRecord = {
+      key: "active",
+      workflow: { nodes: [], edges: [] },
+      savedAt: nowIso(),
+    };
+    try {
+      const tx = db.transaction(WORKFLOW_STORE_WORKFLOW, "readwrite");
+      tx.objectStore(WORKFLOW_STORE_WORKFLOW).put(record);
+      await transactionComplete(tx);
+    } catch (error) {
+      if (isQuotaError(error)) throw coded(STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED, "storage quota exceeded");
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
     }
   }
 
@@ -868,48 +922,122 @@ export interface WorkflowTemplate {
   workflow: unknown;
 }
 
-const STARTER_GRAPH = {
+const TEMPLATE_EXOG_WEATHER_CHAIN = {
   nodes: [
-    { id: "node-1", kind: "input.timeseries", params: {}, position: { x: 60, y: 120 } },
-    { id: "node-2", kind: "transform.difference", params: { order: 1 }, position: { x: 360, y: 120 } },
-    { id: "node-3", kind: "output.table", params: {}, position: { x: 660, y: 120 } },
+    { id: "in-target", kind: "input.timeseries", params: {}, position: { x: 60, y: 120 } },
+    { id: "in-humidity", kind: "input.timeseries", params: { source: "humidity" }, position: { x: 60, y: 260 } },
+    { id: "in-wind", kind: "input.timeseries", params: { source: "wind" }, position: { x: 60, y: 400 } },
+    { id: "merge-exog", kind: "transform.merge", params: {}, position: { x: 340, y: 300 } },
+    { id: "forecast", kind: "forecast.ar", params: { horizon: 12 }, position: { x: 620, y: 200 } },
+    { id: "chart", kind: "output.chart", params: {}, position: { x: 900, y: 200 } },
   ],
   edges: [
-    { id: "edge-1", from: { node: "node-1", port: "series" }, to: { node: "node-2", port: "series" } },
-    { id: "edge-2", from: { node: "node-2", port: "series" }, to: { node: "node-3", port: "table" } },
+    { id: "e1", from: { node: "in-humidity", port: "series" }, to: { node: "merge-exog", port: "left" } },
+    { id: "e2", from: { node: "in-wind", port: "series" }, to: { node: "merge-exog", port: "right" } },
+    { id: "e3", from: { node: "in-target", port: "series" }, to: { node: "forecast", port: "series" } },
+    { id: "e4", from: { node: "merge-exog", port: "merged" }, to: { node: "forecast", port: "exog" } },
+    { id: "e5", from: { node: "forecast", port: "forecast" }, to: { node: "chart", port: "series" } },
   ],
 };
+
+const TEMPLATE_MULTI_SERIES_SPLIT_PREDICT_EVALUATE = {
+  nodes: [
+    { id: "input", kind: "input.timeseries", params: {}, position: { x: 60, y: 160 } },
+    { id: "split", kind: "transform.temporal_split", params: { ratio: 0.8 }, position: { x: 320, y: 160 } },
+    { id: "predict", kind: "forecast.ar", params: { horizon: 6 }, position: { x: 600, y: 100 } },
+    { id: "evaluate", kind: "evaluate.mae", params: {}, position: { x: 880, y: 160 } },
+    { id: "table", kind: "output.table", params: {}, position: { x: 1140, y: 160 } },
+  ],
+  edges: [
+    { id: "e1", from: { node: "input", port: "series" }, to: { node: "split", port: "series" } },
+    { id: "e2", from: { node: "split", port: "train" }, to: { node: "predict", port: "series" } },
+    { id: "e3", from: { node: "predict", port: "forecast" }, to: { node: "evaluate", port: "predicted" } },
+    { id: "e4", from: { node: "split", port: "test" }, to: { node: "evaluate", port: "actual" } },
+    { id: "e5", from: { node: "evaluate", port: "metrics" }, to: { node: "table", port: "table" } },
+  ],
+};
+
+const TEMPLATE_ANALYZE_MEAN = {
+  nodes: [
+    { id: "input", kind: "input.timeseries", params: {}, position: { x: 60, y: 120 } },
+    { id: "stats", kind: "analyze.stats", params: { stat: "mean" }, position: { x: 340, y: 120 } },
+    { id: "table", kind: "output.table", params: {}, position: { x: 620, y: 120 } },
+  ],
+  edges: [
+    { id: "e1", from: { node: "input", port: "series" }, to: { node: "stats", port: "series" } },
+    { id: "e2", from: { node: "stats", port: "summary" }, to: { node: "table", port: "table" } },
+  ],
+};
+
+const TEMPLATE_FORECAST_COMPARISON = {
+  nodes: [
+    { id: "input", kind: "input.timeseries", params: {}, position: { x: 60, y: 200 } },
+    { id: "split", kind: "transform.temporal_split", params: { ratio: 0.8 }, position: { x: 320, y: 200 } },
+    { id: "model-a", kind: "forecast.ar", params: { horizon: 6, p: 1 }, position: { x: 600, y: 100 } },
+    { id: "model-b", kind: "forecast.ar", params: { horizon: 6, p: 3 }, position: { x: 600, y: 300 } },
+    { id: "eval-a", kind: "evaluate.mae", params: {}, position: { x: 880, y: 100 } },
+    { id: "eval-b", kind: "evaluate.mae", params: {}, position: { x: 880, y: 300 } },
+    { id: "chart", kind: "output.chart", params: {}, position: { x: 1140, y: 200 } },
+  ],
+  edges: [
+    { id: "e1", from: { node: "input", port: "series" }, to: { node: "split", port: "series" } },
+    { id: "e2", from: { node: "split", port: "train" }, to: { node: "model-a", port: "series" } },
+    { id: "e3", from: { node: "split", port: "train" }, to: { node: "model-b", port: "series" } },
+    { id: "e4", from: { node: "model-a", port: "forecast" }, to: { node: "eval-a", port: "predicted" } },
+    { id: "e5", from: { node: "model-b", port: "forecast" }, to: { node: "eval-b", port: "predicted" } },
+    { id: "e6", from: { node: "split", port: "test" }, to: { node: "eval-a", port: "actual" } },
+    { id: "e7", from: { node: "split", port: "test" }, to: { node: "eval-b", port: "actual" } },
+    { id: "e8", from: { node: "eval-a", port: "metrics" }, to: { node: "chart", port: "series" } },
+  ],
+};
+
+const TEMPLATE_AUTO_CLEAN_PREDICT_CHART = {
+  nodes: [
+    { id: "input", kind: "input.timeseries", params: {}, position: { x: 60, y: 120 } },
+    { id: "clean", kind: "clean.remove_nans", params: {}, position: { x: 320, y: 120 } },
+    { id: "predict", kind: "forecast.ar", params: { horizon: 12 }, position: { x: 600, y: 120 } },
+    { id: "chart", kind: "output.chart", params: {}, position: { x: 880, y: 120 } },
+  ],
+  edges: [
+    { id: "e1", from: { node: "input", port: "series" }, to: { node: "clean", port: "series" } },
+    { id: "e2", from: { node: "clean", port: "series" }, to: { node: "predict", port: "series" } },
+    { id: "e3", from: { node: "predict", port: "forecast" }, to: { node: "chart", port: "series" } },
+  ],
+};
+
+// Keep a generic starter graph for callers that expect it.
+export const STARTER_GRAPH = TEMPLATE_AUTO_CLEAN_PREDICT_CHART;
 
 export const BUILTIN_TEMPLATES: WorkflowTemplate[] = [
   {
     id: "exog-weather-chain",
     name: "Exogenous weather chain",
     description: "Humidity/wind exogenous prediction chain.",
-    workflow: structuredClone(STARTER_GRAPH),
+    workflow: structuredClone(TEMPLATE_EXOG_WEATHER_CHAIN),
   },
   {
     id: "multi-series-split-predict-evaluate",
     name: "Multi-series split predict evaluate",
     description: "Split, predict and evaluate multiple series.",
-    workflow: structuredClone(STARTER_GRAPH),
+    workflow: structuredClone(TEMPLATE_MULTI_SERIES_SPLIT_PREDICT_EVALUATE),
   },
   {
     id: "analyze-mean",
     name: "Analyze mean",
     description: "Analyze the mean of a series.",
-    workflow: structuredClone(STARTER_GRAPH),
+    workflow: structuredClone(TEMPLATE_ANALYZE_MEAN),
   },
   {
     id: "forecast-comparison",
     name: "Forecast comparison",
     description: "Compare forecasts across models.",
-    workflow: structuredClone(STARTER_GRAPH),
+    workflow: structuredClone(TEMPLATE_FORECAST_COMPARISON),
   },
   {
     id: "auto-clean-predict-chart",
     name: "Auto clean predict chart",
     description: "Auto clean, predict and chart.",
-    workflow: structuredClone(STARTER_GRAPH),
+    workflow: structuredClone(TEMPLATE_AUTO_CLEAN_PREDICT_CHART),
   },
 ];
 
