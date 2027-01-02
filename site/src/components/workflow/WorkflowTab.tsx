@@ -21,7 +21,6 @@ import {
   listTemplates,
   applyTemplate,
   exportWorkflow,
-  importWorkflow,
   importWorkflowBundle,
   encodeWorkflowToFragment,
   parseWorkflowFromUrl,
@@ -195,6 +194,9 @@ export function WorkflowTab({
   const readOnlyRef = useRef(false);
   const pendingRecomputeRef = useRef(false);
   const restoredInputsAppliedRef = useRef(false);
+  const pendingSharedWorkflowSaveRef = useRef<unknown>(null);
+  const pendingSharedInputsMapRef = useRef<Record<string, unknown> | null>(null);
+  const pendingSharedInputsPersistFailedRef = useRef(false);
   const skipNextAutosaveRef = useRef(0);
   const skipNextInputAutosaveRef = useRef(0);
   const lockHandleRef = useRef<{ release: () => void } | null>(null);
@@ -391,6 +393,9 @@ export function WorkflowTab({
               } catch (error) {
                 const err = error as { code?: string; message?: string };
                 setPersistenceError(`[${err?.code ?? STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED}] Shared workflow could not be persisted: ${err?.message ?? "storage error"}`);
+                // Defer retry until hydration completes (autosave is gated on hydrated).
+                pendingSharedWorkflowSaveRef.current = parsed.workflow;
+                skipNextAutosaveRef.current = 0;
               }
             }
           }
@@ -463,6 +468,7 @@ export function WorkflowTab({
               restoredInputsAppliedRef.current = true;
             }
             if (!readOnlyRef.current && typeof indexedDB !== "undefined") {
+              let inputsFailed = false;
               for (const [inputId, value] of Object.entries(sharedMap)) {
                 const rec = value as Record<string, unknown>;
                 const bytes = rec.bytes ?? rec.data ?? rec.buffer;
@@ -470,6 +476,7 @@ export function WorkflowTab({
                   if (!cancelled) {
                     setPersistenceError(`[${STORAGE_ERROR.STORAGE_CORRUPT}] Shared input "${inputId}" has invalid bytes and cannot be persisted`);
                   }
+                  inputsFailed = true;
                   continue;
                 }
                 try {
@@ -484,7 +491,13 @@ export function WorkflowTab({
                   if (!cancelled) {
                     setPersistenceError(`[${err?.code ?? STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED}] Shared input persistence failed: ${err?.message ?? "could not persist input"}`);
                   }
+                  inputsFailed = true;
                 }
+              }
+              if (inputsFailed) {
+                pendingSharedInputsPersistFailedRef.current = true;
+                pendingSharedInputsMapRef.current = merged;
+                skipNextInputAutosaveRef.current = 0;
               }
             }
           } else {
@@ -570,6 +583,45 @@ export function WorkflowTab({
           restoredInputsAppliedRef.current = true;
           pendingRecomputeRef.current = true;
           setHydrationVersion((v) => v + 1);
+
+          // Retry any shared-URL persistence that failed during hydration now
+          // that autosave is enabled.
+          if (urlWorkflowApplied && !readOnlyRef.current) {
+            if (pendingSharedWorkflowSaveRef.current) {
+              const wf = pendingSharedWorkflowSaveRef.current;
+              pendingSharedWorkflowSaveRef.current = null;
+              skipNextAutosaveRef.current = 0;
+              void storageRef.current.saveWorkflow(wf).then(() => setPersistenceError(null)).catch((error) => {
+                const err = error as { code?: string; message?: string };
+                setPersistenceError(`[${err?.code ?? STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED}] Shared workflow could not be persisted: ${err?.message ?? "storage error"}`);
+                autosaveRef.current.schedule(wf);
+              });
+            }
+            if (pendingSharedInputsPersistFailedRef.current && pendingSharedInputsMapRef.current) {
+              pendingSharedInputsPersistFailedRef.current = false;
+              const inputsMap = pendingSharedInputsMapRef.current;
+              pendingSharedInputsMapRef.current = null;
+              skipNextInputAutosaveRef.current = 0;
+              void (async () => {
+                for (const [inputId, value] of Object.entries(inputsMap)) {
+                  const rec = value as Record<string, unknown>;
+                  const bytes = rec.bytes ?? rec.data ?? rec.buffer;
+                  if (!(bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes as any) || Object.prototype.toString.call(bytes) === "[object ArrayBuffer]")) continue;
+                  try {
+                    await storageRef.current.saveInput({
+                      inputId,
+                      fileName: typeof rec.fileName === "string" ? rec.fileName : inputId,
+                      format: typeof rec.format === "string" ? rec.format : "application/octet-stream",
+                      bytes: bytes as ArrayBuffer | ArrayBufferView,
+                    });
+                  } catch (error) {
+                    const err = error as { code?: string; message?: string };
+                    setPersistenceError(`[${err?.code ?? STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED}] Shared input persistence failed: ${err?.message ?? "could not persist input"}`);
+                  }
+                }
+              })();
+            }
+          }
         }
       }
     })();
@@ -726,7 +778,16 @@ export function WorkflowTab({
           } catch (error) {
             // Allow debounced autosave to retry if the immediate persist fails.
             skipNextAutosaveRef.current = 0;
+            skipNextInputAutosaveRef.current = 0;
             autosaveRef.current.schedule(workflow);
+            // Retry clearing inputs independently so a partial failure cannot
+            // leave stale inputs resurrected in storage.
+            try {
+              await storageRef.current.clearInputs();
+            } catch (clearError) {
+              const cerr = clearError as { code?: string; message?: string };
+              setPersistenceError(`[${cerr?.code ?? STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED}] Template input clear failed: ${cerr?.message ?? "could not clear inputs"}`);
+            }
             const err = error as { message?: string; code?: string };
             setRecoveryError(`[${err?.code ?? STORAGE_ERROR.STORAGE_CORRUPT}] ${err?.message ?? "Failed to persist template"}`);
           }
@@ -831,15 +892,12 @@ export function WorkflowTab({
 
     try {
       const text = await file.text();
-      let bundle: { workflow: unknown; inputs: unknown[] } | null = null;
-      try {
-        bundle = importWorkflowBundle(text);
-      } catch {
-        // fall back to plain workflow import below
-      }
-
-      const workflow = bundle ? bundle.workflow : importWorkflow(text);
-      const importedInputs = bundle ? bundle.inputs : [];
+      // Do not silently fall back to a workflow-only import when the embedded
+      // input bundle is corrupt: that would wipe existing inputs. Propagate the
+      // validation error instead.
+      const bundle = importWorkflowBundle(text);
+      const workflow = bundle.workflow;
+      const importedInputs = bundle.inputs;
       const nextMap: Record<string, unknown> = {};
       for (let i = 0; i < importedInputs.length; i++) {
         const item = importedInputs[i] as any;

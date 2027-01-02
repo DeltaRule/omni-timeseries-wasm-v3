@@ -533,38 +533,39 @@ export class WorkflowStorage {
   async clearData(): Promise<void> {
     const db = await this.db();
     const storeNames = [WORKFLOW_STORE_WORKFLOW, WORKFLOW_STORE_INPUTS, WORKFLOW_STORE_SETTINGS];
-    // Clear all stores; use a single transaction when possible.
-    const clearAll = async () => {
-      try {
-        const tx = db.transaction(storeNames, "readwrite");
-        for (const storeName of storeNames) {
-          tx.objectStore(storeName).clear();
-        }
-        await transactionComplete(tx);
-      } catch {
-        // Fall back to per-store transactions for engines that disallow
-        // multi-store transactions.
-        for (const storeName of storeNames) {
-          const tx = db.transaction(storeName, "readwrite");
-          tx.objectStore(storeName).clear();
-          await transactionComplete(tx);
-        }
-      }
-    };
-    await clearAll();
-    // Reset active workflow to an explicit empty graph record.
     const record: StoredWorkflowRecord = {
       key: "active",
       workflow: { nodes: [], edges: [] },
       savedAt: nowIso(),
     };
+    // Atomic: clear every store and reset the active workflow to an empty graph
+    // in a single transaction so a failure cannot leave a half-cleared state
+    // (e.g. no active empty workflow record).
     try {
-      const tx = db.transaction(WORKFLOW_STORE_WORKFLOW, "readwrite");
+      const tx = db.transaction(storeNames, "readwrite");
+      for (const storeName of storeNames) {
+        tx.objectStore(storeName).clear();
+      }
       tx.objectStore(WORKFLOW_STORE_WORKFLOW).put(record);
       await transactionComplete(tx);
+      return;
     } catch (error) {
-      if (isQuotaError(error)) throw coded(STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED, "storage quota exceeded");
-      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+      // Fall back to per-store transactions for engines that disallow multi-store
+      // transactions. This path is not atomic but keeps clearData functional.
+      try {
+        for (const storeName of storeNames) {
+          const tx = db.transaction(storeName, "readwrite");
+          tx.objectStore(storeName).clear();
+          await transactionComplete(tx);
+        }
+        const tx = db.transaction(WORKFLOW_STORE_WORKFLOW, "readwrite");
+        tx.objectStore(WORKFLOW_STORE_WORKFLOW).put(record);
+        await transactionComplete(tx);
+      } catch (fallbackError) {
+        const e = fallbackError ?? error;
+        if (isQuotaError(e)) throw coded(STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED, "storage quota exceeded");
+        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(e));
+      }
     }
   }
 
