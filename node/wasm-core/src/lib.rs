@@ -617,7 +617,7 @@ fn json_vec_i64(v: &JsonValue, key: &str) -> Result<Vec<i64>, String> {
                     Some(value) => out.push(value),
                     None => {
                         return Err(format!(
-                            "timestamps_ms[{index}] is not an integer"
+                            "{key}[{index}] is not an integer"
                         ))
                     }
                 }
@@ -688,7 +688,12 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
         String::new()
     } else {
         let bytes = unsafe { std::slice::from_raw_parts(input_ptr, input_len) };
-        String::from_utf8_lossy(bytes).to_string()
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_owned(),
+            Err(error) => {
+                return respond_error("PARAMS_INVALID", &format!("input is not UTF-8: {error}"));
+            }
+        }
     };
     let parsed = match parse_json(&input) {
         Ok(v) => v,
@@ -705,6 +710,9 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
     };
     let horizon = json_u32(&parsed, "horizon", 1).max(1);
     let alpha = json_f64(&parsed, "alpha", 0.0);
+    if !alpha.is_finite() {
+        return respond_error("PARAMS_INVALID", "alpha is not finite");
+    }
     let p = params(&parsed);
     let exog = match json_vec_f64(&parsed, "exog") {
         Ok(v) => v,
@@ -874,7 +882,7 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
                     let Some(forecasts) = v.get(..h) else {
                         return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
                     };
-                    if v.len() < 3 * h {
+                    if v.len() < 3 * h + 3 {
                         return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
                     }
                     let lower = Some(&v[h..2*h]);
@@ -899,7 +907,7 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
                     let Some(forecasts) = v.get(..h) else {
                         return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
                     };
-                    if v.len() < 3 * h {
+                    if v.len() < 3 * h + 3 {
                         return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
                     }
                     let lower = Some(&v[h..2*h]);
@@ -949,6 +957,9 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             let order = json_u32(p, "order", 1).max(1);
             let ns = if n_series == 0 { 1 } else { n_series };
             let endog_slice = if endog.is_empty() { values.clone() } else { endog.clone() };
+            if target_index >= ns {
+                return respond_error("INVALID_TARGET_INDEX", "targetIndex is out of range");
+            }
             match time_series_wasm_v3::compute_var_forecast_flat(&endog_slice, ns, &exog, n_exog, order, horizon, &future_exog) {
                 Ok(forecasts) => {
                     let h = horizon as usize;
@@ -957,7 +968,15 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
                     let mut target_forecasts = Vec::with_capacity(h);
                     for step in 0..h {
                         let idx = step * nsz + ti;
-                        target_forecasts.push(*forecasts.get(idx).unwrap_or(&0.0));
+                        match forecasts.get(idx) {
+                            Some(value) => target_forecasts.push(*value),
+                            None => {
+                                return respond_error(
+                                    "FORECAST_OUTPUT_TOO_SHORT",
+                                    "VAR forecast output is shorter than expected",
+                                );
+                            }
+                        }
                     }
                     ok_forecast(&target_forecasts, None, None, 0.0, 0.0, None, None, None, None)
                 }
