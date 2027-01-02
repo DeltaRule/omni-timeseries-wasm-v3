@@ -1505,7 +1505,7 @@ pub fn compute_arima_forecast_flat(
         n_exog,
         alpha,
     )
-    .map_err(|e| format!("{e}"))
+    .map_err(|e| e.boundary_message())
 }
 
 #[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
@@ -1529,7 +1529,7 @@ pub fn compute_ar_exog_forecast_flat(
         future_exog,
         alpha,
     )
-    .map_err(|e| format!("{e}"))
+    .map_err(|e| e.boundary_message())
 }
 
 #[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
@@ -1553,5 +1553,5 @@ pub fn compute_ar_direct_forecast_flat(
         future_exog,
         alpha,
     )
-    .map_err(|e| format!("{e}"))
+    .map_err(|e| e.boundary_message())
 }

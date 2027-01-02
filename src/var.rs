@@ -854,5 +854,5 @@ pub fn compute_var_forecast_flat(
     exog_future: &[f64],
 ) -> Result<Vec<f64>, String> {
     compute_var_forecast(endog, n_series, exog, n_exog, order, steps, exog_future)
-        .map_err(|e| format!("{e}"))
+        .map_err(|e| e.boundary_message())
 }

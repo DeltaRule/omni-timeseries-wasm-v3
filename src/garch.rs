@@ -1568,7 +1568,7 @@ pub fn compute_garch_forecast_flat(
     values: &[f64],
     horizon: u32,
 ) -> Result<(Vec<f64>, f64, f64), String> {
-    compute_garch_forecast(timestamps_ms, values, horizon).map_err(|e| format!("{e}"))
+    compute_garch_forecast(timestamps_ms, values, horizon).map_err(|e| e.boundary_message())
 }
 
 #[cfg(test)]

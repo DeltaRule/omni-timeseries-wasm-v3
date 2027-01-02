@@ -3757,7 +3757,7 @@ pub fn compute_seasonal_naive_forecast_flat(
 ) -> Result<Vec<f64>, String> {
     compute_seasonal_naive_forecast(timestamps_ms, values, period, horizon)
         .map(ForecastResult::into_flat)
-        .map_err(|e| format!("{e}"))
+        .map_err(|e| e.boundary_message())
 }
 
 #[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
@@ -3768,7 +3768,7 @@ pub fn compute_simple_exponential_smoothing_forecast_flat(
 ) -> Result<Vec<f64>, String> {
     compute_simple_exponential_smoothing_forecast(timestamps_ms, values, horizon)
         .map(ForecastResult::into_flat)
-        .map_err(|e| format!("{e}"))
+        .map_err(|e| e.boundary_message())
 }
 
 #[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
@@ -3779,7 +3779,7 @@ pub fn compute_holt_forecast_flat(
 ) -> Result<Vec<f64>, String> {
     compute_holt_forecast(timestamps_ms, values, horizon)
         .map(ForecastResult::into_flat)
-        .map_err(|e| format!("{e}"))
+        .map_err(|e| e.boundary_message())
 }
 
 #[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
@@ -3792,7 +3792,7 @@ pub fn compute_holt_winters_forecast_flat(
 ) -> Result<Vec<f64>, String> {
     compute_holt_winters_forecast(timestamps_ms, values, period, horizon, model)
         .map(ForecastResult::into_flat)
-        .map_err(|e| format!("{e}"))
+        .map_err(|e| e.boundary_message())
 }
 
 #[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
@@ -3804,7 +3804,7 @@ pub fn compute_ar_forecast_flat(
 ) -> Result<Vec<f64>, String> {
     compute_ar_forecast(timestamps_ms, values, order, horizon)
         .map(ForecastResult::into_flat)
-        .map_err(|e| format!("{e}"))
+        .map_err(|e| e.boundary_message())
 }
 
 #[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
@@ -3817,5 +3817,5 @@ pub fn compute_theta_forecast_flat(
 ) -> Result<Vec<f64>, String> {
     compute_theta_forecast(timestamps_ms, values, period, horizon, deseasonalize)
         .map(ForecastResult::into_flat)
-        .map_err(|e| format!("{e}"))
+        .map_err(|e| e.boundary_message())
 }

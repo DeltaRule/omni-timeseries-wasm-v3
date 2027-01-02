@@ -860,7 +860,7 @@ pub fn compute_uc_forecast_flat(
         alpha,
     )
     .map(UcForecastResult::into_flat)
-    .map_err(|e| format!("{e}"))
+    .map_err(|e| e.boundary_message())
 }
 
 #[cfg(test)]

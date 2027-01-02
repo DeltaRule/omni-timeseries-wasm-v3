@@ -1074,5 +1074,5 @@ pub fn compute_ets_forecast_flat(
 ) -> Result<Vec<f64>, String> {
     compute_ets_forecast(timestamps_ms, values, period, horizon, criterion, alpha)
         .map(EtsForecastResult::into_flat)
-        .map_err(|e| format!("{e}"))
+        .map_err(|e| e.boundary_message())
 }

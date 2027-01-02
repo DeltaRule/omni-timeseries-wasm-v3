@@ -585,7 +585,21 @@ fn json_str(v: &JsonValue, key: &str) -> String {
     v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
 }
 fn json_u32(v: &JsonValue, key: &str, default: u32) -> u32 {
-    v.get(key).and_then(|x| x.as_f64()).map(|x| x as u32).unwrap_or(default)
+    v.get(key)
+        .and_then(|x| x.as_f64())
+        .map(|x| {
+            if !x.is_finite() {
+                return default;
+            }
+            if x < 0.0 {
+                0
+            } else if x > u32::MAX as f64 {
+                u32::MAX
+            } else {
+                x as u32
+            }
+        })
+        .unwrap_or(default)
 }
 fn json_f64(v: &JsonValue, key: &str, default: f64) -> f64 {
     v.get(key).and_then(|x| x.as_f64()).unwrap_or(default)
@@ -593,18 +607,70 @@ fn json_f64(v: &JsonValue, key: &str, default: f64) -> f64 {
 fn json_bool(v: &JsonValue, key: &str, default: bool) -> bool {
     v.get(key).and_then(|x| x.as_bool()).unwrap_or(default)
 }
-fn json_vec_i64(v: &JsonValue, key: &str) -> Vec<i64> {
-    v.get(key).and_then(|x| x.as_array()).map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default()
+fn json_vec_i64(v: &JsonValue, key: &str) -> Result<Vec<i64>, String> {
+    match v.get(key) {
+        None | Some(JsonValue::Null) => Ok(Vec::new()),
+        Some(JsonValue::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (index, entry) in arr.iter().enumerate() {
+                match entry.as_i64() {
+                    Some(value) => out.push(value),
+                    None => {
+                        return Err(format!(
+                            "timestamps_ms[{index}] is not an integer"
+                        ))
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("{key} must be an array")),
+    }
 }
-fn json_vec_f64(v: &JsonValue, key: &str) -> Vec<f64> {
-    v.get(key).and_then(|x| x.as_array()).map(|arr| arr.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default()
+fn json_vec_f64(v: &JsonValue, key: &str) -> Result<Vec<f64>, String> {
+    match v.get(key) {
+        None | Some(JsonValue::Null) => Ok(Vec::new()),
+        Some(JsonValue::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (index, entry) in arr.iter().enumerate() {
+                match entry.as_f64() {
+                    Some(value) => {
+                        if !value.is_finite() {
+                            return Err(format!("{key}[{index}] is not finite"));
+                        }
+                        out.push(value);
+                    }
+                    None => return Err(format!("{key}[{index}] is not a number")),
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("{key} must be an array")),
+    }
 }
 fn params<'a>(v: &'a JsonValue) -> &'a JsonValue {
     v.get("params").unwrap_or(v)
 }
-fn err_json(msg: &str) -> String {
-    format!(r#"{{"error":"{}"}}"#, msg.replace('"', "\\\""))
+fn json_escape_string(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    for ch in msg.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
+
+fn err_json(msg: &str) -> String {
+    format!(r#"{{"error":"{}"}}"#, json_escape_string(msg))
+}
+
 fn ok_forecast(forecasts: &[f64], lower: Option<&[f64]>, upper: Option<&[f64]>, mae: f64, rmse: f64, mape: Option<f64>, aic: Option<f64>, bic: Option<f64>, extra: Option<f64>) -> String {
     let f = forecasts.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
     let l = lower.map(|x| format!("[{}]", x.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","))).unwrap_or_else(|| "null".to_string());
@@ -629,15 +695,30 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
         Err(e) => return respond_error("PARAMS_INVALID", &format!("{e}")),
     };
     let model = json_str(&parsed, "model");
-    let ts = json_vec_i64(&parsed, "timestamps_ms");
-    let values = json_vec_f64(&parsed, "values");
+    let ts = match json_vec_i64(&parsed, "timestamps_ms") {
+        Ok(v) => v,
+        Err(e) => return respond_error("PARAMS_INVALID", &e),
+    };
+    let values = match json_vec_f64(&parsed, "values") {
+        Ok(v) => v,
+        Err(e) => return respond_error("PARAMS_INVALID", &e),
+    };
     let horizon = json_u32(&parsed, "horizon", 1).max(1);
     let alpha = json_f64(&parsed, "alpha", 0.0);
     let p = params(&parsed);
-    let exog = json_vec_f64(&parsed, "exog");
-    let future_exog = json_vec_f64(&parsed, "future_exog");
+    let exog = match json_vec_f64(&parsed, "exog") {
+        Ok(v) => v,
+        Err(e) => return respond_error("PARAMS_INVALID", &e),
+    };
+    let future_exog = match json_vec_f64(&parsed, "future_exog") {
+        Ok(v) => v,
+        Err(e) => return respond_error("PARAMS_INVALID", &e),
+    };
     let n_exog = json_u32(&parsed, "n_exog", 0);
-    let endog = json_vec_f64(&parsed, "endog");
+    let endog = match json_vec_f64(&parsed, "endog") {
+        Ok(v) => v,
+        Err(e) => return respond_error("PARAMS_INVALID", &e),
+    };
     let n_series = json_u32(&parsed, "n_series", 0);
     let target_index = json_u32(&parsed, "targetIndex", 0);
 
@@ -647,7 +728,9 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             match time_series_wasm_v3::compute_seasonal_naive_forecast_flat(&ts, &values, period, horizon) {
                 Ok(v) => {
                     let h = horizon as usize;
-                    let forecasts = &v[..h];
+                    let Some(forecasts) = v.get(..h) else {
+                        return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
+                    };
                     let mae = *v.get(h).unwrap_or(&0.0);
                     let rmse = *v.get(h+1).unwrap_or(&0.0);
                     let mape = v.get(h+2).copied();
@@ -660,7 +743,9 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             match time_series_wasm_v3::compute_simple_exponential_smoothing_forecast_flat(&ts, &values, horizon) {
                 Ok(v) => {
                     let h = horizon as usize;
-                    let forecasts = &v[..h];
+                    let Some(forecasts) = v.get(..h) else {
+                        return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
+                    };
                     let mae = *v.get(h).unwrap_or(&0.0);
                     let rmse = *v.get(h+1).unwrap_or(&0.0);
                     let mape = v.get(h+2).copied();
@@ -673,7 +758,9 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             match time_series_wasm_v3::compute_holt_forecast_flat(&ts, &values, horizon) {
                 Ok(v) => {
                     let h = horizon as usize;
-                    let forecasts = &v[..h];
+                    let Some(forecasts) = v.get(..h) else {
+                        return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
+                    };
                     let mae = *v.get(h).unwrap_or(&0.0);
                     let rmse = *v.get(h+1).unwrap_or(&0.0);
                     let mape = v.get(h+2).copied();
@@ -689,7 +776,9 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             match time_series_wasm_v3::compute_holt_winters_forecast_flat(&ts, &values, period, horizon, m) {
                 Ok(v) => {
                     let h = horizon as usize;
-                    let forecasts = &v[..h];
+                    let Some(forecasts) = v.get(..h) else {
+                        return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
+                    };
                     let mae = *v.get(h).unwrap_or(&0.0);
                     let rmse = *v.get(h+1).unwrap_or(&0.0);
                     let mape = v.get(h+2).copied();
@@ -703,7 +792,9 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             match time_series_wasm_v3::compute_ar_forecast_flat(&ts, &values, order, horizon) {
                 Ok(v) => {
                     let h = horizon as usize;
-                    let forecasts = &v[..h];
+                    let Some(forecasts) = v.get(..h) else {
+                        return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
+                    };
                     let mae = *v.get(h).unwrap_or(&0.0);
                     let rmse = *v.get(h+1).unwrap_or(&0.0);
                     let mape = v.get(h+2).copied();
@@ -717,7 +808,10 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             match time_series_wasm_v3::compute_ar_exog_forecast_flat(&ts, &values, order, horizon, &exog, n_exog, &future_exog, alpha) {
                 Ok(v) => {
                     let h = horizon as usize;
-                    let has_int = v.len() > h + 3;
+                    if v.len() < h {
+                        return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
+                    }
+                    let has_int = v.len() >= 3 * h + 3;
                     let (forecasts, lower, upper, off) = if has_int {
                         (&v[..h], Some(&v[h..2*h]), Some(&v[2*h..3*h]), 3*h)
                     } else {
@@ -736,7 +830,10 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             match time_series_wasm_v3::compute_ar_direct_forecast_flat(&ts, &values, order, horizon, &exog, n_exog, &future_exog, alpha) {
                 Ok(v) => {
                     let h = horizon as usize;
-                    let has_int = v.len() > h + 3;
+                    if v.len() < h {
+                        return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
+                    }
+                    let has_int = v.len() >= 3 * h + 3;
                     let (forecasts, lower, upper, off) = if has_int {
                         (&v[..h], Some(&v[h..2*h]), Some(&v[2*h..3*h]), 3*h)
                     } else {
@@ -756,7 +853,9 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             match time_series_wasm_v3::compute_theta_forecast_flat(&ts, &values, period, horizon, deseasonalize) {
                 Ok(v) => {
                     let h = horizon as usize;
-                    let forecasts = &v[..h];
+                    let Some(forecasts) = v.get(..h) else {
+                        return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
+                    };
                     let mae = *v.get(h).unwrap_or(&0.0);
                     let rmse = *v.get(h+1).unwrap_or(&0.0);
                     let mape = v.get(h+2).copied();
@@ -772,7 +871,12 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             match time_series_wasm_v3::compute_ets_forecast_flat(&ts, &values, period, horizon, crit, alpha) {
                 Ok(v) => {
                     let h = horizon as usize;
-                    let forecasts = &v[..h];
+                    let Some(forecasts) = v.get(..h) else {
+                        return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
+                    };
+                    if v.len() < 3 * h {
+                        return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
+                    }
                     let lower = Some(&v[h..2*h]);
                     let upper = Some(&v[2*h..3*h]);
                     let off = 3*h;
@@ -792,7 +896,12 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             match time_series_wasm_v3::compute_uc_forecast_flat(&ts, &values, m, seasonal_period, cycle, ar_order, horizon, alpha) {
                 Ok(v) => {
                     let h = horizon as usize;
-                    let forecasts = &v[..h];
+                    let Some(forecasts) = v.get(..h) else {
+                        return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
+                    };
+                    if v.len() < 3 * h {
+                        return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
+                    }
                     let lower = Some(&v[h..2*h]);
                     let upper = Some(&v[2*h..3*h]);
                     let off = 3*h;
@@ -817,7 +926,10 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             match time_series_wasm_v3::compute_arima_forecast_flat(&ts, &values, pp, d, q, big_p, big_d, big_q, s, horizon, crit, max_order, &exog, &future_exog, n_exog, alpha) {
                 Ok(v) => {
                     let h = horizon as usize;
-                    let has_int = v.len() > h + 9;
+                    if v.len() < h {
+                        return respond_error("FORECAST_OUTPUT_TOO_SHORT", "forecast output shorter than horizon");
+                    }
+                    let has_int = v.len() >= 3 * h + 9;
                     let (forecasts, lower, upper, off) = if has_int {
                         (&v[..h], Some(&v[h..2*h]), Some(&v[2*h..3*h]), 3*h)
                     } else {
