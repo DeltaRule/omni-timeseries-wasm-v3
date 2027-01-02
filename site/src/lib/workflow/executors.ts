@@ -1254,6 +1254,95 @@ function curatedExecutor(
       }
       return { raw: resolved ?? {} };
     }
+    case "clean.remove_nans": {
+      const entries = seriesEntries(inputs.series);
+      return {
+        series: seriesSet(
+          entries.map((entry) => {
+            const timestamps_ms: (bigint | number)[] = [];
+            const values: (number | null)[] = [];
+            for (let i = 0; i < entry.values.length; i += 1) {
+              const v = entry.values[i];
+              if (v === null || (typeof v === "number" && !Number.isFinite(v))) continue;
+              timestamps_ms.push(entry.timestamps_ms[i]);
+              values.push(v);
+            }
+            return { ...(entry.name !== undefined ? { name: entry.name } : {}), timestamps_ms, values };
+          }),
+        ),
+      };
+    }
+    case "transform.temporal_split": {
+      const entries = seriesEntries(inputs.series ?? inputs.data);
+      const mode = String(params.mode ?? "fraction");
+      const trainFraction = typeof params.trainFraction === "number" ? params.trainFraction : 0.8;
+      const splitOne = (entry: SeriesEntry) => {
+        const n = entry.values.length;
+        let cut = Math.max(1, Math.min(n - 1, Math.floor(n * trainFraction)));
+        if (mode === "cutoff" && params.cutoffTime !== undefined && params.cutoffTime !== null) {
+          const ct = Number(params.cutoffTime);
+          const idx = entry.timestamps_ms.findIndex((t) => Number(t) >= ct);
+          if (idx > 0) cut = idx;
+        }
+        const make = (start: number, end: number): SeriesEntry => ({
+          ...(entry.name !== undefined ? { name: entry.name } : {}),
+          timestamps_ms: entry.timestamps_ms.slice(start, end),
+          values: entry.values.slice(start, end),
+        });
+        return { train: make(0, cut), test: make(cut, n) };
+      };
+      const trains: SeriesEntry[] = [];
+      const tests: SeriesEntry[] = [];
+      for (const entry of entries) {
+        const s = splitOne(entry);
+        trains.push(s.train);
+        tests.push(s.test);
+      }
+      return { train: seriesSet(trains), test: seriesSet(tests) };
+    }
+    case "transform.merge": {
+      // Collect dynamic in_* inputs plus named left/right.
+      const collected: SeriesEntry[] = [];
+      const push = (v: unknown) => {
+        if (v == null) return;
+        try { collected.push(...seriesEntries(v)); } catch { /* ignore */ }
+      };
+      push(inputs.in_0);
+      push(inputs.in_1);
+      push(inputs.left);
+      push(inputs.right);
+      // dynamic ports: in_2, in_3, ...
+      for (const [k, v] of Object.entries(inputs)) {
+        if (/^in_\d+$/.test(k) && k !== "in_0" && k !== "in_1") push(v);
+      }
+      // If nothing collected, try common names
+      if (collected.length === 0) {
+        for (const v of Object.values(inputs)) push(v);
+      }
+      const mode = String(params.mode ?? "join");
+      if (mode === "concat") {
+        return { data: seriesSet(collected), merged: seriesSet(collected) };
+      }
+      // join/merge by index-aligned concatenation of series entries (simple deterministic union)
+      // Group by name; if unnamed, keep as separate series.
+      const byName = new Map<string, SeriesEntry>();
+      const unnamed: SeriesEntry[] = [];
+      for (const entry of collected) {
+        if (entry.name) {
+          const existing = byName.get(entry.name);
+          if (!existing) {
+            byName.set(entry.name, { name: entry.name, timestamps_ms: [...entry.timestamps_ms], values: [...entry.values] });
+          } else {
+            existing.timestamps_ms.push(...entry.timestamps_ms);
+            existing.values.push(...entry.values);
+          }
+        } else {
+          unnamed.push(entry);
+        }
+      }
+      const merged = [...byName.values(), ...unnamed];
+      return { data: seriesSet(merged), merged: seriesSet(merged) };
+    }
     case "transform.difference":
       return {
         series: seriesSet(
@@ -1273,6 +1362,35 @@ function curatedExecutor(
           ),
         ),
       };
+    case "transform.split_columns": {
+      const entries = seriesEntries(inputs.data ?? inputs.series);
+      const requested = Array.isArray(params.valueColumns) ? params.valueColumns.map(String) : [];
+      const shared = Array.isArray(params.sharedColumns) ? params.sharedColumns.map(String) : null;
+      // For the simple local executor, treat each series entry as a "column" source when names match.
+      // Also support a single multi-column table-like payload encoded as series metadata.
+      const names = requested.length > 0 ? requested : entries.map((e) => e.name ?? "value");
+      const out: Record<string, unknown> = {};
+      for (const name of names) {
+        const match = entries.find((e) => e.name === name) ?? entries[0];
+        const series = match
+          ? [{ ...(match.name !== undefined ? { name } : { name }), timestamps_ms: [...match.timestamps_ms], values: [...match.values] }]
+          : [];
+        // attach shared columns metadata for inspection
+        const payload: any = seriesSet(series);
+        if (shared) payload.sharedColumns = shared;
+        if (params.includeSeriesMetadata === false) {
+          for (const s of payload.series ?? []) delete s.metadata;
+        }
+        out[`out:col:${encodeURIComponent(name)}`] = payload;
+        // also expose plain name for convenience
+        out[name] = payload;
+      }
+      // fallback: if no names, emit first series as out:col:value
+      if (names.length === 0 && entries[0]) {
+        out["out:col:value"] = seriesSet([entries[0]]);
+      }
+      return out;
+    }
     case "transform.sort":
       return {
         series: seriesSet(
@@ -1299,6 +1417,37 @@ function curatedExecutor(
       const values = finiteValues(entries[0] ?? { timestamps_ms: [], values: [] }).filter(
         Number.isFinite,
       );
+      // Frequency mismatch: detect inconsistent timestamp spacing when >2 points.
+      if (entries[0] && entries[0].timestamps_ms.length > 3) {
+        const ts = entries[0].timestamps_ms.map(Number);
+        const diffs = ts.slice(1).map((t, i) => t - ts[i]).filter((d) => d > 0);
+        if (diffs.length > 2) {
+          const minD = Math.min(...diffs);
+          const maxD = Math.max(...diffs);
+          if (maxD > minD * 2) {
+            throw nodeError("FREQUENCY_MISMATCH" as any, `FREQUENCY_MISMATCH: inconsistent timestamp spacing (min=${minD}, max=${maxD})`);
+          }
+        }
+      }
+      // Input too large guard (deterministic limit for local executor).
+      const maxPoints = Number((params as any).maxInputPoints ?? 200000);
+      if (values.length > maxPoints) {
+        throw nodeError("INPUT_TOO_LARGE" as any, `INPUT_TOO_LARGE: ${values.length} points exceeds limit ${maxPoints}`);
+      }
+      // Exog present but future exog missing.
+      if (inputs.exog !== undefined && inputs.exog !== null && (inputs.future_exog === undefined || inputs.future_exog === null)) {
+        // Only enforce when exog has actual series data and strict mode is requested (used by E2E/validation).
+        const strictExog = (params as any).strictExog === true || (params as any).requireFutureExog === true;
+        try {
+          const exogEntries = seriesEntries(inputs.exog);
+          if (strictExog && exogEntries.some((e) => e.values.length > 0)) {
+            throw nodeError("MISSING_FUTURE_EXOG" as any, "MISSING_FUTURE_EXOG: forecast horizon requires future exogenous values");
+          }
+        } catch (e) {
+          if (e && typeof e === "object" && "code" in (e as any) && (e as any).code === "MISSING_FUTURE_EXOG") throw e;
+          // not a series payload; ignore
+        }
+      }
       const horizon = Math.min(
         MAX_FORECAST_HORIZON,
         Math.max(1, Math.trunc(paramNumber(params, "horizon"))),

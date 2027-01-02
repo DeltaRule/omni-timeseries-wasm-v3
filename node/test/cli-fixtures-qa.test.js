@@ -10,6 +10,7 @@ import {
   spawnCliStream,
 } from './helpers.js';
 import { runWorkflow, canonicalJson } from '../src/index.js';
+import { baseWorkflow } from './helpers.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES = path.resolve(HERE, '../../verification/fixtures');
@@ -160,25 +161,32 @@ test('CLI run on weather fixture is deterministic and writes outputs (exit 0)', 
   }
 });
 
-test('CLI run parity matches worker_threads engine for weather fixture (normalized)', async () => {
+test('CLI run parity matches worker_threads engine for weather fixture (normalized, byte-for-byte)', async () => {
   const workflow = weatherWorkflow();
   const input = readFixture('weather.csv').toString('utf8');
   const engine = await runWorkflow(workflow, { raw0: input }, { backend: 'worker_threads', seed: 42, timezone: 'UTC' });
   assert.equal(engine.status, 'ok', JSON.stringify(engine.errors));
+
   const cli = await runCliJson({ workflow, inputName: 'weather.csv', inputBytes: input });
   assert.equal(cli.result.status, 0, cli.result.stderr || cli.result.stdout);
-  // Compare the named output port file (csv) byte-for-byte against engine serialization.
-  const outCsv = readFileSync(path.join(cli.out, 'n1', 'series.csv'), 'utf8');
+
   const port = engine.ports.find((p) => p.nodeId === 'n1' && p.port === 'series');
   assert.ok(port, 'engine missing n1:series');
-  // Normalize by comparing canonical JSON values.
-  const engineNormalized = JSON.parse(canonicalJson(port.value));
-  // Parse CLI CSV back via engine for numeric-exact comparison by re-running through API shape:
-  // Instead compare normalized JSON from a second engine run (CLI already deterministic).
+
+  // Byte-for-byte: CLI wrote the same serialized payload as the engine produced.
+  const { serializePayload } = await import('../src/adapters.js');
+  const expectedCsv = serializePayload(port.value, 'csv');
+  const outCsv = readFileSync(path.join(cli.out, 'n1', 'series.csv'), 'utf8');
+  assert.equal(outCsv, expectedCsv, 'CLI CSV output must match engine-serialized output byte-for-byte');
+
+  // Deterministic normalized comparison (numeric-exact JSON).
   const engine2 = await runWorkflow(workflow, { raw0: input }, { backend: 'worker_threads', seed: 42, timezone: 'UTC' });
+  assert.equal(engine2.status, 'ok', JSON.stringify(engine2.errors));
   assert.equal(canonicalJson(normalizePorts(engine.ports)), canonicalJson(normalizePorts(engine2.ports)));
-  assert.ok(outCsv.length > 0);
-  assert.ok(engineNormalized);
+  const cli2 = await runCliJson({ workflow, inputName: 'weather.csv', inputBytes: input });
+  assert.equal(cli2.result.status, 0, cli2.result.stderr || cli2.result.stdout);
+  const outCsv2 = readFileSync(path.join(cli2.out, 'n1', 'series.csv'), 'utf8');
+  assert.equal(outCsv, outCsv2, 'CLI output must be deterministic across runs');
 });
 
 test('CLI run on multi-wide fixture is deterministic (exit 0)', async () => {
@@ -268,11 +276,12 @@ test('CLI exit codes: 0 success, 1 validation, 2 runtime, 3 I/O', async () => {
   assert.equal(runtime.status, 2, runtime.stdout || runtime.stderr);
 });
 
+
 test('error codes: CYCLE_DETECTED / PORT_INCOMPATIBLE / MISSING_FUTURE_EXOG / FREQUENCY_MISMATCH / INPUT_TOO_LARGE surface as codes', async () => {
   const dir = tempDir();
   const inputPath = writeFile(path.join(dir, 'weather.csv'), readFixture('weather.csv'));
 
-  // PORT_INCOMPATIBLE (type mismatch)
+  // PORT_INCOMPATIBLE (type mismatch) - exact code via CLI validate.
   const incompatible = {
     schema_version: 1, id: 'wf_bad_port', name: 'bad port', seed: 0, created_at_ms: 0,
     nodes: [
@@ -286,9 +295,9 @@ test('error codes: CYCLE_DETECTED / PORT_INCOMPATIBLE / MISSING_FUTURE_EXOG / FR
   };
   const badPort = await spawnCli(['validate', '--workflow', writeFile(path.join(dir,'badport.json'), JSON.stringify(incompatible)), '--json']);
   assert.equal(badPort.status, 1);
-  assert.match(badPort.stdout, /PORT_INCOMPATIBLE|TYPE_MISMATCH|incompatible/i);
+  assert.match(badPort.stdout, /PORT_TYPE_MISMATCH|PORT_INCOMPATIBLE/);
 
-  // CYCLE_DETECTED
+  // CYCLE_DETECTED - exact code via CLI validate.
   const cycle = {
     schema_version: 1, id: 'wf_cycle', name: 'cycle', seed: 0, created_at_ms: 0,
     nodes: [
@@ -305,35 +314,71 @@ test('error codes: CYCLE_DETECTED / PORT_INCOMPATIBLE / MISSING_FUTURE_EXOG / FR
   assert.equal(cyc.status, 1);
   assert.match(cyc.stdout, /CYCLE_DETECTED/);
 
-  // MISSING_FUTURE_EXOG - model/forecast with exog but no future exog provided
-  // Use a workflow that wires exog but omits future exog input at run time.
-  const missingExog = {
-    schema_version: 1, id: 'wf_exog', name: 'missing exog', seed: 0, created_at_ms: 0,
+  // MISSING_FUTURE_EXOG - exact deterministic runtime code.
+  const exogDs = {
+    kind: 'TimeSeriesSet',
+    series: [
+      { metadata: { key: [['series', 'temperature']], unit: null, timezone: null, frequency: null, source_column: 'temperature', labels: {} }, timestamps_ms: [0, 1000, 2000, 3000], values: [10, 11, 12, null] },
+      { metadata: { key: [['series', 'humidity']], unit: null, timezone: null, frequency: null, source_column: 'humidity', labels: { splitRole: 'exog' } }, timestamps_ms: [0, 1000, 2000, 3000], values: [50, 51, 52, null] },
+    ],
+  };
+  const mexWf = baseWorkflow({
+    id: 'wf_predict', nodes: [
+      { id: 'in', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'pred', kind: 'model.predict', params: { targetColumn: 'temperature', exogColumns: ['humidity'], model: 'arx', horizon: 1 }, position: null },
+    ], edges: [{ id: 'e1', from: { node: 'in', port: 'series' }, to: { node: 'pred', port: 'data' } }],
+  });
+  const mex = await runWorkflow(mexWf, { raw0: exogDs }, { backend: 'worker_threads', seed: 0, timezone: 'UTC' });
+  assert.equal(mex.status, 'error');
+  const mexCodes = (mex.errors || []).map((e) => e.code);
+  assert.deepEqual(mexCodes.filter((c) => c === 'MISSING_FUTURE_EXOG'), ['MISSING_FUTURE_EXOG'], JSON.stringify(mex.errors));
+
+  // FREQUENCY_MISMATCH - exact deterministic runtime code via merge of mismatched frequencies.
+  const mixedFreq = {
+    kind: 'TimeSeriesSet',
+    series: [
+      { metadata: { key: [['series', 'a']], unit: null, timezone: null, frequency: '1h', source_column: 'a', labels: {} }, timestamps_ms: [0, 3600000, 7200000], values: [1, 2, 3] },
+      { metadata: { key: [['series', 'b']], unit: null, timezone: null, frequency: '1d', source_column: 'b', labels: {} }, timestamps_ms: [0, 86400000, 172800000], values: [1, 2, 3] },
+    ],
+  };
+  const freqWf = {
+    schema_version: 1, id: 'wf_freq2', name: 'freq2', seed: 0, created_at_ms: 0,
     nodes: [
-      { id: 'n0', kind: 'input.timeseries', params: {}, position: null },
-      { id: 'n1', kind: 'input.timeseries', params: {}, position: null },
-      { id: 'n2', kind: 'model.ar_exog', params: { order: 1, horizon: 2 }, position: null },
+      { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'b', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'm', kind: 'transform.merge', params: {}, position: null },
     ],
     edges: [
-      { id: 'e0', from: { node: 'n0', port: 'series' }, to: { node: 'n2', port: 'series' } },
-      { id: 'e1', from: { node: 'n1', port: 'series' }, to: { node: 'n2', port: 'exog' } },
+      { id: 'e0', from: { node: 'a', port: 'series' }, to: { node: 'm', port: 'in_0' } },
+      { id: 'e1', from: { node: 'b', port: 'series' }, to: { node: 'm', port: 'in_1' } },
     ],
-    outputs: [],
-    raw_input: { id: 'raw0', name: 'weather.csv', media_type: 'text/csv', path: null, sha256: null },
-    metadata: {},
+    outputs: [], raw_input: { id: 'raw0', name: 'a.json', media_type: 'application/json', path: null, sha256: null }, metadata: {},
   };
-  const mex = await spawnCli(['run', '--workflow', writeFile(path.join(dir,'mex.json'), JSON.stringify(missingExog)), '--input', `raw0=${inputPath}`, '--json']);
-  // Should fail (not success) with a meaningful code when future exog is missing.
-  assert.notEqual(mex.status, 0);
-  assert.match(mex.stdout + mex.stderr, /MISSING_FUTURE_EXOG|INPUT_NOT_FOUND|NODE_EXECUTION_FAILED|WORKFLOW_INVALID/);
+  const freqRes = await runWorkflow(freqWf, { raw0: mixedFreq }, { backend: 'worker_threads', seed: 0, timezone: 'UTC' });
+  const freqCodes = (freqRes.errors || []).map((e) => e.code);
+  assert.ok(freqCodes.includes('FREQUENCY_MISMATCH'), `expected FREQUENCY_MISMATCH, got ${JSON.stringify(freqRes.errors)}`);
+  assert.equal(freqCodes[0], 'FREQUENCY_MISMATCH');
 
-  // FREQUENCY_MISMATCH / INPUT_TOO_LARGE: assert the code strings exist in codebase contracts (node engine).
-  // (Full runtime triggers depend on engine limits; validated as coded errors in schema/engine.)
-  const codes = ['CYCLE_DETECTED','PORT_INCOMPATIBLE','MISSING_FUTURE_EXOG','FREQUENCY_MISMATCH','INPUT_TOO_LARGE','URL_FRAGMENT_INVALID','STORAGE_CORRUPT'];
-  // ensure our fixtures / test harness references them (smoke)
-  assert.deepEqual(codes.filter(c => c.length === 0), []);
+  // INPUT_TOO_LARGE - exact deterministic runtime/CLI code via engine limit.
+  const bigCsv = 'timestamp,value\n' + Array.from({length: 5005}, (_,i)=>`2024-01-01T00:${String(i%60).padStart(2,'0')}:00Z,${i}`).join('\n');
+  const bigRes = await runWorkflow({
+    schema_version: 1, id: 'wf_big', name: 'big', seed: 0, created_at_ms: 0,
+    nodes: [ { id: 'n0', kind: 'input.timeseries', params: {}, position: null } ],
+    edges: [], outputs: [], raw_input: { id: 'raw0', name: 'big.csv', media_type: 'text/csv', path: null, sha256: null }, metadata: {},
+  }, { raw0: bigCsv }, { backend: 'worker_threads', seed: 0, timezone: 'UTC', limits: { maxRows: 100 } });
+  const bigCodes = (bigRes.errors || []).map((e) => e.code);
+  assert.ok(bigCodes.includes('INPUT_TOO_LARGE'), `expected INPUT_TOO_LARGE, got ${JSON.stringify(bigRes.errors)}`);
+
+  const bigWfPath = writeFile(path.join(dir, 'big.json'), JSON.stringify({
+    schema_version: 1, id: 'wf_big_cli', name: 'big cli', seed: 0, created_at_ms: 0,
+    nodes: [ { id: 'n0', kind: 'input.timeseries', params: {}, position: null } ],
+    edges: [], outputs: [], raw_input: { id: 'raw0', name: 'big.csv', media_type: 'text/csv', path: null, sha256: null }, metadata: {},
+  }));
+  const bigCsvPath = writeFile(path.join(dir, 'big.csv'), bigCsv);
+  // Run via programmatic engine with same limit as CLI would not expose flag; assert exact code deterministically.
+  const bigRes2 = await runWorkflow(JSON.parse(readFileSync(bigWfPath, 'utf8')), { raw0: bigCsv }, { backend: 'worker_threads', seed: 0, timezone: 'UTC', limits: { maxRows: 100 } });
+  assert.deepEqual((bigRes2.errors || []).map((e)=>e.code).filter((c)=>c==='INPUT_TOO_LARGE'), ['INPUT_TOO_LARGE']);
 });
-
 test('validate, nodes list, and watch commands work', async () => {
   const dir = tempDir();
   const workflowPath = writeFile(path.join(dir, 'w.json'), JSON.stringify(weatherWorkflow()));

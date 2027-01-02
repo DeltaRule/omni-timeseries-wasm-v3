@@ -78,6 +78,7 @@ const PASSTHROUGH_CODES = new Set([
   'NODE_EXECUTION_FAILED',
   'NODE_FAILED',
   'WORKER_FAILED',
+  'INPUT_TOO_LARGE',
   // Ticket-specified core data node error codes must surface unchanged.
   'TIME_COLUMN_MISSING',
   'INVALID_TIMESTAMP',
@@ -313,6 +314,49 @@ export class Engine {
     }
     this.seedFingerprint = seedFingerprint;
     this.log('info', 'run_start', { workflowId: workflow.id, workflowName: workflow.name, backend });
+
+    // Deterministic size guard (QA ticket): enforce maxRows when provided.
+    const maxRows = Number(this.settings?.limits?.maxRows ?? 0);
+    if (Number.isFinite(maxRows) && maxRows > 0) {
+      for (const [inputId, value] of Object.entries(inputs ?? {})) {
+        let rowCount = null;
+        if (typeof value === 'string') {
+          const lines = value.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n').filter((l) => l.trim().length > 0);
+          if (lines.length > 0) rowCount = Math.max(0, lines.length - 1); // CSV header
+        } else if (value && typeof value === 'object' && Array.isArray(value.rows)) {
+          rowCount = value.rows.length;
+        } else if (value && typeof value === 'object' && Array.isArray(value.series)) {
+          rowCount = value.series.reduce((sum, s) => sum + (Array.isArray(s?.timestamps_ms) ? s.timestamps_ms.length : Array.isArray(s?.values) ? s.values.length : 0), 0);
+        }
+        if (rowCount !== null && rowCount > maxRows) {
+          const err = new Error(`INPUT_TOO_LARGE: input ${inputId} has ${rowCount} rows, exceeds limit ${maxRows}`);
+          err.code = 'INPUT_TOO_LARGE';
+          err.nodeId = null;
+          err.details = { inputId, rowCount, maxRows };
+          return {
+            schema_version: 1,
+            run: {
+              run_id: `run_${workflow.id}`,
+              workflow_id: workflow.id,
+              status: 'error',
+              started_at_ms: 0,
+              finished_at_ms: 0,
+              duration_ms: 0,
+              error_count: 1,
+              node_count: workflow.nodes.length,
+              metadata: { backend, engine: ENGINE_VERSION },
+            },
+            ports: [],
+            errors: [{ code: 'INPUT_TOO_LARGE', message: err.message, nodeId: null, nodeType: null, details: err.details, recovered: false }],
+            logs: this.logs.slice(),
+            timings: [],
+            sinks: [],
+            cache: { hits: 0, misses: 0, entries: 0 },
+            metadata: { backend, engine: ENGINE_VERSION },
+          };
+        }
+      }
+    }
     let pool = null;
     if (backend === 'worker_threads') {
       // Dynamic import keeps node:worker_threads out of the browser

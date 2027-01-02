@@ -10,19 +10,24 @@ import type { NodeExecutor } from "@/lib/workflow/runtime";
 import type { WorkflowGraph } from "@/lib/workflow/types";
 import "@/index.css";
 
+const search = new URLSearchParams(window.location.search);
+const irregular = search.get("irregular") === "1";
+
 const COUNT = 48;
 const START = Date.UTC(2024, 0, 1);
 const DAY = 86_400_000;
-const timestamps = Array.from({ length: COUNT }, (_, index) =>
-  BigInt(START + index * DAY),
-);
+const timestamps = Array.from({ length: COUNT }, (_, index) => {
+  if (!irregular) return BigInt(START + index * DAY);
+  // Irregular mode: introduce large gaps to trigger FREQUENCY_MISMATCH checks.
+  const extra = index < 10 ? index * DAY : 10 * DAY + (index - 10) * (index % 3 === 0 ? DAY * 5 : DAY);
+  return BigInt(START + extra);
+});
 const values = timestamps.map(
   (_, index) => Math.round(Math.sin(index / 3) * 1000) / 100 + 50,
 );
 
 // `?nodes=120` opens the tab with a large graph so the performance E2E can
 // exercise real canvas rendering/interaction instead of timing 120 clicks.
-const search = new URLSearchParams(window.location.search);
 const requestedNodes = Number(search.get("nodes") ?? "0");
 const slowSource = search.get("slow") === "1";
 

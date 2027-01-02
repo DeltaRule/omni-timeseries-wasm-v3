@@ -16,6 +16,7 @@ export const DEFAULT_ENGINE_SETTINGS = Object.freeze({
   theme: 'system',
   reduce_motion: false,
   backend: 'auto',
+  limits: null,
 });
 
 const ALIASES = {
@@ -25,12 +26,13 @@ const ALIASES = {
   workBudget: 'work_budget',
   workerTimeoutMs: 'worker_timeout_ms',
   reduceMotion: 'reduce_motion',
+  maxRows: 'max_rows',
 };
 
 // Settings that are not part of the JSON-facing EngineSettings document
 // but are accepted programmatically (the engine consumes them directly).
 const CALLBACK_KEYS = ['clock', 'onLog', 'signal'];
-const KNOWN_KEYS = new Set([...Object.keys(DEFAULT_ENGINE_SETTINGS), ...CALLBACK_KEYS]);
+const KNOWN_KEYS = new Set([...Object.keys(DEFAULT_ENGINE_SETTINGS), ...CALLBACK_KEYS, 'max_rows']);
 
 /** Merge partial settings with the defaults, accepting camelCase aliases. */
 export function normalizeSettings(settings = {}) {
@@ -116,6 +118,20 @@ export function validateSettings(settings) {
       typeof signal.removeEventListener !== 'function'
     ) {
       fail('signal must be an AbortSignal');
+    }
+  }
+  if (settings.limits !== null && settings.limits !== undefined) {
+    if (typeof settings.limits !== 'object' || Array.isArray(settings.limits)) {
+      fail('limits must be an object when set');
+    }
+    const mr = settings.limits.maxRows ?? settings.limits.max_rows;
+    if (mr !== undefined && (!Number.isInteger(mr) || mr < 1)) {
+      fail('limits.maxRows must be a positive integer when set');
+    }
+  }
+  if (settings.max_rows !== undefined && settings.max_rows !== null) {
+    if (!Number.isInteger(settings.max_rows) || settings.max_rows < 1) {
+      fail('max_rows must be a positive integer when set');
     }
   }
   return settings;

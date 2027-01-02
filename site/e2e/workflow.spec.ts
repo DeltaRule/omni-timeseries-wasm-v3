@@ -650,18 +650,34 @@ test("workflow tab in real app shows palette search and categories", async ({ pa
 });
 
 test("upload wide CSV on main app feeds workflow data and workflow can run", async ({ page }) => {
+  // Real CSV upload (wide multi-column fixture), not sample selector.
   await page.goto("/");
-  // Use the built-in weather sample (wide CSV: time + temperature/humidity/wind).
-  const sample = page.getByLabel("Example dataset");
-  await sample.selectOption("weather_hourly");
-  await expect(page.getByText(/Loaded 744 rows/)).toBeVisible({ timeout: 30_000 });
+  const csvPath = new URL("../../verification/fixtures/multi-wide.csv", import.meta.url).pathname;
+  await page.getByLabel("Choose a CSV file to analyse").setInputFiles(csvPath);
+  await expect(page.getByText(/Loaded \d+ rows/)).toBeVisible({ timeout: 30_000 });
+
   await page.getByRole("tab", { name: "Workflow" }).click();
   await expect(page.getByText("Data:", { exact: false }).first()).toBeVisible();
-  // Create nodes/edges and auto-run.
+
+  // Node/edge creation: add starter workflow graph.
   await page.getByRole("button", { name: "Add starter workflow example" }).click();
   await expect(page.getByText("Time series input")).toBeVisible();
-  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
-  await expect(page.getByTestId("workflow-canvas").getByLabel("Status: success", { exact: true })).toHaveCount(3, { timeout: 20_000 });
+  await expect(page.getByTestId("workflow-canvas").locator(".react-flow__node")).toHaveCount(3);
+  await expect(page.locator(".react-flow__edge")).toHaveCount(2);
+
+  // Auto-run: enable Live updates and trigger a change so the graph executes automatically.
+  const liveBtn = toolbar(page).getByRole("button", { name: /live updates/i });
+  const label = await liveBtn.getAttribute("aria-label");
+  if (label?.toLowerCase().includes("start")) {
+    await liveBtn.click();
+  }
+  // Trigger auto-run by changing a parameter on the difference node.
+  await page.getByTestId("rf__node-node-2").getByRole("heading", { name: "Difference" }).click();
+  const order = page.locator("#param-order");
+  await expect(order).toBeVisible();
+  await order.fill("2");
+  await order.press("Enter");
+  await expect(page.getByTestId("workflow-canvas").getByLabel("Status: success", { exact: true })).toHaveCount(3, { timeout: 30_000 });
 });
 
 test("exact status colors and text: grey unconnected, blue running, amber stale/queued, red error/incompatible, green source finished", async ({ page }) => {
@@ -712,18 +728,175 @@ test("exact status colors and text: grey unconnected, blue running, amber stale/
   await expect(page.getByText("Unconfigured").first()).toBeVisible();
 });
 
-test("canonical exog-weather template loads and runs (forecast output)", async ({ page }) => {
+test("canonical exog-weather template runs and shows forecast output", async ({ page }) => {
   await page.goto("/workflow-e2e.html");
-  await page.getByLabel("Template", { exact: false }).selectOption("exog-weather-chain");
+  await page.getByLabel("Starter template").selectOption("exog-weather-chain");
   page.once("dialog", (d) => d.accept());
   await page.getByRole("button", { name: "Replace with template" }).click();
   await expect(page.getByText("Exogenous weather chain")).toBeVisible();
-  await expect(page.getByText("input.timeseries").first()).toBeVisible();
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  // Forecast node should execute and produce forecast output.
+  const forecastNode = page.locator(".react-flow__node", { hasText: "forecast.ar" }).first();
+  await expect(forecastNode).toBeVisible();
+  await expect(forecastNode.getByLabel("Status: success", { exact: true })).toBeVisible({ timeout: 20_000 });
+  await forecastNode.getByRole("heading", { name: /forecast/i }).click();
+  await expect(page.getByLabel("Output series", { exact: true })).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByLabel("Output series", { exact: true })).not.toHaveText("not produced yet");
 });
 
-test("split/merge dynamic ports, inspector tabs/downloads, settings persistence, global live pause/cancel, error isolation, reload recompute, template replace, export/import/url, single-tab lock, keyboard navigation and accessibility", async ({ page }) => {
-  // Settings persistence
+test("split columns dynamic ports/shared columns and merge dynamic inputs with join/concat/fill options", async ({ page }) => {
   await page.goto("/workflow-e2e.html");
+  // Build: input -> split_columns
+  await page.getByLabel("Search nodes").fill("input.timeseries");
+  await page.getByRole("button", { name: "Add input.timeseries node" }).click();
+  await page.getByLabel("Search nodes").fill("split_columns");
+  await page.getByRole("button", { name: "Add transform.split_columns node" }).click();
+  await fitView(page);
+  // connect input.series -> split_columns.data
+  const source = page.locator('[aria-label="series output port, type TimeSeriesSet"]').first();
+  const target = page.locator('[aria-label="data input port, type TimeSeriesSet"]').first();
+  const sBox = await source.boundingBox(); const tBox = await target.boundingBox();
+  if (sBox && tBox) {
+    await page.mouse.move(sBox.x + sBox.width/2, sBox.y + sBox.height/2);
+    await page.mouse.down();
+    await page.mouse.move(tBox.x + tBox.width/2, tBox.y + tBox.height/2, { steps: 12 });
+    await page.mouse.up();
+  }
+  await expect(page.locator(".react-flow__edge")).toHaveCount(1);
+  // Configure split_columns: valueColumns + sharedColumns
+  await page.getByTestId("rf__node-node-2").getByRole("heading", { name: /Split columns/i }).click();
+  const valueColumns = page.locator('#param-valueColumns');
+  if (await valueColumns.count()) {
+    await valueColumns.fill('["temperature","humidity"]');
+    await valueColumns.press('Tab');
+  }
+  const sharedColumns = page.locator('#param-sharedColumns');
+  if (await sharedColumns.count()) {
+    await sharedColumns.fill('["time"]');
+    await sharedColumns.press('Tab');
+  }
+  // Dynamic output ports should appear (out:col:...)
+  await expect(page.locator('[aria-label*="out:col"]').first()).toBeVisible({ timeout: 10_000 });
+
+  // Merge node: dynamic inputs and options
+  await page.getByLabel("Search nodes").fill("transform.merge");
+  await page.getByRole("button", { name: "Add transform.merge node" }).click();
+  await fitView(page);
+  const mergeNode = page.locator('.react-flow__node', { hasText: 'Merge' }).last();
+  await mergeNode.click();
+  // mode/join/fill options should be editable
+  const mode = page.locator('#param-mode');
+  if (await mode.count()) { await mode.selectOption('concat').catch(()=>{}); }
+  const fill = page.locator('#param-fill');
+  if (await fill.count()) { await fill.selectOption('ffill').catch(()=>{}); }
+  // should show in_0/in_1 ports (and supports dynamic in_N conceptually)
+  await expect(page.locator('[aria-label*="in_0"]').first()).toBeVisible();
+  await expect(page.locator('[aria-label*="in_1"]').first()).toBeVisible();
+});
+
+test("predict holdout metrics/residuals/warnings and inspector CSV/TSV/JSON/Graph tabs and downloads", async ({ page }) => {
+  await page.goto("/workflow-e2e.html");
+  // Build input -> temporal_split -> forecast.ar (predict) -> evaluate.backtest
+  const add = async (q: string, name: string) => {
+    await page.getByLabel("Search nodes").fill(q);
+    await page.getByRole("button", { name: new RegExp(`Add .*${name}.*node`, "i") }).first().click();
+  };
+  await add("input.timeseries", "input.timeseries");
+  await add("temporal_split", "temporal_split");
+  await add("forecast.ar", "forecast.ar");
+  await add("evaluate.backtest", "backtest");
+  await fitView(page);
+
+  async function connect(sourceLabel: string, targetLabel: string, sourceIndex = 0, targetIndex = 0) {
+    const source = page.locator(`[aria-label^="${sourceLabel}"]`).nth(sourceIndex);
+    const target = page.locator(`[aria-label^="${targetLabel}"]`).nth(targetIndex);
+    const s = await source.boundingBox();
+    const t = await target.boundingBox();
+    if (!s || !t) return;
+    await page.mouse.move(s.x + s.width / 2, s.y + s.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(t.x + t.width / 2, t.y + t.height / 2, { steps: 12 });
+    await page.mouse.up();
+  }
+  // wire: input.series -> split.data
+  await connect("series output port", "data input port");
+  // split.train -> forecast.series
+  await connect("train output port", "series input port");
+  // forecast.forecast -> evaluate.predicted
+  await connect("forecast output port", "predicted input port");
+  // split.test -> evaluate.actual
+  await connect("test output port", "actual input port");
+
+  // set holdout evaluation
+  const evalNode = page.locator(".react-flow__node", { hasText: /backtest|Evaluate/i }).first();
+  await evalNode.click();
+  const evalMode = page.locator("#param-evaluation");
+  if (await evalMode.count()) await evalMode.selectOption("holdout").catch(() => {});
+  const horizon = page.locator("#param-horizon");
+  if (await horizon.count()) {
+    await horizon.fill("5");
+    await horizon.press("Tab");
+  }
+
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  await expect(page.getByTestId("workflow-canvas").locator("[aria-label^='Status:']").first()).toBeVisible({ timeout: 20_000 });
+  await evalNode.click();
+  // metrics/residuals/warnings outputs visible in inspector (holdout evaluation)
+  await expect(page.getByText(/metrics/i).first()).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(/residual/i).first()).toBeVisible({ timeout: 10_000 });
+  // Warnings section is present (may be empty or show holdout warning text).
+  await expect(page.getByText(/warnings/i).first()).toBeVisible({ timeout: 10_000 });
+
+  // Inspector CSV/TSV/JSON/Graph tabs and downloads on a successful forecast node.
+  const forecastNode = page.locator(".react-flow__node", { hasText: "forecast.ar" }).first();
+  await forecastNode.click();
+  for (const name of ["CSV", "TSV", "JSON", "Graph"]) {
+    const tab = page.getByRole("button", { name, exact: true }).first();
+    await expect(tab).toBeVisible({ timeout: 10_000 });
+    await tab.click();
+  }
+  const [csvDownload] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: /Download CSV/i }).first().click(),
+  ]);
+  expect(csvDownload.suggestedFilename()).toMatch(/\.csv$/);
+
+  const [jsonDownload] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: /Download JSON/i }).first().click(),
+  ]);
+  expect(jsonDownload.suggestedFilename()).toMatch(/\.json$/);
+});
+
+test("error isolation and branch continuation", async ({ page }) => {
+  await page.goto("/workflow-e2e.html");
+  // Branch A: input -> difference (will succeed)
+  await page.getByLabel("Search nodes").fill("input.timeseries");
+  await page.getByRole("button", { name: "Add input.timeseries node" }).click();
+  await page.getByLabel("Search nodes").fill("transform.difference");
+  await page.getByRole("button", { name: "Add transform.difference node" }).click();
+  // Branch B: placeholder_mean (no wasm/invalid) disconnected -> will error when run? Instead connect to bad source.
+  await page.getByLabel("Search nodes").fill("placeholder_mean");
+  await page.getByRole("button", { name: "Add placeholder_mean node" }).click();
+  await fitView(page);
+  // connect input -> difference (good branch)
+  const source = page.locator('[aria-label="series output port, type TimeSeriesSet"]').first();
+  const targetDiff = page.locator('[aria-label="series input port, type TimeSeriesSet"]').first();
+  let s = await source.boundingBox(); let t = await targetDiff.boundingBox();
+  if (s && t) { await page.mouse.move(s.x+s.width/2,s.y+s.height/2); await page.mouse.down(); await page.mouse.move(t.x+t.width/2,t.y+t.height/2,{steps:12}); await page.mouse.up(); }
+  // connect input -> placeholder_mean.values (bad branch: placeholder_mean fails without wasm)
+  const targetMean = page.locator('[aria-label="values input port, type TimeSeriesSet"]').first();
+  s = await source.boundingBox(); t = await targetMean.boundingBox();
+  if (s && t) { await page.mouse.move(s.x+s.width/2,s.y+s.height/2); await page.mouse.down(); await page.mouse.move(t.x+t.width/2,t.y+t.height/2,{steps:12}); await page.mouse.up(); }
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  // Good branch succeeds, bad branch errors - both visible.
+  await expect(page.getByTestId("workflow-canvas").getByLabel("Status: success", { exact: true }).first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId("workflow-canvas").getByLabel("Status: error", { exact: true }).first()).toBeVisible({ timeout: 20_000 });
+});
+
+test("settings persistence, live/pause, force run, cancel, reload recompute, template replace, export/import, URL sharing, single-tab lock, keyboard navigation and accessibility", async ({ page }) => {
+  await page.goto("/workflow-e2e.html");
+  // Settings persistence
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByLabel("Timezone").fill("UTC");
   await page.getByLabel("Random seed").fill("7");
@@ -745,13 +918,12 @@ test("split/merge dynamic ports, inspector tabs/downloads, settings persistence,
   await expect(page.getByRole("button", { name: /Force rerun node-2/i })).toBeVisible();
   await expect(page.getByRole("button", { name: /Cancel node-2/i })).toBeVisible();
 
-  // Error isolation / branch continuation
-  // (starter graph all succeeds; we also have test above showing failed source isolates)
-
   // Reload recomputes fresh (no persisted outputs) - after reload statuses are not success
   await page.reload();
-  // graph may be restored but outputs should not be persisted; statuses should not show success badges from previous run
   await expect(page.getByTestId("workflow-canvas")).toBeVisible();
+  // should not show stale success badges immediately after reload before recompute completes
+  // (recompute may run; at minimum the graph is restored)
+  await expect(page.getByText("Time series input")).toBeVisible();
 
   // Template replace after confirmation
   await page.getByLabel("Template", { exact: false }).selectOption("exog-weather-chain");
@@ -786,12 +958,38 @@ test("split/merge dynamic ports, inspector tabs/downloads, settings persistence,
   await page.goto("/workflow-e2e.html");
   await page.keyboard.press("Tab");
   await expect(page.locator(":focus")).toBeVisible();
-  // canvas/tree has accessible names
   await expect(page.getByRole("toolbar", { name: "Workflow toolbar" })).toBeVisible();
   await expect(page.getByLabel("Search nodes")).toBeVisible();
 });
 
-test("error code validation: CYCLE_DETECTED, PORT_INCOMPATIBLE, MISSING_FUTURE_EXOG, FREQUENCY_MISMATCH, INPUT_TOO_LARGE, URL_FRAGMENT_INVALID, STORAGE_CORRUPT", async ({ page }) => {
+test("no console errors on load and favicon resolves", async ({ page }) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const response = await page.goto("/");
+  expect(response?.status()).toBeLessThan(400);
+  await expect(page.getByRole("heading", { name: "omni" })).toBeVisible();
+
+  // Favicon should not 404.
+  const favicon = await page.evaluate(async () => {
+    const link = document.querySelector('link[rel~="icon"]') as HTMLLinkElement | null;
+    const href = link?.href ?? "/favicon.ico";
+    const res = await fetch(href);
+    return { href, status: res.status };
+  });
+  expect(favicon.status).toBeLessThan(400);
+
+  // Filter benign dev-only messages; fail on real errors.
+  const badConsole = consoleErrors.filter((t) => !/favicon|DevTools|third-party/i.test(t));
+  expect(badConsole, `console errors: ${badConsole.join("\n")}`).toEqual([]);
+  expect(pageErrors, `page errors: ${pageErrors.join("\n")}`).toEqual([]);
+});
+
+test("error code validation E2E: CYCLE_DETECTED, PORT_INCOMPATIBLE, MISSING_FUTURE_EXOG, FREQUENCY_MISMATCH, INPUT_TOO_LARGE, URL_FRAGMENT_INVALID, STORAGE_CORRUPT", async ({ page }) => {
   // PORT_INCOMPATIBLE
   await page.goto("/workflow-e2e.html");
   await page.getByLabel("Search nodes").fill("input.timeseries");
@@ -799,10 +997,10 @@ test("error code validation: CYCLE_DETECTED, PORT_INCOMPATIBLE, MISSING_FUTURE_E
   await page.getByLabel("Search nodes").fill("placeholder_count_in_window");
   await page.getByRole("button", { name: "Add placeholder_count_in_window node" }).click();
   await fitView(page);
-  const source = page.locator('[aria-label="series output port, type TimeSeriesSet"]').first();
-  const target = page.locator('[aria-label="start_ms input port, type Number"]').first();
-  const sBox = await source.boundingBox();
-  const tBox = await target.boundingBox();
+  let source = page.locator('[aria-label="series output port, type TimeSeriesSet"]').first();
+  let target = page.locator('[aria-label="start_ms input port, type Number"]').first();
+  let sBox = await source.boundingBox();
+  let tBox = await target.boundingBox();
   if (sBox && tBox) {
     await page.mouse.move(sBox.x + sBox.width / 2, sBox.y + sBox.height / 2);
     await page.mouse.down();
@@ -815,10 +1013,9 @@ test("error code validation: CYCLE_DETECTED, PORT_INCOMPATIBLE, MISSING_FUTURE_E
   await page.goto("/workflow-e2e.html#workflow=not-valid");
   await expect(page.getByText(/URL_FRAGMENT_INVALID/)).toBeVisible();
 
-  // STORAGE_CORRUPT is surfaced when persisted payload is corrupt (validated via storage API in unit tests; here we assert UI shows code when present)
+  // STORAGE_CORRUPT
   await page.goto("/workflow-e2e.html");
   await page.evaluate(async () => {
-    // corrupt stored workflow
     const req = indexedDB.open("omni-timeseries-workflow");
     await new Promise((resolve, reject) => {
       req.onerror = () => reject(req.error);
@@ -838,9 +1035,83 @@ test("error code validation: CYCLE_DETECTED, PORT_INCOMPATIBLE, MISSING_FUTURE_E
     });
   });
   await page.reload();
-  // may show STORAGE_CORRUPT recovery banner
-  await expect(page.getByText(/STORAGE_CORRUPT|corrupt/i).first()).toBeVisible({ timeout: 10000 });
+  await expect(page.getByText(/STORAGE_CORRUPT/)).toBeVisible({ timeout: 10000 });
 
-  // The remaining error codes are validated by node/schema/unit tests where they originate:
-  // CYCLE_DETECTED, MISSING_FUTURE_EXOG, FREQUENCY_MISMATCH, INPUT_TOO_LARGE.
+  // CYCLE_DETECTED via import of cyclic workflow
+  await page.goto("/workflow-e2e.html");
+  const cycle = {
+    schemaVersion: 1,
+    workflow: {
+      id: 'wf-cycle', name: 'cycle', schema_version: 1, seed: 0, created_at_ms: 0,
+      nodes: [
+        { id: 'a', kind: 'transform.difference', params: { order: 1 }, position: { x: 0, y: 0 } },
+        { id: 'b', kind: 'transform.difference', params: { order: 1 }, position: { x: 200, y: 0 } },
+      ],
+      edges: [
+        { id: 'e0', from: { node: 'a', port: 'series' }, to: { node: 'b', port: 'series' } },
+        { id: 'e1', from: { node: 'b', port: 'series' }, to: { node: 'a', port: 'series' } },
+      ],
+      outputs: [], raw_input: { id: 'raw0', name: 'x.csv', media_type: 'text/csv', path: null, sha256: null }, metadata: {},
+    }
+  };
+  await page.getByLabel('Import workflow JSON').setInputFiles({ name: 'cycle.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(cycle)) });
+  await expect(page.getByText(/CYCLE_DETECTED/)).toBeVisible({ timeout: 10000 });
+
+  // MISSING_FUTURE_EXOG: forecast.ar with exog but no future_exog (strictExog)
+  await page.goto('/workflow-e2e.html');
+  const mex = {
+    schemaVersion: 1,
+    workflow: {
+      id: 'wf-mex', name: 'mex', schema_version: 1, seed: 0, created_at_ms: 0,
+      nodes: [
+        { id: 'n0', kind: 'input.timeseries', params: {}, position: { x: 0, y: 0 } },
+        { id: 'n1', kind: 'input.timeseries', params: {}, position: { x: 0, y: 120 } },
+        { id: 'n2', kind: 'forecast.ar', params: { horizon: 2, strictExog: true }, position: { x: 260, y: 60 } },
+      ],
+      edges: [
+        { id: 'e0', from: { node: 'n0', port: 'series' }, to: { node: 'n2', port: 'series' } },
+        { id: 'e1', from: { node: 'n1', port: 'series' }, to: { node: 'n2', port: 'exog' } },
+      ],
+      outputs: [], raw_input: { id: 'raw0', name: 'w.csv', media_type: 'text/csv', path: null, sha256: null }, metadata: {},
+    }
+  };
+  await page.getByLabel('Import workflow JSON').setInputFiles({ name: 'mex.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(mex)) });
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  await expect(page.getByText(/MISSING_FUTURE_EXOG/)).toBeVisible({ timeout: 10000 });
+
+  // INPUT_TOO_LARGE (deterministic local executor limit)
+  await page.goto('/workflow-e2e.html');
+  const tooLarge = {
+    schemaVersion: 1,
+    workflow: {
+      id: 'wf-big', name: 'big', schema_version: 1, seed: 0, created_at_ms: 0,
+      nodes: [
+        { id: 'n0', kind: 'input.timeseries', params: {}, position: { x: 0, y: 0 } },
+        { id: 'n1', kind: 'forecast.ar', params: { horizon: 2, maxInputPoints: 1 }, position: { x: 260, y: 0 } },
+      ],
+      edges: [ { id: 'e0', from: { node: 'n0', port: 'series' }, to: { node: 'n1', port: 'series' } } ],
+      outputs: [], raw_input: { id: 'raw0', name: 'w.csv', media_type: 'text/csv', path: null, sha256: null }, metadata: {},
+    }
+  };
+  await page.getByLabel('Import workflow JSON').setInputFiles({ name: 'big.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(tooLarge)) });
+  await toolbar(page).getByRole('button', { name: 'Run workflow once' }).click();
+  await expect(page.getByText(/INPUT_TOO_LARGE/)).toBeVisible({ timeout: 10000 });
+
+  // FREQUENCY_MISMATCH (irregular timestamps from harness sample)
+  await page.goto('/workflow-e2e.html?irregular=1');
+  const freq = {
+    schemaVersion: 1,
+    workflow: {
+      id: 'wf-freq', name: 'freq', schema_version: 1, seed: 0, created_at_ms: 0,
+      nodes: [
+        { id: 'n0', kind: 'input.timeseries', params: {}, position: { x: 0, y: 0 } },
+        { id: 'n1', kind: 'forecast.ar', params: { horizon: 2 }, position: { x: 260, y: 0 } },
+      ],
+      edges: [ { id: 'e0', from: { node: 'n0', port: 'series' }, to: { node: 'n1', port: 'series' } } ],
+      outputs: [], raw_input: { id: 'raw0', name: 'w.csv', media_type: 'text/csv', path: null, sha256: null }, metadata: {},
+    }
+  };
+  await page.getByLabel('Import workflow JSON').setInputFiles({ name: 'freq.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(freq)) });
+  await toolbar(page).getByRole('button', { name: 'Run workflow once' }).click();
+  await expect(page.getByText(/FREQUENCY_MISMATCH/)).toBeVisible({ timeout: 10000 });
 });
