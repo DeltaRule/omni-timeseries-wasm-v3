@@ -24,6 +24,7 @@ export interface LocalExecutorOptions {
   wasm?: TimeSeriesWasm | null;
   sampleSeries?: SampleSeries | null;
   rawInput?: unknown;
+  rawInputs?: Record<string, unknown> | Map<string, unknown> | unknown[];
 }
 
 interface SeriesEntry {
@@ -1217,8 +1218,42 @@ function curatedExecutor(
         },
       };
     }
-    case "input.raw":
-      return { raw: options.rawInput ?? {} };
+    case "input.raw": {
+      const reference = String((node.params as Record<string, unknown>)?.reference ?? "");
+      const rawInputs = options.rawInputs;
+      let resolved: unknown = undefined;
+      if (rawInputs instanceof Map) {
+        if (reference && rawInputs.has(reference)) resolved = rawInputs.get(reference);
+        else if (rawInputs.size > 0 && !reference) resolved = rawInputs.values().next().value;
+      } else if (Array.isArray(rawInputs)) {
+        const match = reference ? rawInputs.find((item) => item && typeof item === "object" && (item as Record<string, unknown>).inputId === reference) : undefined;
+        resolved = match ?? (rawInputs.length ? rawInputs[0] : undefined);
+        if (resolved && typeof resolved === "object" && "bytes" in (resolved as Record<string, unknown>)) {
+          // unwrap stored input record bytes lazily below
+        }
+      } else if (rawInputs && typeof rawInputs === "object") {
+        const map = rawInputs as Record<string, unknown>;
+        if (reference && reference in map) resolved = map[reference];
+        else if (Object.keys(map).length > 0 && !reference) resolved = Object.values(map)[0];
+      }
+      if (resolved === undefined) resolved = options.rawInput;
+      // If a stored input record (with bytes) was resolved, decode it to a
+      // JSON document when possible so input.raw nodes receive data.
+      if (resolved && typeof resolved === "object" && "bytes" in (resolved as Record<string, unknown>)) {
+        const rec = resolved as { bytes?: unknown };
+        const bytes = rec.bytes;
+        if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes)) {
+          const ab = bytes instanceof ArrayBuffer ? bytes : (bytes as ArrayBufferView).buffer.slice((bytes as ArrayBufferView).byteOffset, (bytes as ArrayBufferView).byteOffset + (bytes as ArrayBufferView).byteLength);
+          try {
+            const text = new TextDecoder().decode(new Uint8Array(ab));
+            try { resolved = JSON.parse(text); } catch { resolved = text; }
+          } catch {
+            resolved = bytes;
+          }
+        }
+      }
+      return { raw: resolved ?? {} };
+    }
     case "transform.difference":
       return {
         series: seriesSet(
