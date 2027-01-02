@@ -875,7 +875,7 @@ fn arima_flat(fit: ArimaFit, spec: ArimaSpec) -> Result<Vec<f64>, SeriesError> {
     reason = "single-letter names mirror the ARIMA(p,d,q)(P,D,Q,s) notation at the boundary"
 )]
 #[allow(clippy::missing_errors_doc)]
-pub fn compute_arima_forecast(
+pub(crate) fn compute_arima_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     p: u32,
@@ -1084,7 +1084,7 @@ pub fn compute_arima_forecast(
     reason = "one cohesive OLS pipeline (design, QR, recursive forecasts, intervals); splitting it would thread the fit state through helpers for no reuse"
 )]
 #[allow(clippy::missing_errors_doc)]
-pub fn compute_ar_exog_forecast(
+pub(crate) fn compute_ar_exog_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     order: u32,
@@ -1233,7 +1233,7 @@ pub fn compute_ar_exog_forecast(
     reason = "one cohesive per-step direct pipeline (designs, QR fits, forecasts, intervals); splitting it would thread the fit state through helpers for no reuse"
 )]
 #[allow(clippy::missing_errors_doc)]
-pub fn compute_ar_direct_forecast(
+pub(crate) fn compute_ar_direct_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     order: u32,
@@ -1466,4 +1466,92 @@ pub(crate) fn compute_residual_diagnostics(
     output.push(p_value);
     output.push(count_f64(df_usize));
     Ok(output)
+}
+
+#[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
+pub fn compute_arima_forecast_flat(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    p: u32,
+    d: u32,
+    q: u32,
+    big_p: u32,
+    big_d: u32,
+    big_q: u32,
+    seasonal_period: u32,
+    horizon: u32,
+    criterion: &str,
+    max_order: u32,
+    exog: &[f64],
+    future_exog: &[f64],
+    n_exog: u32,
+    alpha: f64,
+) -> Result<Vec<f64>, String> {
+    compute_arima_forecast(
+        timestamps_ms,
+        values,
+        p,
+        d,
+        q,
+        big_p,
+        big_d,
+        big_q,
+        seasonal_period,
+        horizon,
+        criterion,
+        max_order,
+        exog,
+        future_exog,
+        n_exog,
+        alpha,
+    )
+    .map_err(|e| format!("{e}"))
+}
+
+#[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
+pub fn compute_ar_exog_forecast_flat(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    order: u32,
+    horizon: u32,
+    exog: &[f64],
+    n_exog: u32,
+    future_exog: &[f64],
+    alpha: f64,
+) -> Result<Vec<f64>, String> {
+    compute_ar_exog_forecast(
+        timestamps_ms,
+        values,
+        order,
+        horizon,
+        exog,
+        n_exog,
+        future_exog,
+        alpha,
+    )
+    .map_err(|e| format!("{e}"))
+}
+
+#[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
+pub fn compute_ar_direct_forecast_flat(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    order: u32,
+    horizon: u32,
+    exog: &[f64],
+    n_exog: u32,
+    future_exog: &[f64],
+    alpha: f64,
+) -> Result<Vec<f64>, String> {
+    compute_ar_direct_forecast(
+        timestamps_ms,
+        values,
+        order,
+        horizon,
+        exog,
+        n_exog,
+        future_exog,
+        alpha,
+    )
+    .map_err(|e| format!("{e}"))
 }

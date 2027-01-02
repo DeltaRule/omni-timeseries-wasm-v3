@@ -15,7 +15,7 @@ use wasm_bindgen::prelude::JsValue;
 /// `Result` at the boundary (`Err(JsValue)` carrying this message), so
 /// the internal representation can change without breaking the API.
 #[derive(Debug, PartialEq)]
-pub enum SeriesError {
+pub(crate) enum SeriesError {
     /// Input slice/vector was empty.
     EmptyInput,
     /// Timestamps and values had different lengths.

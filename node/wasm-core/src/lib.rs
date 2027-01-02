@@ -644,9 +644,8 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
     let result_str = match model.as_str() {
         "seasonalNaive" | "seasonal_naive" => {
             let period = json_u32(p, "seasonalPeriod", json_u32(p, "period", 1)).max(1);
-            match time_series_wasm_v3::compute_seasonal_naive_forecast(&ts, &values, period, horizon) {
+            match time_series_wasm_v3::compute_seasonal_naive_forecast_flat(&ts, &values, period, horizon) {
                 Ok(v) => {
-                    let v = v.into_flat();
                     let h = horizon as usize;
                     let forecasts = &v[..h];
                     let mae = *v.get(h).unwrap_or(&0.0);
@@ -658,9 +657,8 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             }
         }
         "ses" | "simple_exponential_smoothing" => {
-            match time_series_wasm_v3::compute_simple_exponential_smoothing_forecast(&ts, &values, horizon) {
+            match time_series_wasm_v3::compute_simple_exponential_smoothing_forecast_flat(&ts, &values, horizon) {
                 Ok(v) => {
-                    let v = v.into_flat();
                     let h = horizon as usize;
                     let forecasts = &v[..h];
                     let mae = *v.get(h).unwrap_or(&0.0);
@@ -672,9 +670,8 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             }
         }
         "holt" => {
-            match time_series_wasm_v3::compute_holt_forecast(&ts, &values, horizon) {
+            match time_series_wasm_v3::compute_holt_forecast_flat(&ts, &values, horizon) {
                 Ok(v) => {
-                    let v = v.into_flat();
                     let h = horizon as usize;
                     let forecasts = &v[..h];
                     let mae = *v.get(h).unwrap_or(&0.0);
@@ -689,9 +686,8 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             let period = json_u32(p, "seasonalPeriod", json_u32(p, "period", 2)).max(2);
             let model_str = json_str(p, "seasonalModel");
             let m = if model_str.is_empty() { "additive" } else { model_str.as_str() };
-            match time_series_wasm_v3::compute_holt_winters_forecast(&ts, &values, period, horizon, m) {
+            match time_series_wasm_v3::compute_holt_winters_forecast_flat(&ts, &values, period, horizon, m) {
                 Ok(v) => {
-                    let v = v.into_flat();
                     let h = horizon as usize;
                     let forecasts = &v[..h];
                     let mae = *v.get(h).unwrap_or(&0.0);
@@ -704,9 +700,8 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
         }
         "ar" => {
             let order = json_u32(p, "order", 1).max(1);
-            match time_series_wasm_v3::compute_ar_forecast(&ts, &values, order, horizon) {
+            match time_series_wasm_v3::compute_ar_forecast_flat(&ts, &values, order, horizon) {
                 Ok(v) => {
-                    let v = v.into_flat();
                     let h = horizon as usize;
                     let forecasts = &v[..h];
                     let mae = *v.get(h).unwrap_or(&0.0);
@@ -719,7 +714,7 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
         }
         "arx" | "ar_exog" => {
             let order = json_u32(p, "order", 1).max(1);
-            match time_series_wasm_v3::compute_ar_exog_forecast(&ts, &values, order, horizon, &exog, n_exog, &future_exog, alpha) {
+            match time_series_wasm_v3::compute_ar_exog_forecast_flat(&ts, &values, order, horizon, &exog, n_exog, &future_exog, alpha) {
                 Ok(v) => {
                     let h = horizon as usize;
                     let has_int = v.len() > h + 3;
@@ -738,7 +733,7 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
         }
         "direct" => {
             let order = json_u32(p, "order", 1).max(1);
-            match time_series_wasm_v3::compute_ar_direct_forecast(&ts, &values, order, horizon, &exog, n_exog, &future_exog, alpha) {
+            match time_series_wasm_v3::compute_ar_direct_forecast_flat(&ts, &values, order, horizon, &exog, n_exog, &future_exog, alpha) {
                 Ok(v) => {
                     let h = horizon as usize;
                     let has_int = v.len() > h + 3;
@@ -758,9 +753,8 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
         "theta" => {
             let period = json_u32(p, "seasonalPeriod", json_u32(p, "period", 1)).max(1);
             let deseasonalize = json_bool(p, "deseasonalize", false);
-            match time_series_wasm_v3::compute_theta_forecast(&ts, &values, period, horizon, deseasonalize) {
+            match time_series_wasm_v3::compute_theta_forecast_flat(&ts, &values, period, horizon, deseasonalize) {
                 Ok(v) => {
-                    let v = v.into_flat();
                     let h = horizon as usize;
                     let forecasts = &v[..h];
                     let mae = *v.get(h).unwrap_or(&0.0);
@@ -775,9 +769,8 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             let period = json_u32(p, "seasonalPeriod", json_u32(p, "period", 2)).max(2);
             let criterion = json_str(p, "criterion");
             let crit = if criterion.is_empty() { "" } else { criterion.as_str() };
-            match time_series_wasm_v3::compute_ets_forecast(&ts, &values, period, horizon, crit, alpha) {
+            match time_series_wasm_v3::compute_ets_forecast_flat(&ts, &values, period, horizon, crit, alpha) {
                 Ok(v) => {
-                    let v = v.into_flat();
                     let h = horizon as usize;
                     let forecasts = &v[..h];
                     let lower = Some(&v[h..2*h]);
@@ -796,9 +789,8 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             let seasonal_period = json_u32(p, "seasonalPeriod", 0);
             let cycle = json_bool(p, "cycle", false);
             let ar_order = json_u32(p, "arOrder", 0);
-            match time_series_wasm_v3::compute_uc_forecast(&ts, &values, m, seasonal_period, cycle, ar_order, horizon, alpha) {
+            match time_series_wasm_v3::compute_uc_forecast_flat(&ts, &values, m, seasonal_period, cycle, ar_order, horizon, alpha) {
                 Ok(v) => {
-                    let v = v.into_flat();
                     let h = horizon as usize;
                     let forecasts = &v[..h];
                     let lower = Some(&v[h..2*h]);
@@ -822,7 +814,7 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             let criterion = json_str(p, "criterion");
             let crit = criterion.as_str();
             let max_order = json_u32(p, "maxOrder", 0);
-            match time_series_wasm_v3::compute_arima_forecast(&ts, &values, pp, d, q, big_p, big_d, big_q, s, horizon, crit, max_order, &exog, &future_exog, n_exog, alpha) {
+            match time_series_wasm_v3::compute_arima_forecast_flat(&ts, &values, pp, d, q, big_p, big_d, big_q, s, horizon, crit, max_order, &exog, &future_exog, n_exog, alpha) {
                 Ok(v) => {
                     let h = horizon as usize;
                     let has_int = v.len() > h + 9;
@@ -845,7 +837,7 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             let order = json_u32(p, "order", 1).max(1);
             let ns = if n_series == 0 { 1 } else { n_series };
             let endog_slice = if endog.is_empty() { values.clone() } else { endog.clone() };
-            match time_series_wasm_v3::compute_var_forecast(&endog_slice, ns, &exog, n_exog, order, horizon, &future_exog) {
+            match time_series_wasm_v3::compute_var_forecast_flat(&endog_slice, ns, &exog, n_exog, order, horizon, &future_exog) {
                 Ok(forecasts) => {
                     let h = horizon as usize;
                     let nsz = ns as usize;
@@ -861,7 +853,7 @@ pub extern "C" fn omni_forecast_series(input_ptr: *const u8, input_len: usize) -
             }
         }
         "garch" => {
-            match time_series_wasm_v3::compute_garch_forecast(&ts, &values, horizon) {
+            match time_series_wasm_v3::compute_garch_forecast_flat(&ts, &values, horizon) {
                 Ok((forecasts, aic, bic)) => {
                     ok_forecast(&forecasts, None, None, 0.0, 0.0, None, Some(aic), Some(bic), None)
                 }
