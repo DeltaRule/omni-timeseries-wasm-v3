@@ -1,0 +1,137 @@
+{
+  "dataset": {
+    "id": "exog-weather",
+    "title": "Canonical exog weather scenario (humidity/wind future covariates)",
+    "units": "relative_humidity_2m %, wind_speed_10m km/h",
+    "source": "verification/fixtures/weather.csv",
+    "target": "temperature_2m",
+    "exogColumns": [
+      "relative_humidity_2m",
+      "wind_speed_10m"
+    ],
+    "frequency": "1h",
+    "horizon": 24
+  },
+  "futureExog": [
+    {
+      "timestamp": 1706745600000,
+      "relative_humidity_2m": 85.0,
+      "wind_speed_10m": 11.0
+    },
+    {
+      "timestamp": 1706749200000,
+      "relative_humidity_2m": 84.861,
+      "wind_speed_10m": 11.596
+    },
+    {
+      "timestamp": 1706752800000,
+      "relative_humidity_2m": 84.45,
+      "wind_speed_10m": 12.168
+    },
+    {
+      "timestamp": 1706756400000,
+      "relative_humidity_2m": 83.776,
+      "wind_speed_10m": 12.694
+    },
+    {
+      "timestamp": 1706760000000,
+      "relative_humidity_2m": 82.859,
+      "wind_speed_10m": 13.152
+    },
+    {
+      "timestamp": 1706763600000,
+      "relative_humidity_2m": 81.724,
+      "wind_speed_10m": 13.524
+    },
+    {
+      "timestamp": 1706767200000,
+      "relative_humidity_2m": 80.403,
+      "wind_speed_10m": 13.796
+    },
+    {
+      "timestamp": 1706770800000,
+      "relative_humidity_2m": 78.932,
+      "wind_speed_10m": 13.956
+    },
+    {
+      "timestamp": 1706774400000,
+      "relative_humidity_2m": 77.352,
+      "wind_speed_10m": 13.999
+    },
+    {
+      "timestamp": 1706778000000,
+      "relative_humidity_2m": 75.707,
+      "wind_speed_10m": 13.922
+    },
+    {
+      "timestamp": 1706781600000,
+      "relative_humidity_2m": 74.043,
+      "wind_speed_10m": 13.728
+    },
+    {
+      "timestamp": 1706785200000,
+      "relative_humidity_2m": 72.405,
+      "wind_speed_10m": 13.425
+    },
+    {
+      "timestamp": 1706788800000,
+      "relative_humidity_2m": 70.839,
+      "wind_speed_10m": 13.026
+    },
+    {
+      "timestamp": 1706792400000,
+      "relative_humidity_2m": 69.388,
+      "wind_speed_10m": 12.547
+    },
+    {
+      "timestamp": 1706796000000,
+      "relative_humidity_2m": 68.092,
+      "wind_speed_10m": 12.005
+    },
+    {
+      "timestamp": 1706799600000,
+      "relative_humidity_2m": 66.989,
+      "wind_speed_10m": 11.423
+    },
+    {
+      "timestamp": 1706803200000,
+      "relative_humidity_2m": 66.107,
+      "wind_speed_10m": 10.825
+    },
+    {
+      "timestamp": 1706806800000,
+      "relative_humidity_2m": 65.471,
+      "wind_speed_10m": 10.233
+    },
+    {
+      "timestamp": 1706810400000,
+      "relative_humidity_2m": 65.1,
+      "wind_speed_10m": 9.672
+    },
+    {
+      "timestamp": 1706814000000,
+      "relative_humidity_2m": 65.003,
+      "wind_speed_10m": 9.164
+    },
+    {
+      "timestamp": 1706817600000,
+      "relative_humidity_2m": 65.183,
+      "wind_speed_10m": 8.73
+    },
+    {
+      "timestamp": 1706821200000,
+      "relative_humidity_2m": 65.635,
+      "wind_speed_10m": 8.385
+    },
+    {
+      "timestamp": 1706824800000,
+      "relative_humidity_2m": 66.347,
+      "wind_speed_10m": 8.145
+    },
+    {
+      "timestamp": 1706828400000,
+      "relative_humidity_2m": 67.299,
+      "wind_speed_10m": 8.019
+    }
+  ]
+}
