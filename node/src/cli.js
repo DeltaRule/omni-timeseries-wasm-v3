@@ -192,6 +192,13 @@ const PRESERVED_NODE_CODES = new Set([
   'ASSERTION_FAILED',
   'RAW_NODE_GENERATION_FAILED',
   'WASM_EXPORT_NOT_FOUND',
+  // QA ticket error codes that must surface exactly.
+  'INPUT_TOO_LARGE',
+  'MISSING_FUTURE_EXOG',
+  'FREQUENCY_MISMATCH',
+  'CYCLE_DETECTED',
+  'PORT_INCOMPATIBLE',
+  'PORT_TYPE_MISMATCH',
 ]);
 
 function cliCodeFor(code) {
@@ -215,7 +222,10 @@ function cliCodeFor(code) {
 
 function exitCodeForCliCode(code) {
   if (code === 'INPUT_NOT_FOUND' || code === 'OUTPUT_WRITE_ERROR') return 3;
-  if (code === 'WORKFLOW_INVALID' || code === 'INPUT_PARSE_ERROR' || code === 'CLI_USAGE_ERROR' || code === 'CUSTOM_NODE_INVALID') return 1;
+  if (
+    code === 'WORKFLOW_INVALID' || code === 'INPUT_PARSE_ERROR' || code === 'CLI_USAGE_ERROR' || code === 'CUSTOM_NODE_INVALID' ||
+    code === 'CYCLE_DETECTED' || code === 'PORT_INCOMPATIBLE' || code === 'PORT_TYPE_MISMATCH'
+  ) return 1;
   return 2;
 }
 

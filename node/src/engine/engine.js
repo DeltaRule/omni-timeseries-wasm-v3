@@ -320,8 +320,16 @@ export class Engine {
     if (Number.isFinite(maxRows) && maxRows > 0) {
       for (const [inputId, value] of Object.entries(inputs ?? {})) {
         let rowCount = null;
+        let text = null;
         if (typeof value === 'string') {
-          const lines = value.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n').filter((l) => l.trim().length > 0);
+          text = value;
+        } else if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
+          try { text = new TextDecoder('utf-8', { fatal: false }).decode(value); } catch { text = null; }
+        } else if (value && typeof value === 'object' && typeof value.byteLength === 'number' && ArrayBuffer.isView(value)) {
+          try { text = new TextDecoder('utf-8', { fatal: false }).decode(value); } catch { text = null; }
+        }
+        if (text !== null) {
+          const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n').filter((l) => l.trim().length > 0);
           if (lines.length > 0) rowCount = Math.max(0, lines.length - 1); // CSV header
         } else if (value && typeof value === 'object' && Array.isArray(value.rows)) {
           rowCount = value.rows.length;
@@ -334,25 +342,18 @@ export class Engine {
           err.nodeId = null;
           err.details = { inputId, rowCount, maxRows };
           return {
-            schema_version: 1,
-            run: {
-              run_id: `run_${workflow.id}`,
-              workflow_id: workflow.id,
-              status: 'error',
-              started_at_ms: 0,
-              finished_at_ms: 0,
-              duration_ms: 0,
-              error_count: 1,
-              node_count: workflow.nodes.length,
-              metadata: { backend, engine: ENGINE_VERSION },
-            },
+            status: 'error',
+            workflow: { id: workflow.id, name: workflow.name, schema_version: workflow.schema_version },
+            outputs: Object.create(null),
+            outputVersions: Object.create(null),
             ports: [],
             errors: [{ code: 'INPUT_TOO_LARGE', message: err.message, nodeId: null, nodeType: null, details: err.details, recovered: false }],
             logs: this.logs.slice(),
             timings: [],
             sinks: [],
             cache: { hits: 0, misses: 0, entries: 0 },
-            metadata: { backend, engine: ENGINE_VERSION },
+            backend,
+            settings: publicSettings(this.settings),
           };
         }
       }
