@@ -377,8 +377,7 @@ code units covered them.
 
 ### `verification/check_javascript.mjs`
 
-No uncovered lines (189 / 189) and no uncovered branches
-(61 / 61, `uncovered_branches`: none). The first union run's
+Lines 170-171 and branch arc lines 169-171 remain uncovered (173 / 175, 54 / 55). The first union run's
 guards (Node < 20, no-files-found, missing demo test, spawn
 error, null-output fallbacks, absent search root, missing-`.js`
 read catch) are all covered by the triage tests above through

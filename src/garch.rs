@@ -732,7 +732,7 @@ pub(crate) fn compute_garch_volatility(
 /// # Errors
 ///
 /// Returns an error for invalid inputs or a failed/non-converged fit.
-pub fn compute_garch_forecast(
+pub(crate) fn compute_garch_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     horizon: u32,
@@ -1560,6 +1560,15 @@ pub(crate) fn compute_egarch_volatility(
         conditional_variance,
         forecasts,
     })
+}
+
+#[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
+pub fn compute_garch_forecast_flat(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+) -> Result<(Vec<f64>, f64, f64), String> {
+    compute_garch_forecast(timestamps_ms, values, horizon).map_err(|e| e.boundary_message())
 }
 
 #[cfg(test)]

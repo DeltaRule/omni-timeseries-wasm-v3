@@ -15327,3 +15327,42 @@ fn varmax_error_messages_and_codes_are_stable() {
     assert_eq!(boundary.code(), "NON_STATIONARY_SYSTEM");
     assert!(boundary.to_string().contains("not stationary"));
 }
+
+#[test]
+fn node_flat_wrappers_are_exercised() {
+    let ts: Vec<i64> = (0..12).map(|i| i * 1000).collect();
+    let values: Vec<f64> = vec![1.0, 2.0, 1.5, 2.5, 1.2, 2.2, 1.7, 2.7, 1.4, 2.4, 1.9, 2.9];
+    assert!(crate::compute_seasonal_naive_forecast_flat(&ts, &values, 2, 2).is_ok());
+    assert!(crate::compute_simple_exponential_smoothing_forecast_flat(&ts, &values, 2).is_ok());
+    assert!(crate::compute_holt_forecast_flat(&ts, &values, 2).is_ok());
+    assert!(crate::compute_holt_winters_forecast_flat(&ts, &values, 2, 2, "additive").is_ok());
+    assert!(crate::compute_ar_forecast_flat(&ts, &values, 1, 2).is_ok());
+    assert!(crate::compute_theta_forecast_flat(&ts, &values, 2, 2, false).is_ok());
+    assert!(crate::compute_ets_forecast_flat(&ts, &values, 2, 2, "", 0.05).is_ok());
+    assert!(
+        crate::compute_uc_forecast_flat(&ts, &values, "local level", 0, false, 0, 2, 0.05).is_ok()
+    );
+    assert!(crate::compute_arima_forecast_flat(
+        &ts,
+        &values,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        "",
+        0,
+        &[],
+        &[],
+        0,
+        0.05,
+    )
+    .is_ok());
+    assert!(crate::compute_ar_exog_forecast_flat(&ts, &values, 1, 2, &[], 0, &[], 0.05).is_ok());
+    assert!(crate::compute_ar_direct_forecast_flat(&ts, &values, 1, 2, &[], 0, &[], 0.05).is_ok());
+    assert!(crate::compute_var_forecast_flat(&values, 1, &[], 0, 1, 2, &[]).is_ok());
+    assert!(crate::compute_garch_forecast_flat(&ts, &values, 2).is_ok());
+}

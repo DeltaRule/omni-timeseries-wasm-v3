@@ -237,7 +237,7 @@ impl EtsCandidate {
 
 /// Selected-model result returned to the boundary.
 #[derive(Debug, Clone)]
-pub struct EtsForecastResult {
+pub(crate) struct EtsForecastResult {
     pub(crate) forecasts: Vec<f64>,
     pub(crate) lower: Vec<f64>,
     pub(crate) upper: Vec<f64>,
@@ -916,7 +916,7 @@ fn candidate_specs(values: &[f64], period: usize) -> Vec<EtsSpec> {
     reason = "one cohesive grid-fit/select/forecast routine whose stages share the fitted candidate state"
 )]
 #[allow(clippy::missing_errors_doc)]
-pub fn compute_ets_forecast(
+pub(crate) fn compute_ets_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     period: u32,
@@ -1059,4 +1059,20 @@ pub fn compute_ets_forecast(
         aic: winner.aic,
         bic: winner.bic,
     })
+}
+
+/// Public flat wrapper used by the Node workflow core: runs the
+/// selected-model ETS fit and returns the boundary-flat vector.
+#[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
+pub fn compute_ets_forecast_flat(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+    criterion: &str,
+    alpha: f64,
+) -> Result<Vec<f64>, String> {
+    compute_ets_forecast(timestamps_ms, values, period, horizon, criterion, alpha)
+        .map(EtsForecastResult::into_flat)
+        .map_err(|e| e.boundary_message())
 }

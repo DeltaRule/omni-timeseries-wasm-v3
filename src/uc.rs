@@ -638,7 +638,7 @@ fn stationary_ar_covariance(
 
 /// One fitted structural model returned to the boundary.
 #[derive(Debug, Clone)]
-pub struct UcForecastResult {
+pub(crate) struct UcForecastResult {
     pub(crate) forecasts: Vec<f64>,
     pub(crate) lower: Vec<f64>,
     pub(crate) upper: Vec<f64>,
@@ -697,7 +697,7 @@ fn series_variance(values: &[f64]) -> Result<f64, SeriesError> {
     reason = "the documented boundary inputs and one cohesive validate/budget/optimise/forecast pipeline; the stages share the parsed spec and scale"
 )]
 #[allow(clippy::missing_errors_doc)]
-pub fn compute_uc_forecast(
+pub(crate) fn compute_uc_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     model: &str,
@@ -836,6 +836,31 @@ pub fn compute_uc_forecast(
         bic,
         parameters: parameters.to_vector(spec),
     })
+}
+
+#[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
+pub fn compute_uc_forecast_flat(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    model: &str,
+    seasonal_period: u32,
+    cycle: bool,
+    ar_order: u32,
+    horizon: u32,
+    alpha: f64,
+) -> Result<Vec<f64>, String> {
+    compute_uc_forecast(
+        timestamps_ms,
+        values,
+        model,
+        seasonal_period,
+        cycle,
+        ar_order,
+        horizon,
+        alpha,
+    )
+    .map(UcForecastResult::into_flat)
+    .map_err(|e| e.boundary_message())
 }
 
 #[cfg(test)]

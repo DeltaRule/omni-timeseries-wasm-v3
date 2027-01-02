@@ -30,7 +30,7 @@ use crate::validation::{
 /// Holt-Winters `[alpha, beta, gamma]` (plus damping when damped),
 /// AR(p) `[intercept, phi_1, .., phi_p]`.
 #[derive(Debug, PartialEq)]
-pub struct ForecastResult {
+pub(crate) struct ForecastResult {
     pub(crate) forecasts: Vec<f64>,
     pub(crate) fitted: Vec<f64>,
     pub(crate) fitted_start_index: usize,
@@ -490,7 +490,7 @@ pub(crate) fn fit_seasonal_naive(
 /// `t = m..n-1`, so the metric window starts at index `period`.
 /// Requires `1 <= period < n` (at least one fitted observation).
 #[allow(clippy::missing_errors_doc)]
-pub fn compute_seasonal_naive_forecast(
+pub(crate) fn compute_seasonal_naive_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     period: u32,
@@ -603,7 +603,7 @@ pub(crate) fn fit_simple_exponential_smoothing(
 /// start at `t = 1`: the fitted value at `t = 0` is the initial level
 /// `y_0` itself, a trivially zero first error. Requires `n >= 2`.
 #[allow(clippy::missing_errors_doc)]
-pub fn compute_simple_exponential_smoothing_forecast(
+pub(crate) fn compute_simple_exponential_smoothing_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     horizon: u32,
@@ -886,7 +886,7 @@ pub(crate) fn fit_holt(
 /// `holt_initial_state`). Forecast step `h` is `level + h * trend`
 /// (undamped). Metrics start at `t = 1`, as for SES. Requires `n >= 2`.
 #[allow(clippy::missing_errors_doc)]
-pub fn compute_holt_forecast(
+pub(crate) fn compute_holt_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     horizon: u32,
@@ -1434,7 +1434,7 @@ pub(crate) fn fit_holt_winters(
 /// observations from `t = 0`. Requires `period >= 2`, at least two
 /// full periods, and (multiplicative) strictly positive values.
 #[allow(clippy::missing_errors_doc)]
-pub fn compute_holt_winters_forecast(
+pub(crate) fn compute_holt_winters_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     period: u32,
@@ -1500,7 +1500,7 @@ pub fn compute_holt_winters_forecast(
 /// (~1e9 QR operations), and a 1,000,000-step horizon at large `p`
 /// would add another unbounded `horizon * p` term.
 #[allow(clippy::missing_errors_doc)]
-pub fn compute_ar_forecast(
+pub(crate) fn compute_ar_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     order: u32,
@@ -1814,7 +1814,7 @@ fn fit_theta_forecast(
 /// rejected (`ZeroVariance`): the SES smoothing parameter is
 /// unidentifiable when every alpha fits exactly.
 #[allow(clippy::missing_errors_doc)]
-pub fn compute_theta_forecast(
+pub(crate) fn compute_theta_forecast(
     timestamps_ms: &[i64],
     values: &[f64],
     period: u32,
@@ -3744,4 +3744,78 @@ pub(crate) fn compute_ar_forecast_options(
             Ok(result)
         }
     }
+}
+
+// Public flat wrappers for the Node workflow core (error type erased to
+// String so the crate's internal SeriesError stays pub(crate)).
+#[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
+pub fn compute_seasonal_naive_forecast_flat(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+) -> Result<Vec<f64>, String> {
+    compute_seasonal_naive_forecast(timestamps_ms, values, period, horizon)
+        .map(ForecastResult::into_flat)
+        .map_err(|e| e.boundary_message())
+}
+
+#[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
+pub fn compute_simple_exponential_smoothing_forecast_flat(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+) -> Result<Vec<f64>, String> {
+    compute_simple_exponential_smoothing_forecast(timestamps_ms, values, horizon)
+        .map(ForecastResult::into_flat)
+        .map_err(|e| e.boundary_message())
+}
+
+#[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
+pub fn compute_holt_forecast_flat(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    horizon: u32,
+) -> Result<Vec<f64>, String> {
+    compute_holt_forecast(timestamps_ms, values, horizon)
+        .map(ForecastResult::into_flat)
+        .map_err(|e| e.boundary_message())
+}
+
+#[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
+pub fn compute_holt_winters_forecast_flat(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+    model: &str,
+) -> Result<Vec<f64>, String> {
+    compute_holt_winters_forecast(timestamps_ms, values, period, horizon, model)
+        .map(ForecastResult::into_flat)
+        .map_err(|e| e.boundary_message())
+}
+
+#[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
+pub fn compute_ar_forecast_flat(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    order: u32,
+    horizon: u32,
+) -> Result<Vec<f64>, String> {
+    compute_ar_forecast(timestamps_ms, values, order, horizon)
+        .map(ForecastResult::into_flat)
+        .map_err(|e| e.boundary_message())
+}
+
+#[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
+pub fn compute_theta_forecast_flat(
+    timestamps_ms: &[i64],
+    values: &[f64],
+    period: u32,
+    horizon: u32,
+    deseasonalize: bool,
+) -> Result<Vec<f64>, String> {
+    compute_theta_forecast(timestamps_ms, values, period, horizon, deseasonalize)
+        .map(ForecastResult::into_flat)
+        .map_err(|e| e.boundary_message())
 }

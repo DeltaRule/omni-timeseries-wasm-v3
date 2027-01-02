@@ -576,7 +576,7 @@ fn lag_coefficients(fit: &VarFit) -> Vec<f64> {
 ///
 /// Returns an error for invalid inputs, insufficient observations, or
 /// non-finite results.
-pub fn compute_var_forecast(
+pub(crate) fn compute_var_forecast(
     endog: &[f64],
     n_series: u32,
     exog: &[f64],
@@ -841,4 +841,18 @@ pub(crate) fn compute_var_irf_fevd(
         }
     }
     Ok(VarIrfs { irfs, fevd })
+}
+
+#[allow(clippy::too_many_arguments, clippy::missing_errors_doc)]
+pub fn compute_var_forecast_flat(
+    endog: &[f64],
+    n_series: u32,
+    exog: &[f64],
+    n_exog: u32,
+    order: u32,
+    steps: u32,
+    exog_future: &[f64],
+) -> Result<Vec<f64>, String> {
+    compute_var_forecast(endog, n_series, exog, n_exog, order, steps, exog_future)
+        .map_err(|e| e.boundary_message())
 }

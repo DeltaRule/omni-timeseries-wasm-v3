@@ -413,23 +413,25 @@ mod vecm;
 mod workflow;
 
 #[allow(unused_imports)]
-pub use arima::{compute_ar_direct_forecast, compute_ar_exog_forecast, compute_arima_forecast};
-#[allow(unused_imports)]
-pub use error::SeriesError;
-#[allow(unused_imports)]
-pub use ets::{compute_ets_forecast, EtsForecastResult};
-#[allow(unused_imports)]
-pub use forecast::{
-    compute_ar_forecast, compute_holt_forecast, compute_holt_winters_forecast,
-    compute_seasonal_naive_forecast, compute_simple_exponential_smoothing_forecast,
-    compute_theta_forecast, ForecastResult,
+pub use arima::{
+    compute_ar_direct_forecast_flat, compute_ar_exog_forecast_flat, compute_arima_forecast_flat,
 };
 #[allow(unused_imports)]
-pub use garch::compute_garch_forecast;
+pub(crate) use error::SeriesError;
 #[allow(unused_imports)]
-pub use uc::{compute_uc_forecast, UcForecastResult};
+pub use ets::compute_ets_forecast_flat;
 #[allow(unused_imports)]
-pub use var::compute_var_forecast;
+pub use forecast::{
+    compute_ar_forecast_flat, compute_holt_forecast_flat, compute_holt_winters_forecast_flat,
+    compute_seasonal_naive_forecast_flat, compute_simple_exponential_smoothing_forecast_flat,
+    compute_theta_forecast_flat,
+};
+#[allow(unused_imports)]
+pub use garch::compute_garch_forecast_flat;
+#[allow(unused_imports)]
+pub use uc::compute_uc_forecast_flat;
+#[allow(unused_imports)]
+pub use var::compute_var_forecast_flat;
 
 #[cfg(feature = "wasm")]
 pub use ffi::{
