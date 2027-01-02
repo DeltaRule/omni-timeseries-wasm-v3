@@ -26,6 +26,7 @@ import {
   parseWorkflowFromUrl,
   STORAGE_ERROR,
   WORKFLOW_URL_FRAGMENT_MAX_CHARS,
+  WORKFLOW_TAB_ID,
 } from "@/lib/workflow/persistence";
 import { useWorkflowEditor } from "@/lib/workflow/use-workflow-editor";
 import type { TimeSeriesWasm } from "@/lib/wasm";
@@ -693,8 +694,9 @@ export function WorkflowTab({
       channel = createBroadcastChannel();
       if (channel) {
         channel.onmessage = (event: MessageEvent) => {
-          const data = event.data as { type?: string; payload?: any } | null;
+          const data = event.data as { type?: string; payload?: any; source?: string } | null;
           if (!data || (data.type !== "save" && data.type !== "reload")) return;
+          if (data.source && data.source === WORKFLOW_TAB_ID) return;
           // Reload from storage on peer save/reload and recompute fresh (no output reuse).
           void (async () => {
             try {
@@ -924,19 +926,23 @@ export function WorkflowTab({
       }
 
       // Persist before committing in-memory state so a mid-import failure cannot
-      // leave mixed storage/UI state. Workflow-only imports clear stale inputs.
+      // leave mixed storage/UI state. Only replace/clear persisted inputs when the
+      // import actually carries embedded inputs; workflow-only imports preserve
+      // any previously stored raw inputs (no data loss).
       if (canPersist) {
         try {
-          await storageRef.current.clearInputs();
-          for (const [inputId, value] of Object.entries(nextMap)) {
-            const rec = value as Record<string, unknown>;
-            const bytes = rec.bytes ?? rec.data ?? rec.buffer as ArrayBuffer | ArrayBufferView;
-            await storageRef.current.saveInput({
-              inputId,
-              fileName: typeof rec.fileName === "string" ? rec.fileName : inputId,
-              format: typeof rec.format === "string" ? rec.format : "application/octet-stream",
-              bytes,
-            });
+          if (Object.keys(nextMap).length > 0) {
+            await storageRef.current.clearInputs();
+            for (const [inputId, value] of Object.entries(nextMap)) {
+              const rec = value as Record<string, unknown>;
+              const bytes = rec.bytes ?? rec.data ?? rec.buffer as ArrayBuffer | ArrayBufferView;
+              await storageRef.current.saveInput({
+                inputId,
+                fileName: typeof rec.fileName === "string" ? rec.fileName : inputId,
+                format: typeof rec.format === "string" ? rec.format : "application/octet-stream",
+                bytes,
+              });
+            }
           }
           await storageRef.current.saveWorkflow(workflow);
         } catch (persistError) {
@@ -952,7 +958,7 @@ export function WorkflowTab({
       skipNextInputAutosaveRef.current += 1;
       editor.invalidateAll();
       editor.replaceGraph(workflow as WorkflowGraph);
-      setRestoredRawInputs(nextMap);
+      setRestoredRawInputs(Object.keys(nextMap).length > 0 ? nextMap : prevInputs);
       restoredInputsAppliedRef.current = true;
       pendingRecomputeRef.current = true;
       setHydrationVersion((v) => v + 1);

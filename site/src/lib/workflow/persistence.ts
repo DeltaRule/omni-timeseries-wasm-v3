@@ -22,6 +22,7 @@ export const WORKFLOW_STORE_INPUTS = "inputs";
 export const WORKFLOW_STORE_SETTINGS = "settings";
 export const WORKFLOW_LOCK_NAME = "omni-workflow-active";
 export const WORKFLOW_BROADCAST_CHANNEL_NAME = "omni-workflow-events";
+export const WORKFLOW_TAB_ID = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") ? crypto.randomUUID() : `tab-${Math.random().toString(36).slice(2)}`;
 export const WORKFLOW_INPUT_CAP_BYTES = 100 * 1024 * 1024; // 100 MiB
 export const WORKFLOW_URL_FRAGMENT_MAX_CHARS = 64_000;
 export const WORKFLOW_AUTOSAVE_DEBOUNCE_MS = 300;
@@ -96,8 +97,18 @@ function coded(code: StorageErrorCode | string, message: string): WorkflowStorag
 
 function isQuotaError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
-  const name = (error as { name?: string }).name;
-  return name === "QuotaExceededError" || name === "NS_ERROR_DOM_QUOTA_REACHED";
+  const e = error as { name?: string; code?: number | string; message?: string };
+  const name = e.name ?? "";
+  const code = e.code;
+  const message = (e.message ?? "").toLowerCase();
+  return (
+    name === "QuotaExceededError" ||
+    name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+    code === 22 ||
+    code === "22" ||
+    /quota/i.test(message) ||
+    /quota/i.test(name)
+  );
 }
 
 function nowIso(): string {
@@ -165,7 +176,15 @@ export function openWorkflowDatabase(options: WorkflowStorageOptions = {}): Prom
         db.createObjectStore(WORKFLOW_STORE_SETTINGS, { keyPath: "key" });
       }
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const db = request.result as any;
+      try {
+        db.onversionchange = () => {
+          try { db.close(); } catch { /* ignore */ }
+        };
+      } catch { /* ignore */ }
+      resolve(db);
+    };
     request.onerror = () => {
       reject(coded(STORAGE_ERROR.STORAGE_CORRUPT, request.error?.message ?? "failed to open database"));
     };
@@ -177,7 +196,15 @@ export function openWorkflowDatabase(options: WorkflowStorageOptions = {}): Prom
 
 function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const db = request.result as any;
+      try {
+        db.onversionchange = () => {
+          try { db.close(); } catch { /* ignore */ }
+        };
+      } catch { /* ignore */ }
+      resolve(db);
+    };
     request.onerror = () => reject(request.error);
   });
 }
@@ -208,7 +235,10 @@ export class WorkflowStorage {
       return Promise.reject(coded(STORAGE_ERROR.STORAGE_CORRUPT, "storage is closed"));
     }
     if (!this.dbPromise) {
-      this.dbPromise = openWorkflowDatabase(this.options);
+      this.dbPromise = openWorkflowDatabase(this.options).catch((error) => {
+        this.dbPromise = null;
+        throw error;
+      });
     }
     return this.dbPromise;
   }
@@ -402,7 +432,12 @@ export class WorkflowStorage {
     const db = await this.db();
     const tx = db.transaction(WORKFLOW_STORE_INPUTS, "readonly");
     const store = tx.objectStore(WORKFLOW_STORE_INPUTS);
-    const result = await requestToPromise<StoredInputRecord | undefined>(store.get(inputId));
+    let result: StoredInputRecord | undefined;
+    try {
+      result = await requestToPromise<StoredInputRecord | undefined>(store.get(inputId));
+    } catch (error) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+    }
     await transactionComplete(tx).catch(() => undefined);
     if (result === undefined || result === null) return null;
     if (typeof result !== "object" || Array.isArray(result)) {
@@ -440,7 +475,12 @@ export class WorkflowStorage {
     const db = await this.db();
     const tx = db.transaction(WORKFLOW_STORE_INPUTS, "readonly");
     const store = tx.objectStore(WORKFLOW_STORE_INPUTS);
-    const result = await requestToPromise<StoredInputRecord[]>(store.getAll());
+    let result: StoredInputRecord[];
+    try {
+      result = await requestToPromise<StoredInputRecord[]>(store.getAll());
+    } catch (error) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+    }
     await transactionComplete(tx).catch(() => undefined);
     if (result === undefined || result === null) return [];
     if (!Array.isArray(result)) {
@@ -490,15 +530,28 @@ export class WorkflowStorage {
   async deleteInput(inputId: string): Promise<void> {
     const db = await this.db();
     const tx = db.transaction(WORKFLOW_STORE_INPUTS, "readwrite");
-    tx.objectStore(WORKFLOW_STORE_INPUTS).delete(inputId);
-    await transactionComplete(tx);
+    try {
+      tx.objectStore(WORKFLOW_STORE_INPUTS).delete(inputId);
+    } catch (error) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+    }
+    try {
+      await transactionComplete(tx);
+    } catch (error) {
+      if (isQuotaError(error)) throw coded(STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED, "storage quota exceeded");
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+    }
   }
 
   async saveSettings(settings: unknown): Promise<StoredSettingsRecord> {
     const db = await this.db();
     const record: StoredSettingsRecord = { key: "engine", settings, savedAt: nowIso() };
     const tx = db.transaction(WORKFLOW_STORE_SETTINGS, "readwrite");
-    tx.objectStore(WORKFLOW_STORE_SETTINGS).put(record);
+    try {
+      tx.objectStore(WORKFLOW_STORE_SETTINGS).put(record);
+    } catch (error) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+    }
     try {
       await transactionComplete(tx);
     } catch (error) {
@@ -512,7 +565,12 @@ export class WorkflowStorage {
     const db = await this.db();
     const tx = db.transaction(WORKFLOW_STORE_SETTINGS, "readonly");
     const store = tx.objectStore(WORKFLOW_STORE_SETTINGS);
-    const result = await requestToPromise<StoredSettingsRecord | undefined>(store.get("engine"));
+    let result: StoredSettingsRecord | undefined;
+    try {
+      result = await requestToPromise<StoredSettingsRecord | undefined>(store.get("engine"));
+    } catch (error) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+    }
     await transactionComplete(tx).catch(() => undefined);
     if (result === undefined || result === null) return null;
     if (
@@ -538,42 +596,37 @@ export class WorkflowStorage {
       workflow: { nodes: [], edges: [] },
       savedAt: nowIso(),
     };
-    // Atomic: clear every store and reset the active workflow to an empty graph
-    // in a single transaction so a failure cannot leave a half-cleared state
-    // (e.g. no active empty workflow record).
+    const tx = db.transaction(storeNames, "readwrite");
     try {
-      const tx = db.transaction(storeNames, "readwrite");
       for (const storeName of storeNames) {
         tx.objectStore(storeName).clear();
       }
       tx.objectStore(WORKFLOW_STORE_WORKFLOW).put(record);
-      await transactionComplete(tx);
-      return;
     } catch (error) {
-      // Fall back to per-store transactions for engines that disallow multi-store
-      // transactions. This path is not atomic but keeps clearData functional.
-      try {
-        for (const storeName of storeNames) {
-          const tx = db.transaction(storeName, "readwrite");
-          tx.objectStore(storeName).clear();
-          await transactionComplete(tx);
-        }
-        const tx = db.transaction(WORKFLOW_STORE_WORKFLOW, "readwrite");
-        tx.objectStore(WORKFLOW_STORE_WORKFLOW).put(record);
-        await transactionComplete(tx);
-      } catch (fallbackError) {
-        const e = fallbackError ?? error;
-        if (isQuotaError(e)) throw coded(STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED, "storage quota exceeded");
-        throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(e));
-      }
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+    }
+    try {
+      await transactionComplete(tx);
+    } catch (error) {
+      if (isQuotaError(error)) throw coded(STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED, "storage quota exceeded");
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
     }
   }
 
   async clearInputs(): Promise<void> {
     const db = await this.db();
     const tx = db.transaction(WORKFLOW_STORE_INPUTS, "readwrite");
-    tx.objectStore(WORKFLOW_STORE_INPUTS).clear();
-    await transactionComplete(tx);
+    try {
+      tx.objectStore(WORKFLOW_STORE_INPUTS).clear();
+    } catch (error) {
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+    }
+    try {
+      await transactionComplete(tx);
+    } catch (error) {
+      if (isQuotaError(error)) throw coded(STORAGE_ERROR.STORAGE_QUOTA_EXCEEDED, "storage quota exceeded");
+      throw coded(STORAGE_ERROR.STORAGE_CORRUPT, String(error));
+    }
   }
 
   async resetActiveWorkflow(): Promise<void> {
@@ -946,7 +999,7 @@ export function broadcastSave(payload: unknown = {}): void {
   const channel = createBroadcastChannel();
   if (!channel) return;
   try {
-    channel.postMessage({ type: "save", payload, at: nowIso() });
+    channel.postMessage({ type: "save", payload, at: nowIso(), source: WORKFLOW_TAB_ID });
   } finally {
     channel.close();
   }
@@ -956,7 +1009,7 @@ export function broadcastReload(payload: unknown = {}): void {
   const channel = createBroadcastChannel();
   if (!channel) return;
   try {
-    channel.postMessage({ type: "reload", payload, at: nowIso() });
+    channel.postMessage({ type: "reload", payload, at: nowIso(), source: WORKFLOW_TAB_ID });
   } finally {
     channel.close();
   }
