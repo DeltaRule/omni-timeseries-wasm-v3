@@ -62,7 +62,9 @@ def test_rust_toolchain_file_matches_dockerfile_rust_version():
 
 def test_wasm_bindgen_version_in_cargo_toml_matches_lockfile():
     cargo_toml = (ROOT / "Cargo.toml").read_text()
-    pinned_match = re.search(r'(?m)^wasm-bindgen = "=([0-9.]+)"', cargo_toml)
+    pinned_match = re.search(
+        r'(?m)^wasm-bindgen = \{ version = "=([0-9.]+)", optional = true \}', cargo_toml
+    )
     assert pinned_match, "no pinned wasm-bindgen version in Cargo.toml"
     pinned = pinned_match.group(1)
     lock = (ROOT / "Cargo.lock").read_text()

@@ -68,7 +68,10 @@ def test_crate_types_and_single_pinned_dependency():
     pinned = re.findall(r"(?m)^([A-Za-z0-9_-]+)\s*=", deps.group("body"))
     # No heavy dependencies: the scaffold ships wasm-bindgen alone.
     assert pinned == ["wasm-bindgen"], pinned
-    assert re.search(r'(?m)^wasm-bindgen = "=0\.2\.130"$', CARGO_TOML)
+    assert re.search(
+        r'(?m)^wasm-bindgen = \{ version = "=0\.2\.130", optional = true \}$',
+        CARGO_TOML,
+    )
 
 
 def test_exports_are_the_small_typed_flat_surface():
