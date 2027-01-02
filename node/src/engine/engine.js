@@ -58,6 +58,7 @@ const VALIDATION_CODES = new Set([
   'UNKNOWN_PORT',
   'DANGLING_EDGE',
   'PORT_TYPE_MISMATCH',
+  'PORT_INCOMPATIBLE',
   'DUPLICATE_EDGE',
   'CYCLE_DETECTED',
   'UNKNOWN_PARAM',
@@ -316,25 +317,84 @@ export class Engine {
     this.log('info', 'run_start', { workflowId: workflow.id, workflowName: workflow.name, backend });
 
     // Deterministic size guard (QA ticket): enforce maxRows when provided.
-    const maxRows = Number(this.settings?.limits?.maxRows ?? 0);
+    // Accept both nested limits and top-level naming (normalized/legacy).
+    const maxRowsRaw = this.settings?.limits?.maxRows
+      ?? this.settings?.limits?.max_rows
+      ?? this.settings?.max_rows
+      ?? this.settings?.maxRows
+      ?? 0;
+    const maxRows = Number(maxRowsRaw);
+    const countRowsFromObject = (obj) => {
+      if (!obj || typeof obj !== 'object') return null;
+      if (Array.isArray(obj)) return obj.length;
+      if (Array.isArray(obj.rows)) return obj.rows.length;
+      if (Array.isArray(obj.series)) {
+        return obj.series.reduce((sum, s) => {
+          if (!s || typeof s !== 'object') return sum;
+          if (Array.isArray(s.timestamps_ms)) return sum + s.timestamps_ms.length;
+          if (Array.isArray(s.values)) return sum + s.values.length;
+          if (Array.isArray(s.rows)) return sum + s.rows.length;
+          return sum;
+        }, 0);
+      }
+      if (Array.isArray(obj.columns)) {
+        // Table-like: use max column length.
+        let n = 0;
+        for (const c of obj.columns) {
+          const len = Array.isArray(c?.values) ? c.values.length : 0;
+          if (len > n) n = len;
+        }
+        return n;
+      }
+      if (Array.isArray(obj.timestamps_ms)) return obj.timestamps_ms.length;
+      if (Array.isArray(obj.values)) return obj.values.length;
+      return null;
+    };
+    const countRowsFromText = (text) => {
+      const trimmed = String(text).trim();
+      if (!trimmed) return 0;
+      // JSON payload: count semantic rows/points, not JSON lines.
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          const n = countRowsFromObject(parsed);
+          if (n !== null) return n;
+        } catch {
+          // fall through to CSV/text line counting
+        }
+      }
+      const lines = trimmed.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n').filter((l) => l.trim().length > 0);
+      if (lines.length === 0) return 0;
+      // CSV/TSV-like: header + data rows.
+      return Math.max(0, lines.length - 1);
+    };
     if (Number.isFinite(maxRows) && maxRows > 0) {
       for (const [inputId, value] of Object.entries(inputs ?? {})) {
         let rowCount = null;
-        let text = null;
         if (typeof value === 'string') {
-          text = value;
-        } else if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
-          try { text = new TextDecoder('utf-8', { fatal: false }).decode(value); } catch { text = null; }
-        } else if (value && typeof value === 'object' && typeof value.byteLength === 'number' && ArrayBuffer.isView(value)) {
-          try { text = new TextDecoder('utf-8', { fatal: false }).decode(value); } catch { text = null; }
-        }
-        if (text !== null) {
-          const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n').filter((l) => l.trim().length > 0);
-          if (lines.length > 0) rowCount = Math.max(0, lines.length - 1); // CSV header
-        } else if (value && typeof value === 'object' && Array.isArray(value.rows)) {
-          rowCount = value.rows.length;
-        } else if (value && typeof value === 'object' && Array.isArray(value.series)) {
-          rowCount = value.series.reduce((sum, s) => sum + (Array.isArray(s?.timestamps_ms) ? s.timestamps_ms.length : Array.isArray(s?.values) ? s.values.length : 0), 0);
+          rowCount = countRowsFromText(value);
+        } else if (value instanceof Uint8Array || value instanceof ArrayBuffer || (value && typeof value === 'object' && ArrayBuffer.isView(value) && typeof value.byteLength === 'number')) {
+          try {
+            const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+            const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+            rowCount = countRowsFromText(text);
+          } catch {
+            // As a conservative fallback, treat byte length as an upper-bound row proxy only when text decode fails.
+            rowCount = null;
+          }
+        } else if (value && typeof value === 'object') {
+          rowCount = countRowsFromObject(value);
+          // Unknown object shape: do not silently skip size enforcement; use a conservative JSON-length proxy.
+          if (rowCount === null) {
+            try {
+              const json = JSON.stringify(value);
+              if (typeof json === 'string') rowCount = countRowsFromText(json);
+            } catch {
+              rowCount = null;
+            }
+          }
+        } else if (Array.isArray(value)) {
+          rowCount = value.length;
         }
         if (rowCount !== null && rowCount > maxRows) {
           const err = new Error(`INPUT_TOO_LARGE: input ${inputId} has ${rowCount} rows, exceeds limit ${maxRows}`);

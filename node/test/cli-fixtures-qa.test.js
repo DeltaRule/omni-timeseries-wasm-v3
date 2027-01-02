@@ -439,11 +439,20 @@ test('CLI parity matches engine for multi-wide fixture (normalized, deterministi
 });
 
 test('CLI surfaces FREQUENCY_MISMATCH when merge inputs have incompatible frequencies (exit 2)', async () => {
-  // Two input series with different fixed intervals merged as aligned (frequency-sensitive).
-  const makeCsv = (stepMs) => {
-    const rows = ['timestamp,value'];
-    for (let i = 0; i < 20; i++) rows.push(`${1000 + i * stepMs},${i}`);
-    return rows.join('\n');
+  // Two series with explicit incompatible frequency metadata merged without resample -> FREQUENCY_MISMATCH.
+  const mixedFreq = {
+    series: [
+      {
+        metadata: { key: [['series', 'a']], unit: null, timezone: null, frequency: '1h', source_column: 'a', labels: {} },
+        timestamps_ms: [0, 3600000, 7200000],
+        values: [1, 2, 3],
+      },
+      {
+        metadata: { key: [['series', 'b']], unit: null, timezone: null, frequency: '1d', source_column: 'b', labels: {} },
+        timestamps_ms: [0, 86400000, 172800000],
+        values: [1, 2, 3],
+      },
+    ],
   };
   const workflow = {
     schema_version: 1,
@@ -452,35 +461,25 @@ test('CLI surfaces FREQUENCY_MISMATCH when merge inputs have incompatible freque
     seed: 0,
     created_at_ms: 0,
     nodes: [
-      { id: 'a', kind: 'input.timeseries', params: { reference: 'rawA' }, position: null },
-      { id: 'b', kind: 'input.timeseries', params: { reference: 'rawB' }, position: null },
-      { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'inner', fill: null, frequencyValidation: 'strict' }, position: null },
-      { id: 'o', kind: 'convert.timeseries_to_table', params: {}, position: null },
+      { id: 'a', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'b', kind: 'input.timeseries', params: {}, position: null },
+      { id: 'm', kind: 'transform.merge', params: { mode: 'join', joinType: 'inner', fill: 'none' }, position: null },
     ],
     edges: [
-      { id: 'e1', from: { node: 'a', port: 'series' }, to: { node: 'm', port: 'left' } },
-      { id: 'e2', from: { node: 'b', port: 'series' }, to: { node: 'm', port: 'right' } },
-      { id: 'e3', from: { node: 'm', port: 'series' }, to: { node: 'o', port: 'series' } },
+      { id: 'e1', from: { node: 'a', port: 'series' }, to: { node: 'm', port: 'in_0' } },
+      { id: 'e2', from: { node: 'b', port: 'series' }, to: { node: 'm', port: 'in_1' } },
     ],
     outputs: [],
-    raw_input: { id: 'rawA', name: 'a.csv', media_type: 'text/csv', path: null, sha256: null },
+    raw_input: { id: 'raw0', name: 'freq.json', media_type: 'application/json', path: null, sha256: null },
     metadata: {},
   };
   const dir = tempDir();
   const workflowPath = writeFile(path.join(dir, 'w.json'), JSON.stringify(workflow));
-  const aPath = writeFile(path.join(dir, 'a.csv'), makeCsv(1000));
-  const bPath = writeFile(path.join(dir, 'b.csv'), makeCsv(3600000)); // different frequency
-  const result = await spawnCli(['run', '--workflow', workflowPath, '--input', `rawA=${aPath}`, '--input', `rawB=${bPath}`, '--json']);
-  // Either frequency mismatch or another structured runtime/validation error; pin if triggered.
+  const inputPath = writeFile(path.join(dir, 'freq.json'), JSON.stringify(mixedFreq));
+  const result = await spawnCli(['run', '--workflow', workflowPath, '--input', `raw0=${inputPath}`, '--json']);
+  assert.notEqual(result.status, 0, result.stdout);
   const lines = result.stdout.trim().split('\n').filter((l) => l.startsWith('{')).map(JSON.parse);
   const err = lines.findLast((e) => e.event === 'error');
-  if (err?.code === 'FREQUENCY_MISMATCH') {
-    assert.equal(result.status, 2, result.stdout);
-  } else {
-    // If the implementation doesn't surface FREQUENCY_MISMATCH for this case, at least it must
-    // fail deterministically with a structured code (not crash).
-    assert.notEqual(result.status, 0, result.stdout);
-    assert.ok(err?.code, `expected structured error code, got: ${result.stdout}`);
-    // Still exercise the code path in unit form below via engine test.
-  }
+  assert.equal(err?.code, 'FREQUENCY_MISMATCH', result.stdout);
+  assert.equal(result.status, 2, result.stdout);
 });

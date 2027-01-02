@@ -214,8 +214,6 @@ test('worker respawn: pool respawns after a worker crash and completes subsequen
       settings: {},
       seed: 1n,
     });
-    // NodeWorkerPool jobs take (job) but the worker expects {nodeType,version,node,params,inputs,...}
-    // Actually pool.run posts { id, ...job } to worker. So pass the worker message shape.
     const firstResult = await first.promise;
     assert.ok(firstResult && typeof firstResult === 'object');
 
@@ -223,17 +221,20 @@ test('worker respawn: pool respawns after a worker crash and completes subsequen
     assert.equal(statsAfterFirst.completed, 1);
     assert.ok(statsAfterFirst.spawns >= 1);
 
-    // Simulate a worker crash: terminate the worker mid-job (or if it finished, still force
-    // a worker exit) and verify the pool respawns for subsequent jobs.
+    // Simulate a mid-job worker crash: submit a large job, wait until the worker is executing it,
+    // then terminate the worker process. This must exercise respawn (not just post-completion cleanup).
+    const n = 300000;
+    const timestamps = Array.from({ length: n }, (_, i) => i * 1000);
+    const valuesArr = Array.from({ length: n }, (_, i) => i % 1000);
     const crashJob = pool.run({
       nodeType: 'transform.rolling_mean',
       version: 1,
-      node: { id: 'n2', kind: 'transform.rolling_mean', params: { window_ms: 1, min_periods: 1 } },
-      params: { window_ms: 1, min_periods: 1 },
+      node: { id: 'n2', kind: 'transform.rolling_mean', params: { window_ms: 60000, min_periods: 1 } },
+      params: { window_ms: 60000, min_periods: 1 },
       inputs: {
         series: {
           schema_version: 1,
-          series: [{ key: { symbol: 'a' }, timestamps_ms: Array.from({length: 20000}, (_, i) => i * 1000), values: Array.from({length: 20000}, (_, i) => i), metadata: {} }],
+          series: [{ key: { symbol: 'a' }, timestamps_ms: timestamps, values: valuesArr, metadata: {} }],
           metadata: {},
         },
       },
@@ -243,23 +244,19 @@ test('worker respawn: pool respawns after a worker crash and completes subsequen
       seed: 1n,
     });
 
-    // Wait until the worker has picked up the job (deterministic enough) then kill it.
-    for (let i = 0; i < 200 && !pool.workers.some((w) => w.current?.id === crashJob.id); i += 1) {
+    // Wait until the worker has picked up the job.
+    let workerEntry = null;
+    for (let i = 0; i < 2000; i += 1) {
+      workerEntry = pool.workers.find((w) => w.current?.id === crashJob.id) ?? null;
+      if (workerEntry) break;
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
-    const workerEntry = pool.workers.find((w) => w.current?.id === crashJob.id) ?? pool.workers[0];
-    if (workerEntry) {
-      const hadCurrent = Boolean(workerEntry.current);
-      await workerEntry.worker.terminate();
-      if (hadCurrent) {
-        await assert.rejects(crashJob.promise);
-      } else {
-        // Job completed before termination; still a valid respawn scenario below.
-        await crashJob.promise;
-      }
-    } else {
-      await crashJob.promise;
-    }
+    assert.ok(workerEntry, 'expected crash job to be in-flight before termination (mid-job crash)');
+    await workerEntry.worker.terminate();
+    await assert.rejects(crashJob.promise, (err) => {
+      assert.ok(err instanceof Error);
+      return true;
+    });
 
     // Pool should respawn and handle a subsequent job.
     const after = pool.run({

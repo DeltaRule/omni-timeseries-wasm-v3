@@ -913,17 +913,25 @@ test("settings persistence, live/pause, force run, cancel, reload recompute, tem
   await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
   await expect(page.getByTestId("workflow-canvas").getByLabel("Status: success", { exact: true })).toHaveCount(3, { timeout: 15_000 });
 
-  // Force rerun + cancel controls exist on a node
+  // Force rerun + cancel controls: exercise both.
   await page.getByTestId("rf__node-node-2").getByRole("heading", { name: "Difference" }).click();
-  await expect(page.getByRole("button", { name: /Force rerun node-2/i })).toBeVisible();
-  await expect(page.getByRole("button", { name: /Cancel node-2/i })).toBeVisible();
+  const forceBtn = page.getByRole("button", { name: /Force rerun node-2/i });
+  const cancelBtn = page.getByRole("button", { name: /Cancel node-2/i });
+  await expect(forceBtn).toBeVisible();
+  await expect(cancelBtn).toBeVisible();
+  await forceBtn.click();
+  await expect(page.getByTestId("rf__node-node-2").getByLabel("Status: success", { exact: true })).toBeVisible({ timeout: 15_000 });
+  // Cancel is safe to invoke on a settled node (no-op) and must remain responsive.
+  await cancelBtn.click();
+  await expect(page.getByTestId("rf__node-node-2").getByLabel(/Status:/)).toBeVisible();
 
-  // Reload recomputes fresh (no persisted outputs) - after reload statuses are not success
+  // Reload recomputes fresh (outputs are session-only; graph restored and recomputed).
   await page.reload();
   await expect(page.getByTestId("workflow-canvas")).toBeVisible();
-  // should not show stale success badges immediately after reload before recompute completes
-  // (recompute may run; at minimum the graph is restored)
   await expect(page.getByText("Time series input")).toBeVisible();
+  // Outputs must not be persisted across reload; trigger a fresh recompute and verify it succeeds.
+  await toolbar(page).getByRole("button", { name: "Run workflow once" }).click();
+  await expect(page.getByTestId("workflow-canvas").getByLabel("Status: success", { exact: true })).toHaveCount(3, { timeout: 20_000 });
 
   // Template replace after confirmation
   await page.getByLabel("Template", { exact: false }).selectOption("exog-weather-chain");

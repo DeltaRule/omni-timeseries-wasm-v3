@@ -190,6 +190,108 @@ function rollingMeanSeries(
   });
 }
 
+function tsNum(t: bigint | number): number {
+  return typeof t === "bigint" ? Number(t) : Number(t);
+}
+function tsKey(t: bigint | number): string {
+  return typeof t === "bigint" ? `bi:${t.toString()}` : `n:${String(t)}`;
+}
+function cmpTs(a: bigint | number, b: bigint | number): number {
+  if (typeof a === "bigint" && typeof b === "bigint") return a < b ? -1 : a > b ? 1 : 0;
+  const na = tsNum(a); const nb = tsNum(b);
+  return na < nb ? -1 : na > nb ? 1 : 0;
+}
+function mergeMeta(entry: SeriesEntry): Record<string, unknown> {
+  const m = (entry as any).metadata;
+  return m && typeof m === "object" ? (m as Record<string, unknown>) : {};
+}
+function normalizeFreq(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  return String(v);
+}
+function validateMergeCompatibility(entries: SeriesEntry[], params: Record<string, JsonValue>): void {
+  const freqs = new Set<string>();
+  const units = new Set<string>();
+  const tzs = new Set<string>();
+  for (const e of entries) {
+    const meta = mergeMeta(e);
+    const f = normalizeFreq((meta as any).frequency ?? (meta as any).freq ?? null);
+    const u = (meta as any).unit ?? null;
+    const tz = (meta as any).timezone ?? null;
+    if (f !== null) freqs.add(f);
+    if (u !== null) units.add(String(u));
+    if (tz !== null) tzs.add(String(tz));
+  }
+  const fill = String(params.fill ?? "none");
+  const explicitResample = fill === "resample" || (params.resampleFrequency !== null && params.resampleFrequency !== undefined);
+  const unitMismatch = String(params.unitMismatch ?? "error");
+  const timezoneMismatch = String(params.timezoneMismatch ?? "error");
+  if (freqs.size > 1 && !explicitResample) {
+    throw nodeError("FREQUENCY_MISMATCH" as any, `FREQUENCY_MISMATCH: mismatched frequencies: ${[...freqs].join(", ")}`);
+  }
+  if (units.size > 1 && unitMismatch === "error") {
+    throw nodeError("UNIT_MISMATCH" as any, `UNIT_MISMATCH: mismatched units: ${[...units].join(", ")}`);
+  }
+  if (tzs.size > 1 && timezoneMismatch === "error") {
+    throw nodeError("TIMEZONE_MISMATCH" as any, `TIMEZONE_MISMATCH: mismatched timezones: ${[...tzs].join(", ")}`);
+  }
+}
+function fillAligned(values: (number | null)[], fill: string): (number | null)[] {
+  const out = values.slice();
+  const n = out.length;
+  const isMissing = (v: number | null | undefined) => v === null || v === undefined || (typeof v === "number" && !Number.isFinite(v));
+  if (fill === "none" || !fill) return out;
+  if (fill === "ffill") {
+    let last: number | null = null;
+    for (let i = 0; i < n; i++) {
+      if (!isMissing(out[i])) { last = out[i] as number; }
+      else if (last !== null) out[i] = last;
+    }
+    return out;
+  }
+  if (fill === "bfill") {
+    let next: number | null = null;
+    for (let i = n - 1; i >= 0; i--) {
+      if (!isMissing(out[i])) { next = out[i] as number; }
+      else if (next !== null) out[i] = next;
+    }
+    return out;
+  }
+  if (fill === "linear") {
+    let i = 0;
+    while (i < n) {
+      if (!isMissing(out[i])) { i++; continue; }
+      let j = i; while (j < n && isMissing(out[j])) j++;
+      const prev = i - 1;
+      const next = j;
+      if (prev >= 0 && next < n) {
+        const v0 = out[prev] as number; const v1 = out[next] as number;
+        const span = next - prev;
+        for (let k = i; k < next; k++) {
+          const t = (k - prev) / span;
+          out[k] = v0 + (v1 - v0) * t;
+        }
+      }
+      i = j;
+    }
+    return out;
+  }
+  if (fill === "nearest") {
+    const idxs: number[] = [];
+    for (let i = 0; i < n; i++) if (!isMissing(out[i])) idxs.push(i);
+    if (idxs.length === 0) return out;
+    let p = 0;
+    for (let i = 0; i < n; i++) {
+      if (!isMissing(out[i])) continue;
+      while (p + 1 < idxs.length && Math.abs(idxs[p + 1] - i) <= Math.abs(i - idxs[p])) p++;
+      out[i] = out[idxs[p]] as number;
+    }
+    return out;
+  }
+  // asof/extrapolate/resample: best-effort passthrough in local executor.
+  return out;
+}
+
 function sortSeries(entries: SeriesEntry[], descending: boolean): SeriesEntry[] {
   const order = descending ? -1 : 1;
   return entries.map((entry) => {
@@ -1302,45 +1404,138 @@ function curatedExecutor(
     }
     case "transform.merge": {
       // Collect dynamic in_* inputs plus named left/right.
-      const collected: SeriesEntry[] = [];
-      const push = (v: unknown) => {
+      const collectedEntries: { index: number; entry: SeriesEntry }[] = [];
+      const pushEntry = (v: unknown, index: number) => {
         if (v == null) return;
-        try { collected.push(...seriesEntries(v)); } catch { /* ignore */ }
+        try {
+          for (const e of seriesEntries(v)) collectedEntries.push({ index, entry: e });
+        } catch { /* ignore non-series inputs */ }
       };
-      push(inputs.in_0);
-      push(inputs.in_1);
-      push(inputs.left);
-      push(inputs.right);
-      // dynamic ports: in_2, in_3, ...
+      pushEntry(inputs.in_0, 0);
+      pushEntry(inputs.in_1, 1);
+      pushEntry(inputs.left, 0);
+      pushEntry(inputs.right, 1);
       for (const [k, v] of Object.entries(inputs)) {
-        if (/^in_\d+$/.test(k) && k !== "in_0" && k !== "in_1") push(v);
+        if (/^in_\d+$/.test(k) && k !== "in_0" && k !== "in_1") {
+          const idx = Number(k.slice(3));
+          pushEntry(v, Number.isFinite(idx) ? idx : 999);
+        }
       }
-      // If nothing collected, try common names
-      if (collected.length === 0) {
-        for (const v of Object.values(inputs)) push(v);
+      if (collectedEntries.length === 0) {
+        let i = 0;
+        for (const v of Object.values(inputs)) { pushEntry(v, i++); }
       }
+      const collected = collectedEntries.map((e) => e.entry);
       const mode = String(params.mode ?? "join");
+      const joinType = String(params.joinType ?? "outer");
+      const joinKeysRaw = params.joinKeys;
+      const joinKeys: string[] = Array.isArray(joinKeysRaw) ? joinKeysRaw.map(String) : ["time"];
+      const fill = String(params.fill ?? "none");
+      const fillAllowed = new Set(["none","ffill","bfill","linear","nearest","asof","extrapolate","resample"]);
+      if (!fillAllowed.has(fill)) {
+        throw nodeError("INPUT_PARSE_ERROR" as any, `INPUT_PARSE_ERROR: unsupported fill "${fill}"`);
+      }
+      if (!["outer","inner","left","right"].includes(joinType)) {
+        throw nodeError("INPUT_PARSE_ERROR" as any, `INPUT_PARSE_ERROR: unsupported joinType "${joinType}"`);
+      }
+      // Frequency/unit/timezone validation (frequencyValidation / mismatch checks).
+      validateMergeCompatibility(collected, params);
+
       if (mode === "concat") {
         return { data: seriesSet(collected), merged: seriesSet(collected) };
       }
-      // join/merge by index-aligned concatenation of series entries (simple deterministic union)
-      // Group by name; if unnamed, keep as separate series.
-      const byName = new Map<string, SeriesEntry>();
-      const unnamed: SeriesEntry[] = [];
-      for (const entry of collected) {
-        if (entry.name) {
-          const existing = byName.get(entry.name);
-          if (!existing) {
-            byName.set(entry.name, { name: entry.name, timestamps_ms: [...entry.timestamps_ms], values: [...entry.values] });
-          } else {
-            existing.timestamps_ms.push(...entry.timestamps_ms);
-            existing.values.push(...entry.values);
-          }
-        } else {
-          unnamed.push(entry);
-        }
+
+      // JOIN mode: requires time key.
+      if (!joinKeys.includes("time")) {
+        throw nodeError("MERGE_SCHEMA_MISMATCH" as any, 'MERGE_SCHEMA_MISMATCH: join mode currently requires "time" in joinKeys');
       }
-      const merged = [...byName.values(), ...unnamed];
+
+      // Group by series name (simple local-executor identity). Unnamed series grouped by "__unnamed__<n>".
+      const byKey = new Map<string, { index: number; entry: SeriesEntry }[]>();
+      const keyOrder: string[] = [];
+      let unnamedN = 0;
+      for (const item of collectedEntries) {
+        const name = item.entry.name;
+        const k = name ? `name:${name}` : `__unnamed__${unnamedN++}`;
+        if (!byKey.has(k)) { byKey.set(k, []); keyOrder.push(k); }
+        byKey.get(k)!.push(item);
+      }
+
+      // Determine global left/right input indices for join semantics.
+      const inputIndices = [...new Set(collectedEntries.map((e) => e.index))].sort((a,b)=>a-b);
+      const leftIndex = inputIndices.length ? inputIndices[0] : 0;
+      const rightIndex = inputIndices.length ? inputIndices[inputIndices.length - 1] : 0;
+
+      const merged: SeriesEntry[] = [];
+      for (const k of keyOrder) {
+        const members = byKey.get(k)!;
+        const memberInputIndices = new Set(members.map((m) => m.index));
+        // Key-level participation (matches node semantics).
+        if (joinType === "inner" && !inputIndices.every((idx) => memberInputIndices.has(idx))) continue;
+        if (joinType === "left" && !memberInputIndices.has(leftIndex)) continue;
+        if (joinType === "right" && !memberInputIndices.has(rightIndex)) continue;
+
+        // Collect timestamp universe.
+        const tsSet = new Map<string, bigint | number>();
+        const presentByInput = new Map<number, Set<string>>();
+        for (const m of members) {
+          const set = presentByInput.get(m.index) ?? new Set<string>();
+          for (const t of m.entry.timestamps_ms) {
+            const kk = tsKey(t);
+            if (!tsSet.has(kk)) tsSet.set(kk, t);
+            set.add(kk);
+          }
+          presentByInput.set(m.index, set);
+        }
+        let allTs = [...tsSet.values()];
+        allTs.sort(cmpTs);
+        const keepTs = allTs.filter((t) => {
+          const kk = tsKey(t);
+          if (joinType === "outer") return true;
+          if (joinType === "left") return presentByInput.has(leftIndex) ? presentByInput.get(leftIndex)!.has(kk) : false;
+          if (joinType === "right") return presentByInput.has(rightIndex) ? presentByInput.get(rightIndex)!.has(kk) : false;
+          if (joinType === "inner") return inputIndices.every((idx) => presentByInput.has(idx) && presentByInput.get(idx)!.has(kk));
+          return true;
+        });
+
+        // Align values per member in input order; coalesce (left wins, fill nulls from right).
+        const alignedCols: (number | null)[][] = [];
+        for (const m of members.slice().sort((a,b)=>a.index-b.index)) {
+          const map = new Map<string, number | null>();
+          const ts = m.entry.timestamps_ms;
+          const vs = m.entry.values;
+          for (let i = 0; i < ts.length; i++) {
+            const kk = tsKey(ts[i]);
+            const v = vs[i];
+            map.set(kk, v === null || v === undefined ? null : (Number.isFinite(Number(v)) ? Number(v) : null));
+          }
+          alignedCols.push(keepTs.map((t) => (map.has(tsKey(t)) ? (map.get(tsKey(t)) as number | null) : null)));
+        }
+        // Coalesce: first non-null per timestamp.
+        let mergedValues: (number | null)[] = keepTs.map(() => null);
+        for (const col of alignedCols) {
+          for (let i = 0; i < mergedValues.length; i++) {
+            const cur = mergedValues[i];
+            if ((cur === null || cur === undefined) && !(col[i] === null || col[i] === undefined)) {
+              mergedValues[i] = col[i];
+            }
+          }
+        }
+        // Apply fill option.
+        mergedValues = fillAligned(mergedValues, fill);
+
+        const baseName = members.find((m) => m.entry.name)?.entry.name;
+        const out: SeriesEntry = {
+          ...(baseName ? { name: baseName } : {}),
+          timestamps_ms: keepTs.slice(),
+          values: mergedValues,
+        };
+        // Preserve metadata from first member when present (helps freq/unit validation context downstream).
+        const baseMeta = (members[0].entry as any).metadata;
+        if (baseMeta && typeof baseMeta === "object") (out as any).metadata = { ...baseMeta };
+        merged.push(out);
+      }
+
       return { data: seriesSet(merged), merged: seriesSet(merged) };
     }
     case "transform.difference":
